@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -107,7 +108,7 @@ pub fn history<S: Source>(repo: &Path, head: &str, until: &Until, is_for_others:
         }
     }
     some(store, &mut steps)?;
-    arrived(&mut contents.reader, &last, store, tree)
+    arrived(&mut contents, &last, store, tree)
 }
 
 /// Which files of a commit are the same in the snapshot that came of it.
@@ -119,18 +120,90 @@ pub struct Arrived {
 }
 
 /// Reads them all once more: the snapshot is the sum of all changes, and this knows nothing of these.
-fn arrived(reader: &mut Reader, last: &[RawChange], store: &dyn Source, tree: Hash) -> Result<Arrived> {
-    let mut hashes = HashMap::new();
-    let objects: HashSet<&str> = last.iter().filter(|file| file.kind().is_some()).map(|file| &*file.object).collect();
-    reader.each(&objects.into_iter().collect::<Vec<_>>(), |object, data| {
-        hashes.insert(object.to_string(), data.map(|data| Hash::of(&data)));
-        Ok(())
-    })?;
-    let mut held = files(store, tree)?;
+fn arrived(contents: &mut Contents, last: &[RawChange], store: &dyn Source, tree: Hash) -> Result<Arrived> {
+    let mut seen = HashSet::with_capacity(last.len());
+    let mut unique: Vec<&str> = Vec::with_capacity(last.len());
+    for file in last {
+        if file.kind().is_some() && seen.insert(file.object.as_str()) {
+            unique.push(file.object.as_str());
+        }
+    }
+    let mut hashes: HashMap<&str, Hash> = HashMap::with_capacity(unique.len());
+    let workers = if unique.len() >= 128 { contents.readers.min(unique.len() / 64) } else { 1 };
+    let mut held = if workers < 2 {
+        contents.reader.each(&unique, |object, data| {
+            if let Some(data) = data {
+                hashes.insert(object, Hash::of(&data));
+            }
+            Ok(())
+        })?;
+        files(store, tree)?
+    } else {
+        contents.ensure_readers(workers)?;
+        let chunk_size = (unique.len() / (workers * 2)).clamp(64, AT_ONCE);
+        let batches = Mutex::new(unique.chunks(chunk_size));
+        let abort = AtomicBool::new(false);
+        let (worker_res, held_res) = std::thread::scope(|scope| {
+            let active_readers = std::iter::once(&mut contents.reader).chain(contents.pool.iter_mut().take(workers - 1));
+            let handles: Vec<_> = active_readers
+                .map(|reader| {
+                    let (batches, abort) = (&batches, &abort);
+                    scope.spawn(move || {
+                        let mut local: Vec<(&str, Hash)> = Vec::new();
+                        while !abort.load(Ordering::Relaxed) {
+                            let Some(batch) = batches.lock().unwrap_or_else(PoisonError::into_inner).next() else {
+                                break;
+                            };
+                            if let Err(error) = reader.each(batch, |object, data| {
+                                if let Some(data) = data {
+                                    local.push((object, Hash::of(&data)));
+                                }
+                                Ok(())
+                            }) {
+                                abort.store(true, Ordering::Relaxed);
+                                return Err(error);
+                            }
+                        }
+                        Ok(local)
+                    })
+                })
+                .collect();
+            // Walk `store` on the main thread while workers independently read and hash HEAD blobs from Git.
+            let held_res = files(store, tree);
+            if held_res.is_err() {
+                abort.store(true, Ordering::Relaxed);
+            }
+            let mut parts = Vec::with_capacity(handles.len());
+            let mut first_err: Option<Error> = None;
+            for handle in handles {
+                match handle.join().unwrap_or_else(|_| Err(err!("internal", "Reading from Git failed.").status(500))) {
+                    Ok(local) => parts.push(local),
+                    Err(e) => {
+                        abort.store(true, Ordering::Relaxed);
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            }
+            (first_err.map_or(Ok(parts), Err), held_res)
+        });
+        let parts = match worker_res {
+            Ok(parts) => parts,
+            Err(error) => {
+                contents.pool.clear();
+                return Err(error);
+            }
+        };
+        for local in parts {
+            hashes.extend(local);
+        }
+        held_res?
+    };
     let mut arrived = Arrived::default();
     for file in last {
         let path = String::from_utf8_lossy(&file.path);
-        let is = file.kind().zip(hashes.get(&file.object).copied().flatten()).map(|(kind, hash)| FileRef { kind, hash });
+        let is = file.kind().zip(hashes.get(file.object.as_str()).copied()).map(|(kind, hash)| FileRef { kind, hash });
         if held.remove(&*path).is_some_and(|held| Some(held) == is) {
             arrived.same += 1;
         } else {
@@ -150,6 +223,8 @@ pub struct Contents {
     /// So many it may know.
     most: usize,
     pub reader: Reader,
+    /// Additional readers opened on demand and reused across `fetch` flushes and `arrived`.
+    pool: Vec<Reader>,
     known: HashMap<String, Hash>,
 }
 
@@ -170,7 +245,24 @@ impl Contents {
         // Git unpacks with one core only, and it has most of the work. But each of them takes memory.
         let readers = if is_for_others { 1 } else { std::thread::available_parallelism().map_or(1, |cores| cores.get()).min(8) };
         let most = if is_for_others { MOST_CONTENTS_OF_OTHERS } else { usize::MAX };
-        Ok(Contents { repo: repo.into(), until: until.clone(), readers, most, reader: Reader::open(repo, Some(until.clone()))?, known: HashMap::new() })
+        Ok(Contents {
+            repo: repo.into(),
+            until: until.clone(),
+            readers,
+            most,
+            reader: Reader::open(repo, Some(until.clone()))?,
+            pool: Vec::new(),
+            known: HashMap::new(),
+        })
+    }
+
+    /// Lazily grows the persistent reader pool so `1 + self.pool.len() >= count`.
+    fn ensure_readers(&mut self, count: usize) -> Result<()> {
+        let extra = count.saturating_sub(1);
+        while self.pool.len() < extra {
+            self.pool.push(Reader::open(&self.repo, Some(self.until.clone()))?);
+        }
+        Ok(())
     }
 
     /// Calls `each` for every content it hasn't seen before, in any order.
@@ -182,29 +274,51 @@ impl Contents {
                 new.push(&c.object);
             }
         }
-        let readers = self.readers.min(new.len() / AT_ONCE);
         if self.known.len() + new.len() > self.most {
             return Err(too_large("its files have had about a million different contents"));
         }
-        let known = &mut self.known;
-        let mut keep = |found: Found| {
-            known.insert(found.object.clone(), found.hash);
-            each(found)
-        };
-        if readers < 2 {
-            return read_all(&mut self.reader, &new, &mut keep);
+        if new.is_empty() {
+            return Ok(());
         }
-        let batches = Mutex::new(new.chunks(AT_ONCE));
-        let (says, hears) = sync_channel::<Result<Found>>(readers);
-        std::thread::scope(|scope| {
-            for _ in 0..readers {
-                let (says, batches, repo, until) = (says.clone(), &batches, &self.repo, &self.until);
+        const MIN_PER_WORKER: usize = 50;
+        let workers = self.readers.min(new.len() / MIN_PER_WORKER);
+        if workers < 2 {
+            let known = &mut self.known;
+            return read_all(&mut self.reader, &new, &mut |found| {
+                known.insert(found.object.clone(), found.hash);
+                each(found)
+            });
+        }
+        self.ensure_readers(workers)?;
+        let chunk_size = (new.len() / (workers * 2)).clamp(MIN_PER_WORKER, AT_ONCE);
+        let batches = Mutex::new(new.chunks(chunk_size));
+        // Batch small blobs per channel send while capping buffered bytes so large blobs stream promptly.
+        const CHUNK_ITEMS: usize = 64;
+        const CHUNK_BYTES: usize = 1 << 20;
+        let res = std::thread::scope(|scope| {
+            let (says, hears) = sync_channel::<Result<Vec<Found>>>(workers * 2);
+            let active_readers = std::iter::once(&mut self.reader).chain(self.pool.iter_mut().take(workers - 1));
+            for reader in active_readers {
+                let (says, batches) = (says.clone(), &batches);
                 scope.spawn(move || {
                     let next = || batches.lock().unwrap_or_else(PoisonError::into_inner).next();
-                    let read = || {
-                        let mut reader = Reader::open(repo, Some(until.clone()))?;
+                    let mut read = || {
+                        let mut out = Vec::with_capacity(CHUNK_ITEMS);
+                        let mut out_bytes = 0usize;
                         while let Some(batch) = next() {
-                            read_all(&mut reader, batch, &mut |found| says.send(Ok(found)).map_err(|_| err!("stopped", "Nobody listens.")))?;
+                            read_all(reader, batch, &mut |found| {
+                                out_bytes += found.data.len();
+                                out.push(found);
+                                if out.len() >= CHUNK_ITEMS || out_bytes >= CHUNK_BYTES {
+                                    let send = std::mem::replace(&mut out, Vec::with_capacity(CHUNK_ITEMS));
+                                    out_bytes = 0;
+                                    says.send(Ok(send)).map_err(|_| err!("stopped", "Nobody listens."))?;
+                                }
+                                Ok(())
+                            })?;
+                        }
+                        if !out.is_empty() {
+                            says.send(Ok(out)).map_err(|_| err!("stopped", "Nobody listens."))?;
                         }
                         Ok(())
                     };
@@ -214,8 +328,19 @@ impl Contents {
                 });
             }
             drop(says);
-            hears.into_iter().try_for_each(|found| keep(found?))
-        })
+            let known = &mut self.known;
+            for chunk in hears {
+                for found in chunk? {
+                    known.insert(found.object.clone(), found.hash);
+                    each(found)?;
+                }
+            }
+            Ok(())
+        });
+        if res.is_err() {
+            self.pool.clear();
+        }
+        res
     }
 
     /// Applies what a commit changed to a snapshot. Its contents must have been fetched.
@@ -338,7 +463,6 @@ mod tests {
     use knujia_core::objects::{Kind, MemoryStore};
     use std::io::{BufWriter, Write};
     use std::process::{Command, Stdio};
-    use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
     use tempfile::TempDir;
 
@@ -656,12 +780,15 @@ mod tests {
 
         let mut trees = Trees::open(&repo, &until).unwrap();
         let last = trees.compare(None, Some(&format!("{head}^{{tree}}"))).unwrap();
-        let mut reader = Reader::open(&repo, Some(until.clone())).unwrap();
-        let check = arrived(&mut reader, &last, &store, corrupted_tree).unwrap();
+        let mut check_contents = Contents::open(&repo, &until, false).unwrap();
+        let check = arrived(&mut check_contents, &last, &store, corrupted_tree).unwrap();
         assert_eq!(check.same, 151);
         assert!(check.others.contains(&"d0/f000.txt".to_string()), "{check:?}");
         assert!(check.others.contains(&"extra.txt".to_string()), "{check:?}");
         assert!(check.others.contains(&"sub".to_string()), "{check:?}");
+        let mut single_contents = Contents::open(&repo, &until, true).unwrap();
+        let check_single = arrived(&mut single_contents, &last, &store, corrupted_tree).unwrap();
+        assert_eq!(check, check_single);
 
         // Single-reader (`is_for_others = true`) path produces identical tree and `Arrived`.
         let mut other_store = MemoryStore::default();
@@ -921,8 +1048,16 @@ mod tests {
             let last = trees.compare(None, Some(&format!("{head}^{{tree}}"))).unwrap();
             assert_eq!(last.len(), 2_000);
             run_bench("import_arrived_2000_files", reps, |_| {
-                let mut reader = Reader::open(&imp_repo, Some(until.clone())).unwrap();
-                let res = arrived(&mut reader, &last, &final_store, final_tree).unwrap();
+                let mut contents = Contents::open(&imp_repo, &until, false).unwrap();
+                let res = arrived(&mut contents, &last, &final_store, final_tree).unwrap();
+                assert_eq!(res.same, 2_000);
+                assert!(res.others.is_empty());
+                format!("same={}", res.same)
+            });
+            let mut warm_contents = Contents::open(&imp_repo, &until, false).unwrap();
+            warm_contents.ensure_readers(warm_contents.readers).unwrap();
+            run_bench("import_arrived_2000_files_warm_pool", reps, |_| {
+                let res = arrived(&mut warm_contents, &last, &final_store, final_tree).unwrap();
                 assert_eq!(res.same, 2_000);
                 assert!(res.others.is_empty());
                 format!("same={}", res.same)

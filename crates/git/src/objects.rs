@@ -6,7 +6,7 @@ use knujia_core::time::{Millis, now};
 use knujia_core::{Error, Result, err, fail};
 use std::cmp::Ordering as Cmp;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::process::{ChildStdin, ChildStdout, Stdio};
 use std::sync::Arc;
@@ -39,11 +39,11 @@ impl Until {
 
 /// One `git cat-file` that answers many questions.
 pub struct Reader {
-    _child: Running,
-    ask: ChildStdin,
+    // Dropped before `_child` so stdin and stdout close before the child is ended and reaped.
+    ask: BufWriter<ChildStdin>,
     answer: BufReader<ChildStdout>,
+    _child: Running,
     until: Option<Until>,
-    buf: Vec<u8>,
     line: String,
 }
 
@@ -60,35 +60,56 @@ const LARGEST_COMMIT: u64 = if cfg!(test) { 100 << 10 } else { 1 << 20 };
 const MOST: u32 = 384;
 
 /// So few names fit into any pipe, and neither side ever waits for the other.
-pub const AT_ONCE: usize = 50;
+pub const AT_ONCE: usize = 200;
+/// Cap command bytes per batch well below macOS's 16 KiB pipe buffer so writes never block on long names.
+const MAX_ASK_BYTES: usize = 12 << 10;
 
 impl Reader {
     pub fn open(repo: &Path, until: Option<Until>) -> Result<Reader> {
-        let mut child = spawn(bounded(repo, MOST).args(["cat-file", "--batch-command"]).envs([MEMORY]).stdin(Stdio::piped()).stderr(Stdio::null()))?;
+        let mut child = spawn(bounded(repo, MOST).args(["cat-file", "--batch-command", "--buffer"]).envs([MEMORY]).stdin(Stdio::piped()).stderr(Stdio::null()))?;
         let (ask, answer) = (child.0.stdin.take().expect("it is piped"), child.0.stdout.take().expect("it is piped"));
-        Ok(Reader { _child: child, ask, answer: BufReader::with_capacity(1 << 16, answer), until, buf: Vec::with_capacity(AT_ONCE * 52), line: String::with_capacity(128) })
+        Ok(Reader {
+            ask: BufWriter::with_capacity(16 << 10, ask),
+            answer: BufReader::with_capacity(1 << 16, answer),
+            _child: child,
+            until,
+            line: String::with_capacity(128),
+        })
     }
 
     /// Calls `each` with the content of every object, in this order, or with `None` if it isn't there.
     /// Not at all for what is larger than any file may be here.
-    pub fn each(&mut self, names: &[&str], each: impl FnMut(&str, Option<Vec<u8>>) -> Result<()>) -> Result<()> {
+    pub fn each<'a>(&mut self, names: &[&'a str], each: impl FnMut(&'a str, Option<Vec<u8>>) -> Result<()>) -> Result<()> {
         self.up_to(LARGEST, names, each)
     }
 
-    fn up_to(&mut self, most: u64, names: &[&str], mut each: impl FnMut(&str, Option<Vec<u8>>) -> Result<()>) -> Result<()> {
+    fn up_to<'a>(&mut self, most: u64, names: &[&'a str], mut each: impl FnMut(&'a str, Option<Vec<u8>>) -> Result<()>) -> Result<()> {
         if names.is_empty() {
             return Ok(());
         }
-        let mut fit = Vec::with_capacity(AT_ONCE);
-        for some in names.chunks(AT_ONCE) {
+        let mut fit: Vec<&'a str> = Vec::with_capacity(AT_ONCE);
+        let mut pos = 0;
+        while pos < names.len() {
+            let start = pos;
+            let mut bytes = "flush\n".len();
+            while pos < names.len() && pos - start < AT_ONCE {
+                // Size for the longer `contents <name>\n` line so both passes fit in one non-blocking write.
+                let line_len = "contents ".len() + names[pos].len() + 1;
+                if pos > start && bytes + line_len > MAX_ASK_BYTES {
+                    break;
+                }
+                bytes += line_len;
+                pos += 1;
+            }
+            let some = &names[start..pos];
             self.until.as_ref().map(Until::check).transpose()?;
             // A few bytes can stand for gigabytes, so it is asked first.
             fit.clear();
             self.ask("info", some)?;
-            for name in some {
+            for &name in some {
                 match self.head(name)? {
                     None => each(name, None)?,
-                    Some(size) if size as u64 <= most => fit.push(*name),
+                    Some(size) if size as u64 <= most => fit.push(name),
                     Some(_) => {}
                 }
             }
@@ -115,14 +136,14 @@ impl Reader {
     }
 
     fn ask(&mut self, what: &str, names: &[&str]) -> Result<()> {
-        self.buf.clear();
         for name in names {
-            self.buf.extend_from_slice(what.as_bytes());
-            self.buf.push(b' ');
-            self.buf.extend_from_slice(name.as_bytes());
-            self.buf.push(b'\n');
+            self.ask.write_all(what.as_bytes())?;
+            self.ask.write_all(b" ")?;
+            self.ask.write_all(name.as_bytes())?;
+            self.ask.write_all(b"\n")?;
         }
-        Ok(self.ask.write_all(&self.buf)?)
+        self.ask.write_all(b"flush\n")?;
+        Ok(self.ask.flush()?)
     }
 
     /// How large the next one is, or `None` if it isn't there.
