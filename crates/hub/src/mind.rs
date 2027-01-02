@@ -85,12 +85,12 @@ fn remember_at(tx: &Tx, who: &str, path_id: i64, r: &Read, at: ChangeId, heard: 
     Ok(())
 }
 
-fn cached_path_id<'a>(tx: &Tx, cache: &mut HashMap<&'a str, i64>, path: &'a str) -> Result<i64> {
+fn cached_path_id(tx: &Tx, cache: &mut HashMap<String, i64>, path: &str) -> Result<i64> {
     if let Some(&id) = cache.get(path) {
         return Ok(id);
     }
     let id = tx.path_id(path)?;
-    cache.insert(path, id);
+    cache.insert(path.into(), id);
     Ok(id)
 }
 
@@ -186,10 +186,10 @@ pub fn outdated(ctx: &Ctx, base: Option<ChangeId>) -> Result<()> {
         let base = base.into_iter().chain(w.as_ref().map(|w| w.base)).min().unwrap_or(head.0);
         Ok(Some((now, look(view, who, w.as_ref(), base, head)?)))
     })?;
-    let Some((now, found)) = found else { return Ok(()) };
+    let Some((now, mut found)) = found else { return Ok(()) };
     if !found.is_empty() {
         ctx.project.write(|tx| {
-            let mut ids = HashMap::new();
+            let mut ids = std::mem::take(&mut found.path_ids);
             for (from, to) in &found.moved {
                 let to_id = cached_path_id(tx, &mut ids, to)?;
                 let from_id = cached_path_id(tx, &mut ids, from)?;
@@ -221,6 +221,8 @@ struct Found {
     moved: Vec<(String, String)>,
     /// What the agent knows once it has heard this.
     learned: Vec<Read>,
+    /// Path ids already known from `all_seen`, avoiding repeated `paths` lookups on write.
+    path_ids: HashMap<String, i64>,
     /// Its directory doesn't have the newest trunk.
     is_behind: bool,
 }
@@ -234,15 +236,16 @@ impl Found {
 /// A landing with this many files is a new project. Nobody wants to hear about each of them.
 const MANY: usize = 300;
 
-/// Loads all `seen` rows for one agent together with each path's latest change, using the primary
-/// keys of `seen` `(agent, path, first, last)` and `change_paths` `(path, change)`.
-const ALL_SEEN_SQL: &str = "SELECT p.path, s.first, s.last, s.hash, s.at, s.heard,
+/// Loads all `seen` rows for one agent together with each path's id and latest change, using the
+/// primary keys of `seen` `(agent, path, first, last)` and `change_paths` `(path, change)`.
+const ALL_SEEN_SQL: &str = "SELECT s.path, p.path, s.first, s.last, s.hash, s.at, s.heard,
        (SELECT max(c.change) FROM change_paths c WHERE c.path = s.path)
 FROM seen s
 JOIN paths p ON p.id = s.path
 WHERE s.agent = ?1";
 
 struct SeenPath {
+    id: i64,
     latest: Option<ChangeId>,
     entries: Vec<Seen>,
 }
@@ -266,10 +269,10 @@ fn change_tree(view: &View, id: ChangeId) -> Result<Hash> {
 }
 
 fn all_seen(view: &View, who: &str) -> Result<HashMap<String, SeenPath>> {
-    let rows: Vec<(String, u32, u32, Hash, ChangeId, bool, Option<ChangeId>)> = view.rows(ALL_SEEN_SQL, (who,))?;
+    let rows: Vec<(i64, String, u32, u32, Hash, ChangeId, bool, Option<ChangeId>)> = view.rows(ALL_SEEN_SQL, (who,))?;
     let mut by_path: HashMap<String, SeenPath> = HashMap::new();
-    for (path, first, last, hash, at, heard, latest) in rows {
-        let entry = by_path.entry(path).or_insert_with(|| SeenPath { latest, entries: vec![] });
+    for (id, path, first, last, hash, at, heard, latest) in rows {
+        let entry = by_path.entry(path).or_insert_with(|| SeenPath { id, latest, entries: vec![] });
         entry.entries.push(Seen { lines: (first > 0).then_some((first, last)), hash, at, heard });
     }
     Ok(by_path)
@@ -295,8 +298,11 @@ fn look(view: &View, who: &str, w: Option<&Workspace>, base: ChangeId, (head_id,
         }
         if !is_behind {
             found.paths.push(path.clone());
+            found.path_ids.insert(path.clone(), seen.id);
             paths.insert(path.clone());
-        } else if seen.latest.is_some_and(|max| max > base) || mine.as_ref().is_some_and(|m| m.has(path)) {
+        } else if seen.latest.is_some_and(|max| max > base)
+            || (mine.as_ref().is_some_and(|m| m.has(path)) && find(view, head_tree, path)?.is_none())
+        {
             paths.insert(path.clone());
         }
     }
@@ -306,14 +312,14 @@ fn look(view: &View, who: &str, w: Option<&Workspace>, base: ChangeId, (head_id,
             paths.extend(changed.into_iter().map(|d| d.path));
         }
     }
-    let mut todo: Vec<(String, Vec<Seen>)> = paths
+    let mut todo: Vec<(String, Option<i64>, Vec<Seen>)> = paths
         .into_iter()
-        .map(|path| {
-            let seen = seen_by_path.remove(&path).map_or_else(Vec::new, |s| s.entries);
-            (path, seen)
+        .map(|path| match seen_by_path.remove(&path) {
+            Some(s) => (path, Some(s.id), s.entries),
+            None => (path, None, vec![]),
         })
         .collect();
-    while let Some((path, seen)) = todo.pop() {
+    while let Some((path, path_id, seen)) = todo.pop() {
         let edits = mine.as_ref().is_some_and(|m| m.has(&path));
         let now = find(view, head_tree, &path)?.map(|f| f.hash);
         if is_behind && now.is_none() && !edits {
@@ -324,7 +330,7 @@ fn look(view: &View, who: &str, w: Option<&Workspace>, base: ChangeId, (head_id,
         } else {
             seen.iter().map(|s| s.at).chain(mine.is_some().then_some(base)).min().unwrap_or(base)
         };
-        let steps = steps(view, &path, who, since)?;
+        let steps = steps(view, &path, path_id, who, since)?;
         if steps.is_empty() {
             continue;
         }
@@ -344,7 +350,7 @@ fn look(view: &View, who: &str, w: Option<&Workspace>, base: ChangeId, (head_id,
                 if !is_behind {
                     found.paths.push(to.clone());
                 }
-                todo.push((to, seen));
+                todo.push((to, None, seen));
             }
             found.learned.extend(gone.before.map(|hash| Read { path, hash, lines: None }));
             continue;
@@ -388,6 +394,15 @@ LEFT JOIN paths m ON m.id = cp.moved_from
 WHERE p.path = ?1 AND cp.change > ?2
 ORDER BY cp.change DESC LIMIT 100";
 
+/// Same as [`STEPS_SQL`] when the `paths.id` is already known from [`ALL_SEEN_SQL`].
+const STEPS_BY_ID_SQL: &str = "SELECT c.id, c.agent, c.tree, prev.tree, m.path
+FROM change_paths cp
+JOIN changes c ON c.id = cp.change
+LEFT JOIN changes prev ON prev.id = c.id - 1
+LEFT JOIN paths m ON m.id = cp.moved_from
+WHERE cp.path = ?1 AND cp.change > ?2
+ORDER BY cp.change DESC LIMIT 100";
+
 /// What one change did to a file.
 struct Step {
     id: ChangeId,
@@ -396,8 +411,11 @@ struct Step {
 }
 
 /// The changes that others made to a file, oldest first.
-fn steps(view: &View, path: &str, who: &str, since: ChangeId) -> Result<Vec<Step>> {
-    let rows: Vec<(ChangeId, String, Hash, Option<Hash>, Option<String>)> = view.rows(STEPS_SQL, (path, since))?;
+fn steps(view: &View, path: &str, path_id: Option<i64>, who: &str, since: ChangeId) -> Result<Vec<Step>> {
+    let rows: Vec<(ChangeId, String, Hash, Option<Hash>, Option<String>)> = match path_id {
+        Some(id) => view.rows(STEPS_BY_ID_SQL, (id, since))?,
+        None => view.rows(STEPS_SQL, (path, since))?,
+    };
     let mut steps = Vec::with_capacity(rows.len());
     for (id, agent, tree, before_tree, from) in rows.into_iter().rev() {
         if agent == who {
@@ -1709,6 +1727,18 @@ mod tests {
         assert!(joined.contains("SEARCH m USING INTEGER PRIMARY KEY"), "{joined}");
         assert!(!joined.contains("SCAN "), "unexpected full scan:\n{joined}");
         assert!(!joined.contains("USE TEMP B-TREE"), "unexpected temp sort:\n{joined}");
+
+        let by_id_plan: Vec<String> = env
+            .project
+            .read(|view| {
+                let rows: Vec<(i64, i64, i64, String)> = view.rows(&format!("EXPLAIN QUERY PLAN {STEPS_BY_ID_SQL}"), (1i64, ChangeId(1)))?;
+                Ok(rows.into_iter().map(|(_, _, _, detail)| detail).collect())
+            })
+            .unwrap();
+        let by_id_joined = by_id_plan.join("\n");
+        assert!(by_id_joined.contains("SEARCH cp USING PRIMARY KEY (path=? AND change>?)"), "{by_id_joined}");
+        assert!(!by_id_joined.contains("SCAN "), "unexpected full scan:\n{by_id_joined}");
+        assert!(!by_id_joined.contains("USE TEMP B-TREE"), "unexpected temp sort:\n{by_id_joined}");
     }
 
     // --- Release benchmark ---
