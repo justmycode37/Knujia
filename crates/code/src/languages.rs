@@ -374,4 +374,97 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn role_and_is_whole_match_reference_across_all_languages() {
+        let ref_is_whole = |node: tree_sitter::Node| -> bool {
+            if !node.is_named() {
+                return false;
+            }
+            match node.kind() {
+                "double_quote_scalar" | "single_quote_scalar" | "block_scalar" | "raw_string_literal" | "quoted_key" => true,
+                "string" => node.children(&mut node.walk()).all(|kid| !kid.is_named() || kid.kind() == "escape_sequence"),
+                _ => false,
+            }
+        };
+
+        let samples_dir = format!("{}/tests/samples", env!("CARGO_MANIFEST_DIR"));
+        let mut cases: Vec<(String, Vec<u8>)> = std::fs::read_dir(&samples_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("queue.") && n != "queue.md"))
+            .map(|p| (p.file_name().unwrap().to_str().unwrap().to_string(), std::fs::read(&p).unwrap()))
+            .collect();
+        cases.sort_by(|a, b| a.0.cmp(&b.0));
+
+        // Extra string-heavy and malformed cases exercising 0, 1, 2, 3+ named children and ERROR nodes.
+        let extra: &[(&str, &[u8])] = &[
+            ("s.rs", b"const A: &str = \"\"; const B: &str = \"a\\nb\"; const C: &str = \"\\n\\t\\r\"; const D: &str = r#\"raw\"#; fn broken( { \"unclosed"),
+            ("s.ts", b"const a = \"\"; const b = \"hello\"; const c = \"\\n\\t\"; const d = \"\\n\\t\\r\"; const e = \"a\\nb\\nc\"; const f = `x ${y} z`; const g: string = \"s\";"),
+            ("s.tsx", b"const x = <div a=\"\" b=\"hi\\nthere\" c={\"\\n\\t\\r\"}>hello</div>;"),
+            ("s.js", b"var a = \"\", b = 'x\\ny', c = \"\\n\\t\\r\", d = `${a}`; var broken = { [;"),
+            ("s.py", b"a = \"\"\nb = \"\\n\\t\\r\"\nc = f\"hi {x} \\n there\"\nd = r\"raw\"\ndef broken(:\n"),
+            ("s.go", b"package p\nvar a, b, c = \"\", \"\\n\\t\\r\", `raw`\n"),
+            ("s.java", b"class A { String a = \"\", b = \"\\n\\t\\r\", c = \"hi\\nthere\"; }\n"),
+            ("s.c", b"char *a = \"\", *b = \"\\n\\t\\r\", *c = \"hi\\nthere\";\n"),
+            ("s.cpp", b"auto a = \"\", b = \"\\n\\t\\r\", c = R\"(raw)\";\n"),
+            ("s.cs", b"class A { string a = \"\", b = \"\\n\\t\\r\", c = $\"hi {x}\"; }\n"),
+            ("s.rb", b"a = \"\"\nb = \"\\n\\t\\r\"\nc = \"hi #{x}\"\n"),
+            ("s.php", b"<?php $a = \"\"; $b = \"\\n\\t\\r\"; $c = \"hi $x\";\n"),
+            ("s.swift", b"let a = \"\"\nlet b = \"\\n\\t\\r\"\nlet c = \"hi \\(x)\"\n"),
+            ("s.kt", b"val a = \"\"\nval b = \"\\n\\t\\r\"\nval c = \"hi $x ${y}\"\n"),
+            ("s.sh", b"a=\"\"; b=\"$x\"; c='hi'; d=\"$(cmd)\"\n"),
+            ("s.json", b"{\"a\": \"\", \"b\": \"\\n\\t\\r\", \"c\": \"hi\\nthere\"}\n"),
+            ("s.toml", b"a = \"\"\nb = \"\\n\\t\\r\"\nc = 'lit'\n\"quoted\" = \"val\"\n"),
+            ("s.yaml", b"a: \"\"\nb: \"\\n\\t\\r\"\nc: 'single'\nd: |\n  block\ne: plain\n"),
+            ("s.css", b"a { content: \"\"; font: \"\\n\\t\\r\"; }\n"),
+        ];
+        cases.extend(extra.iter().map(|(p, b)| ((*p).to_string(), b.to_vec())));
+
+        // Verify all 19 languages are covered.
+        let mut seen_langs: Vec<usize> = cases.iter().map(|(p, _)| std::ptr::from_ref(language(p).expect(p)) as usize).collect();
+        seen_langs.sort_unstable();
+        seen_langs.dedup();
+        assert_eq!(seen_langs.len(), ROWS.len());
+
+        for (path, text) in &cases {
+            let parsed = crate::tree::parse(path, text).unwrap();
+            let lang = parsed.language;
+            let mut cursor = parsed.tree.root_node().walk();
+            loop {
+                let node = cursor.node();
+                // Verify node.is_named() agrees with static grammar metadata for all non-ERROR nodes.
+                assert_eq!(
+                    node.is_named(),
+                    node.is_error() || lang.grammar.node_kind_is_named(node.kind_id()),
+                    "{path}: is_named mismatch for kind={} id={}",
+                    node.kind(),
+                    node.kind_id()
+                );
+                // Verify is_whole matches reference verbatim.
+                assert_eq!(
+                    lang.is_whole(node),
+                    ref_is_whole(node),
+                    "{path}: is_whole mismatch for kind={} range={:?}",
+                    node.kind(),
+                    node.byte_range()
+                );
+                // Verify role matches explicit is_named check.
+                let ref_role = if node.is_named() { lang.roles.get(node.kind_id() as usize).copied().unwrap_or(Role::Other) } else { Role::Other };
+                assert_eq!(lang.role(node), ref_role, "{path}: role mismatch for kind={}", node.kind());
+
+                if cursor.goto_first_child() {
+                    continue;
+                }
+                while !cursor.goto_next_sibling() {
+                    if !cursor.goto_parent() {
+                        break;
+                    }
+                }
+                if cursor.node() == parsed.tree.root_node() {
+                    break;
+                }
+            }
+        }
+    }
 }
