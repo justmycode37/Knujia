@@ -1,6 +1,6 @@
 //! What the parts of a text are, for people who read it: a comment, a word of the language, a string.
 
-use crate::languages::Role;
+use crate::languages::{COMMENT, ITEM, NUMBER, SKIP, VALUE_ANY, WHOLE_ALWAYS, WHOLE_STRING, WORD};
 use crate::tree::parse;
 use std::ops::Range;
 
@@ -15,46 +15,114 @@ pub enum Colour {
     Name,
 }
 
+#[inline(always)]
+fn push_colour(all: &mut Vec<(Range<usize>, Colour)>, before: &mut usize, whole: tree_sitter::Node, end: usize, colour: Colour) {
+    let nothing_between = all.last().is_some_and(|(last, _)| last.end >= *before);
+    *before = end;
+    // What belongs together is one part, with what no leaf stands for: spaces, or the inside of a string.
+    match all.last_mut() {
+        Some((last, same)) if *same == colour && nothing_between => last.end = end.max(last.end),
+        _ => {
+            let start = whole.start_byte();
+            if start < end {
+                all.push((start..end, colour));
+            }
+        }
+    }
+}
+
 /// The parts that have a colour, from first to last. An unknown language has none.
 pub fn colours(path: &str, text: &[u8]) -> Vec<(Range<usize>, Colour)> {
     let Some(parsed) = parse(path, text) else { return vec![] };
-    let mut all: Vec<(Range<usize>, Colour)> = vec![];
-    let mut before = 0;
-    parsed.leaves(parsed.tree.root_node(), |node, parent| {
-        // Some languages have only the `//` of a comment as a leaf.
-        let whole = parent.filter(|p| p.kind().contains("comment")).unwrap_or(node);
-        let range = whole.byte_range();
-        let nothing_between = all.last().is_some_and(|(last, _)| last.end >= before);
-        before = range.end;
-        let is = |what: &[&str]| [Some(node), parent].into_iter().flatten().any(|n| what.iter().any(|w| n.kind().contains(w)));
-        let is_word = || !node.is_named() && node.kind().starts_with(|c: char| c.is_ascii_alphabetic());
-        let is_name = || parent.is_some_and(|p| matches!(parsed.role(p), Role::Item(_)) && p.child_by_field_name("name") == Some(node));
-        let colour = match () {
-            () if is(&["comment"]) => Colour::Comment,
-            // Code inside of a string, as in `${next()}`, and what YAML says without quotes.
-            () if is(&["interpolation", "substitution", "expansion", "plain_scalar"]) => return,
-            () if is_name() => Colour::Name,
-            () if is_word() => Colour::Word,
-            () if is(&["string", "heredoc", "char_literal", "character_literal", "rune_literal", "scalar"]) || is_number(node.kind()) => Colour::Value,
-            () => return,
-        };
-        // What belongs together is one part, with what no leaf stands for: spaces, or the inside of a string.
-        match all.last_mut() {
-            Some((last, same)) if *same == colour && nothing_between => last.end = range.end.max(last.end),
-            _ if !range.is_empty() => all.push((range, colour)),
-            _ => {}
-        }
-    });
-    all
-}
+    let lang = parsed.language;
+    let mut all: Vec<(Range<usize>, Colour)> = Vec::with_capacity((text.len() / 24).min(32_768));
+    let mut before = 0usize;
+    let mut cursor = parsed.tree.root_node().walk();
+    let mut above: Vec<(tree_sitter::Node<'_>, u16)> = Vec::with_capacity(32);
+    let mut parent_flags = 0u16;
 
-fn is_number(kind: &str) -> bool {
-    ["integer", "float", "number", "int_literal", "decimal"].iter().any(|word| kind.contains(word)) && !kind.contains("type")
+    loop {
+        let node = cursor.node();
+        let flags = lang.flags(node.kind_id());
+
+        if (flags & (WHOLE_ALWAYS | WHOLE_STRING | COMMENT)) == 0 {
+            if cursor.goto_first_child() {
+                above.push((node, parent_flags));
+                parent_flags = flags;
+                continue;
+            }
+        } else if (flags & WHOLE_ALWAYS) != 0 || ((flags & WHOLE_STRING) != 0 && lang.is_whole_string(node)) {
+            // Single whole literal leaf; do not descend.
+        } else if (flags & COMMENT) != 0 && node.descendant_count() == node.child_count() as usize + 1 {
+            // Either a leaf comment or a flat comment whose children are all leaves.
+            let whole = if (parent_flags & COMMENT) != 0 && node.child_count() == 0 {
+                above.last().map_or(node, |(p, _)| *p)
+            } else {
+                node
+            };
+            push_colour(&mut all, &mut before, whole, whole.end_byte(), Colour::Comment);
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    return all;
+                }
+                if let Some((_, prev_flags)) = above.pop() {
+                    parent_flags = prev_flags;
+                }
+            }
+            continue;
+        } else if cursor.goto_first_child() {
+            above.push((node, parent_flags));
+            parent_flags = flags;
+            continue;
+        }
+
+        let both = flags | parent_flags;
+        if ((both & (COMMENT | VALUE_ANY)) | (flags & (WORD | NUMBER)) | (parent_flags & ITEM)) == 0 {
+            before = node.end_byte();
+        } else if (both & COMMENT) != 0 {
+            // Some languages have only the `//` of a comment as a leaf.
+            let whole = if (parent_flags & COMMENT) != 0 { above.last().map_or(node, |(p, _)| *p) } else { node };
+            push_colour(&mut all, &mut before, whole, whole.end_byte(), Colour::Comment);
+        } else if (both & SKIP) != 0 {
+            // Code inside of a string, as in `${next()}`, and what YAML says without quotes.
+            before = node.end_byte();
+        } else {
+            let colour = if (parent_flags & ITEM) != 0
+                && let Some(f_name) = lang.f_name
+                && cursor.field_id() == Some(f_name)
+                && above.last().is_some_and(|(p, _)| p.child_by_field_id(f_name.get()) == Some(node))
+            {
+                Some(Colour::Name)
+            } else if (flags & WORD) != 0 {
+                Some(Colour::Word)
+            } else if (both & VALUE_ANY) != 0 || (flags & NUMBER) != 0 {
+                Some(Colour::Value)
+            } else {
+                None
+            };
+            let end = node.end_byte();
+            if let Some(colour) = colour {
+                push_colour(&mut all, &mut before, node, end, colour);
+            } else {
+                before = end;
+            }
+        }
+
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return all;
+            }
+            if let Some((_, prev_flags)) = above.pop() {
+                parent_flags = prev_flags;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::languages::Role;
 
     /// Verbatim reference copy of the original `colours` implementation for differential testing.
     fn colours_reference(path: &str, text: &[u8]) -> Vec<(Range<usize>, Colour)> {
