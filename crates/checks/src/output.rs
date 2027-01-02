@@ -1,7 +1,9 @@
 //! Finds the lines that say why a command failed. An agent pays for every line it reads, and the
 //! reason is rarely at the very end.
 
+#[cfg(test)]
 use knujia_core::reply::short;
+use std::borrow::Cow;
 use std::path::Path;
 
 const LINES: usize = 28;
@@ -75,35 +77,207 @@ pub fn telling(output: &[u8], dir: &Path) -> String {
     out
 }
 
-/// A line as it would look on a terminal in the end, without colours.
-fn plain(line: &str) -> String {
-    let line = line.trim_end();
-    let line = line.rsplit('\r').next().unwrap_or(line);
-    let mut out = String::new();
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\x1b' if chars.next_if_eq(&'[').is_some() => _ = chars.find(|c| c.is_ascii_alphabetic()),
-            '\x1b' if chars.next_if_eq(&']').is_some() => _ = chars.find(|c| *c == '\x07' || *c == '\\'),
-            '\x1b' => _ = chars.next(),
-            '\t' => out.push('\t'),
-            c if c.is_control() => {}
-            c => out.push(c),
+/// Printable ASCII plus `\t`: never needs escape stripping or UTF-8 decoding in [`plain_into`].
+#[inline(always)]
+fn is_plain_ascii(b: u8) -> bool {
+    (b.wrapping_sub(0x20) < 0x5f) | (b == b'\t')
+}
+
+#[inline(always)]
+fn is_digit(b: u8) -> bool {
+    b.wrapping_sub(b'0') < 10
+}
+
+/// Offset of the first non-plain-ASCII byte, or `bytes.len()` if all bytes are plain ASCII.
+#[inline]
+fn first_non_plain_ascii(bytes: &[u8]) -> usize {
+    let (chunks, rem) = bytes.as_chunks::<32>();
+    let mut i = 0;
+    for chunk in chunks {
+        if !chunk.iter().fold(true, |ok, &b| ok & is_plain_ascii(b)) {
+            return i + chunk.iter().position(|&b| !is_plain_ascii(b)).unwrap_or(0);
+        }
+        i += 32;
+    }
+    if rem.iter().fold(true, |ok, &b| ok & is_plain_ascii(b)) {
+        return bytes.len();
+    }
+    i + rem.iter().position(|&b| !is_plain_ascii(b)).unwrap_or(0)
+}
+
+/// Last ASCII digit index in `bytes`, scanning 32-byte chunks backwards.
+#[inline]
+fn last_ascii_digit(bytes: &[u8]) -> Option<usize> {
+    let mut end = bytes.len();
+    while end >= 32 {
+        let start = end - 32;
+        let chunk = &bytes[start..end];
+        if chunk.iter().fold(false, |found, &b| found | is_digit(b)) {
+            return chunk.iter().rposition(|&b| is_digit(b)).map(|p| start + p);
+        }
+        end = start;
+    }
+    bytes[..end].iter().rposition(|&b| is_digit(b))
+}
+
+#[inline]
+fn trim_end_fast(s: &str) -> &str {
+    match s.as_bytes().last() {
+        Some(&b) if b > 0x20 && b < 0x80 => s,
+        _ => s.trim_end(),
+    }
+}
+
+/// Truncates `out` in place to at most `max` chars with a trailing `…`, matching `short(out, max)`.
+#[inline]
+fn short_in_place(out: &mut String, max: usize) {
+    if out.len() <= max {
+        return;
+    }
+    let keep = max.saturating_sub(1);
+    if out.is_ascii() {
+        out.truncate(keep);
+        out.push('…');
+        return;
+    }
+    if let Some((idx, c)) = out.char_indices().nth(keep)
+        && idx + c.len_utf8() < out.len()
+    {
+        out.truncate(idx);
+        out.push('…');
+    }
+}
+
+fn plain_slow(line: &str, out: &mut String) {
+    out.clear();
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if is_plain_ascii(b) {
+            let max_take = 2001 - out.len();
+            let avail = (bytes.len() - i).min(max_take);
+            let run = 1 + first_non_plain_ascii(&bytes[i + 1..i + avail]);
+            out.push_str(&line[i..i + run]);
+            i += run;
+        } else if b == b'\x1b' {
+            i += 1;
+            if i < bytes.len() {
+                match bytes[i] {
+                    b'[' => {
+                        i += 1;
+                        while i < bytes.len() {
+                            let c = bytes[i];
+                            i += 1;
+                            if c.is_ascii_alphabetic() {
+                                break;
+                            }
+                        }
+                    }
+                    b']' => {
+                        i += 1;
+                        while i < bytes.len() {
+                            let c = bytes[i];
+                            i += 1;
+                            if c == 0x07 || c == b'\\' {
+                                break;
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Some(c) = line[i..].chars().next() {
+                            i += c.len_utf8();
+                        }
+                    }
+                }
+            }
+        } else if b < 0x80 {
+            i += 1;
+        } else {
+            let Some(c) = line[i..].chars().next() else { break };
+            i += c.len_utf8();
+            if !c.is_control() {
+                out.push(c);
+            }
         }
         if out.len() > 2000 {
             break;
         }
     }
-    short(out.trim_end(), 220)
+    let trimmed_len = trim_end_fast(out).len();
+    out.truncate(trimmed_len);
+    short_in_place(out, 220);
+}
+
+/// Terminal-visible form of `line`, borrowing directly on clean ASCII `<= 220` bytes and otherwise
+/// writing into `buf`.
+fn plain_into<'a>(line: &'a str, buf: &'a mut String) -> &'a str {
+    let line = trim_end_fast(line);
+    if line.len() <= 2000 && first_non_plain_ascii(line.as_bytes()) == line.len() {
+        if line.len() <= 220 {
+            return line;
+        }
+        buf.clear();
+        buf.push_str(&line[..219]);
+        buf.push('…');
+        return buf.as_str();
+    }
+    let line = match line.as_bytes().iter().rposition(|&b| b == b'\r') {
+        Some(pos) => &line[pos + 1..],
+        None => line,
+    };
+    let scan_len = line.len().min(2001);
+    if first_non_plain_ascii(&line.as_bytes()[..scan_len]) == scan_len {
+        let trimmed = if line.len() > 2000 { line[..2001].trim_ascii_end() } else { line };
+        if trimmed.len() <= 220 {
+            return trimmed;
+        }
+        buf.clear();
+        buf.push_str(&trimmed[..219]);
+        buf.push('…');
+        return buf.as_str();
+    }
+    plain_slow(line, buf);
+    buf.as_str()
+}
+
+/// A line as it would look on a terminal in the end, without colours.
+fn plain(line: &str) -> String {
+    let mut buf = String::new();
+    plain_into(line, &mut buf).to_owned()
 }
 
 /// The last number in an output: "p99: 4.25 ms" gives 4.25.
 pub fn last_number(output: &[u8]) -> Option<f64> {
-    let text = String::from_utf8_lossy(output);
-    let lines = text.lines().rev().map(plain);
-    lines.into_iter().find_map(|line| {
-        line.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-')).rev().find_map(|word| word.trim_end_matches('.').parse().ok().filter(|n: &f64| n.is_finite()))
-    })
+    let mut end = output.len();
+    let mut plain_buf = String::new();
+    while let Some(digit_pos) = last_ascii_digit(&output[..end]) {
+        let line_start = output[..digit_pos].iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1);
+        let raw = match output[digit_pos..end].iter().position(|&b| b == b'\n') {
+            Some(rel) => {
+                let raw = &output[line_start..digit_pos + rel];
+                raw.strip_suffix(b"\r").unwrap_or(raw)
+            }
+            None => &output[line_start..end],
+        };
+        let text = match std::str::from_utf8(raw) {
+            Ok(s) => Cow::Borrowed(s),
+            Err(_) => String::from_utf8_lossy(raw),
+        };
+        let line = plain_into(&text, &mut plain_buf);
+        if let Some(n) = line
+            .split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+            .rev()
+            .find_map(|word| word.trim_end_matches('.').parse().ok().filter(|n: &f64| n.is_finite()))
+        {
+            return Some(n);
+        }
+        if line_start == 0 {
+            break;
+        }
+        end = line_start;
+    }
+    None
 }
 
 /// How many tests a command says it has run, all its summaries together. Nearly every runner says
