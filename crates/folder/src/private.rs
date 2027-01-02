@@ -57,64 +57,123 @@ fn push_window<const N: usize>(buf: &mut [u8; N], len: &mut usize, bytes: &[u8])
     *len += bytes.len();
 }
 
-/// Horspool scan for `KEY_END`, skipping 16 bytes at a time over ordinary base64 text.
-fn contains_key_end(haystack: &[u8]) -> bool {
-    const SHIFT: [u8; 256] = {
-        let mut table = [16u8; 256];
-        let mut i = 0;
-        while i < 15 {
-            table[KEY_END[i] as usize] = (15 - i) as u8;
-            i += 1;
-        }
-        table
-    };
-    if haystack.len() < KEY_END.len() {
-        return false;
-    }
-    let last = haystack.len() - KEY_END.len();
-    let mut i = 0;
-    while i <= last {
-        let tail = haystack[i + 15];
-        if tail == b'-' && &haystack[i..i + 16] == KEY_END {
+#[inline(always)]
+fn space_mask(w: u64) -> u64 {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const SP: u64 = 0x2020_2020_2020_2020;
+    let x = w ^ SP;
+    x.wrapping_sub(LO) & !x & HI
+}
+
+#[inline(always)]
+fn read_u64_le(bytes: &[u8]) -> u64 {
+    u64::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]])
+}
+
+#[inline(always)]
+fn check_mask(haystack: &[u8], base: usize, mut mask: u64) -> bool {
+    while mask != 0 {
+        let j = base + (mask.trailing_zeros() >> 3) as usize;
+        if haystack[j + 8] == b'K' && &haystack[j..j + 16] == KEY_END {
             return true;
         }
-        i += SHIFT[tail as usize] as usize;
+        mask &= mask - 1;
     }
     false
 }
 
-/// Streams a `.pem`/`.key`/`.p8` file in 64 KiB stack chunks looking for `PRIVATE KEY-----`.
+/// SWAR scan for `KEY_END` anchored on its internal space byte (`KEY_END[7] == b' '`), scanning
+/// 32 bytes per iteration over base64 text where spaces never occur.
+fn contains_key_end(haystack: &[u8]) -> bool {
+    if haystack.len() < KEY_END.len() {
+        return false;
+    }
+    let search = &haystack[7..haystack.len() - 8];
+    let mut i = 0;
+    while i + 32 <= search.len() {
+        let m0 = space_mask(read_u64_le(&search[i..]));
+        let m1 = space_mask(read_u64_le(&search[i + 8..]));
+        let m2 = space_mask(read_u64_le(&search[i + 16..]));
+        let m3 = space_mask(read_u64_le(&search[i + 24..]));
+        if (m0 | m1 | m2 | m3) != 0
+            && (check_mask(haystack, i, m0)
+                || check_mask(haystack, i + 8, m1)
+                || check_mask(haystack, i + 16, m2)
+                || check_mask(haystack, i + 24, m3))
+        {
+            return true;
+        }
+        i += 32;
+    }
+    while i + 8 <= search.len() {
+        let m = space_mask(read_u64_le(&search[i..]));
+        if m != 0 && check_mask(haystack, i, m) {
+            return true;
+        }
+        i += 8;
+    }
+    while i < search.len() {
+        if search[i] == b' ' && haystack[i + 8] == b'K' && &haystack[i..i + 16] == KEY_END {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+thread_local! {
+    static STREAM_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Streams a `.pem`/`.key`/`.p8` file in reusable 128 KiB chunks looking for `PRIVATE KEY-----`.
 fn is_private_key_stream(dir: BorrowedFd, name: &str) -> bool {
     const OVERLAP: usize = KEY_END.len() - 1;
-    let mut buf = [0u8; 65536];
-    let mut tail = [0u8; OVERLAP];
-    let mut tail_len = 0usize;
-    let mut found = false;
-    let res = disk::read_chunks(dir, name, &mut buf, |chunk| {
-        if tail_len > 0 {
-            let take = chunk.len().min(OVERLAP);
-            let mut bridge = [0u8; OVERLAP * 2];
-            bridge[..tail_len].copy_from_slice(&tail[..tail_len]);
-            bridge[tail_len..tail_len + take].copy_from_slice(&chunk[..take]);
-            if contains_key_end(&bridge[..tail_len + take]) {
+    const CHUNK: usize = 128 << 10;
+    STREAM_BUF.with(|cell| {
+        let mut owned;
+        let mut borrowed = cell.try_borrow_mut().ok();
+        let buf = match borrowed.as_deref_mut() {
+            Some(buf) => {
+                if buf.is_empty() {
+                    buf.resize(CHUNK, 0);
+                }
+                buf
+            }
+            None => {
+                owned = vec![0u8; CHUNK];
+                &mut owned
+            }
+        };
+        let mut tail = [0u8; OVERLAP];
+        let mut tail_len = 0usize;
+        let mut found = false;
+        let res = disk::read_chunks(dir, name, buf, |chunk| {
+            if tail_len > 0 {
+                let take = chunk.len().min(OVERLAP);
+                let mut bridge = [0u8; OVERLAP * 2];
+                bridge[..tail_len].copy_from_slice(&tail[..tail_len]);
+                bridge[tail_len..tail_len + take].copy_from_slice(&chunk[..take]);
+                if contains_key_end(&bridge[..tail_len + take]) {
+                    found = true;
+                    return false;
+                }
+            }
+            if contains_key_end(chunk) {
                 found = true;
                 return false;
             }
-        }
-        if contains_key_end(chunk) {
-            found = true;
-            return false;
-        }
-        push_window(&mut tail, &mut tail_len, chunk);
-        true
-    });
-    res.is_ok_and(|kind| kind.is_some()) && found
+            push_window(&mut tail, &mut tail_len, chunk);
+            true
+        });
+        res.is_ok_and(|kind| kind.is_some()) && found
+    })
 }
 
 /// Streams only the leading whitespace and first line of a non-key-extension file, exiting on the
-/// first chunk for almost all files.
+/// first 512-byte chunk for almost all files.
 fn is_private_key_first_line(dir: BorrowedFd, name: &str) -> bool {
-    let mut buf = [0u8; 4096];
+    let mut buf = [0u8; 512];
     let mut started = false;
     let mut matched = 0usize;
     let mut failed = false;
@@ -551,7 +610,9 @@ mod tests {
             ("begin_ws_eof.txt", b"-----BEGIN    \t\r".to_vec()),
             ("double_space.txt", b"-----BEGIN  PRIVATE KEY-----".to_vec()),
             ("only_ws.txt", vec![b' '; 10_000]),
-            // Chunk-boundary (4096) straddling for first-line streaming.
+            // Chunk-boundary (512 & 4096) straddling for first-line streaming.
+            ("chunk_split_start_512.txt", [vec![b' '; 507], b"-----BEGIN PRIVATE KEY-----\n".to_vec()].concat()),
+            ("chunk_split_space_512.txt", [b"-----BEGIN ".as_slice(), &vec![b'A'; 494], b"PRIVATE KEY-----\n".as_slice()].concat()),
             ("chunk_split_start.txt", [vec![b' '; 4091], b"-----BEGIN PRIVATE KEY-----\n".to_vec()].concat()),
             ("chunk_exact_start.txt", [vec![b' '; 4085], b"-----BEGIN PRIVATE KEY-----".to_vec()].concat()),
             ("chunk_split_space.txt", [b"-----BEGIN ".as_slice(), &vec![b'A'; 4078], b"PRIVATE KEY-----\n".as_slice()].concat()),
@@ -577,9 +638,9 @@ mod tests {
             ("upper.P8", b"prefix PRIVATE KEY----- suffix".to_vec()),
         ];
 
-        // Boundary-straddling `.pem` files around 4 KiB, 16 KiB, 32 KiB, and 64 KiB chunk sizes.
+        // Boundary-straddling `.pem` files around 512 B, 4 KiB, 16 KiB, 32 KiB, 64 KiB, and 128 KiB chunk sizes.
         let mut boundary_names = Vec::new();
-        for base in [4096usize, 16384, 32768, 65536] {
+        for base in [512usize, 4096, 16384, 32768, 65536, 131072] {
             for delta in 1usize..=16 {
                 let offset = base - delta;
                 let name = format!("boundary_{base}_{delta}.pem");
@@ -618,6 +679,7 @@ mod tests {
             "crlf_key.txt", "leading_ws_key.txt", "leading_vtab.txt", "inner_vtab.txt", "trailing_ws_long_ok.txt",
             "trailing_ws_long_bad.txt", "long_first_line_ok.txt", "long_first_line_bad.txt", "tab_in_end.txt",
             "short_end.txt", "begin_only.txt", "begin_ws_eof.txt", "double_space.txt", "only_ws.txt",
+            "chunk_split_start_512.txt", "chunk_split_space_512.txt",
             "chunk_split_start.txt", "chunk_exact_start.txt", "chunk_split_space.txt", "chunk_split_crlf.txt",
             "large_8mb_plain.bin", "large_8mb_key.txt", ".env", ".env.local", "id_rsa", "bundle.p12",
             "README", "readme", "empty.pem", "no_key.pem", "mid_key.pem", "dashes.key", "almost.p8",
