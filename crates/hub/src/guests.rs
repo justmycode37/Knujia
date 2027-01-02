@@ -505,3 +505,53 @@ fn add_passkey(db: &Connection, person: &str, NewPasskey { name, key, label }: N
     }
     Ok(at + waits)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::people::add_person;
+
+    fn people(dir: &std::path::Path) -> People {
+        let p = People::open_or_mend(&dir.join("hub.db"), &dir.join("copy.db")).unwrap();
+        _ = p.origin.set("https://hub.example".into());
+        _ = p.front.set("0123456789abcdef0123456789abcdef".into());
+        p
+    }
+
+    #[test]
+    fn ways_in_leave_and_sign_out_cascade_through_via_passkeys_and_invitations() {
+        let dir = tempfile::tempdir().unwrap();
+        let people = people(dir.path());
+        let kim_pc = people.own("kim", None).unwrap();
+        let kim_pc_hash = Hash::of(kim_pc.as_bytes());
+        let site = people.begin("kim", "site", |_| false).unwrap();
+
+        // Add a second computer, a browser, a passkey via the second computer, and an invitation via the second computer.
+        let kim_pc2 = people.let_in_person("kim", Some(kept(kim_pc_hash)), "laptop").unwrap();
+        let kim_pc2_hash = Hash::of(kim_pc2.as_bytes());
+        let kim_browser = people.let_in_person("kim", Some(kept(kim_pc_hash)), &format!("{BROWSER}Mac")).unwrap();
+        let kim_browser_hash = Hash::of(kim_browser.as_bytes());
+        people.add_passkey("kim", NewPasskey { name: b"pk-new", key: b"key-new", label: "Phone" }, kim_pc2_hash).unwrap();
+        let open_code = people.invite(&site, "kim", Some(kim_pc2_hash)).unwrap();
+        let used_code = people.invite(&site, "kim", Some(kim_pc2_hash)).unwrap();
+        people.accept(Some(&used_code), Guest::New("ben", None), None).unwrap();
+        people.write(|db| add_person(db, "eve")).unwrap();
+
+        assert_eq!(people.ways_in("kim").unwrap().len(), 6);
+
+        // Browser leaves cleanly; other ways remain.
+        people.leave("kim", kim_browser_hash).unwrap();
+        assert!(people.who(&kim_browser).is_none());
+        assert_eq!(people.ways_in("kim").unwrap().len(), 5);
+
+        // Signing out from `kim_pc` revokes `kim_pc2`, its new passkey, and its open invitation, and reports `ben`.
+        let out = people.sign_out("kim", kim_pc_hash).unwrap();
+        assert_eq!(out.signed_out, 1);
+        assert_eq!(out.left, 0);
+        assert_eq!(out.came.len(), 1);
+        assert_eq!(out.came[0].person, "ben");
+        assert!(people.who(&kim_pc2).is_none());
+        assert!(people.invitation(&open_code).is_err());
+        assert!(people.passkeys_of("kim").unwrap().is_empty());
+    }
+}
