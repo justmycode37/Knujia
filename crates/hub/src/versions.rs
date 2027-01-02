@@ -93,13 +93,15 @@ pub struct Versions {
     pub still: Known<bool>,
     pub footprints: Known<Footprint, 1000>,
     pub glances: Known<String, 1000>,
+    /// Whether merging a workspace onto trunk collides and whether edits remain (taken.rs).
+    pub merges: Known<(bool, bool), 4_000>,
     /// How much of each language is in a directory (view/made.rs).
     pub weights: Known<BTreeMap<usize, u64>, 50_000>,
 }
 
 impl Default for Versions {
     fn default() -> Self {
-        Versions { files: Kept::new(4_000, 64 << 20), collisions: Known::default(), rebased: Rebased::default(), still: Known::default(), footprints: Known::default(), glances: Known::default(), weights: Known::default() }
+        Versions { files: Kept::new(4_000, 64 << 20), collisions: Known::default(), rebased: Rebased::default(), still: Known::default(), footprints: Known::default(), glances: Known::default(), merges: Known::default(), weights: Known::default() }
     }
 }
 
@@ -254,8 +256,13 @@ mod tests {
             project.forget_versions();
             before.versions.read("a.rs", hash, b"fn a() {}");
             before.versions.still.insert("a.rs", &[Some(hash)], true);
+            before.versions.merges.insert("", &[Some(hash), Some(hash), Some(hash)], (true, false));
             project.read(|after| {
-                assert!(after.versions.files.get(&key("a.rs", &[Some(hash)])).is_none() && after.versions.still.peek("a.rs", &[Some(hash)]).is_none());
+                assert!(
+                    after.versions.files.get(&key("a.rs", &[Some(hash)])).is_none()
+                        && after.versions.still.peek("a.rs", &[Some(hash)]).is_none()
+                        && after.versions.merges.peek("", &[Some(hash), Some(hash), Some(hash)]).is_none()
+                );
                 Ok(())
             })
         }).unwrap();

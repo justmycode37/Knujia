@@ -58,6 +58,10 @@ pub fn basis(view: &View, draft: &mut Draft, w: &Workspace) -> Result<Hash> {
     if w.tree == w.base_tree && view.is_person(&w.agent)? {
         return Ok(w.base_tree);
     }
+    basis_with(view, draft, w, &all(view, w)?)
+}
+
+fn basis_with(view: &View, draft: &mut Draft, w: &Workspace, taken: &[Taken]) -> Result<Hash> {
     let own: Vec<Submission> = view.all("WHERE workspace = ?1 AND state = 'landed' AND change > ?2", (w.id, w.base))?;
     let mut over = vec![];
     for s in &own {
@@ -65,7 +69,7 @@ pub fn basis(view: &View, draft: &mut Draft, w: &Workspace) -> Result<Hash> {
         over.push((s.change, [basis_of(view, draft, s, from)?, to]));
     }
     // What went with its own change is in there as it was handed in.
-    over.extend(all(view, w)?.iter().filter(|t| t.landed > Some(w.base) && own.iter().all(|s| s.change != t.landed)).map(|t| (t.landed, [t.base_tree, t.tree])));
+    over.extend(taken.iter().filter(|t| t.landed > Some(w.base) && own.iter().all(|s| s.change != t.landed)).map(|t| (t.landed, [t.base_tree, t.tree])));
     over.sort_by_key(|(change, _)| *change);
     over.into_iter().try_fold(w.base_tree, |tree, (_, edits)| Ok(add(draft, tree, edits)?.0))
 }
@@ -130,9 +134,33 @@ fn decided(tx: &Tx, by: WorkspaceId) -> Result<()> {
 /// What a person has edited and no folder of theirs shows: it didn't fit what else they have. A review that
 /// they come back from only hides it for a while.
 fn is_apart(view: &View, w: &Workspace) -> Result<bool> {
-    let shown = work::current(view, &w.agent)?.map(|now| now.id);
-    Ok(w.state == WorkState::Active && w.review.is_none() && view.is_person(&w.agent)? && shown != Some(w.id)
-        && view.value::<i64>("SELECT 1 FROM workspaces WHERE id = ?1 AND went_to = ?2", (w.id, shown))?.is_none())
+    if w.state != WorkState::Active || w.review.is_some() {
+        return Ok(false);
+    }
+    let Some(agent) = view.agent(&w.agent)? else { return Ok(false) };
+    if !agent.person {
+        return Ok(false);
+    }
+    let shown = shown_workspace(view, &agent, Some(w.id))?;
+    is_apart_from(view, w.id, shown)
+}
+
+fn shown_workspace(view: &View, agent: &Agent, known_active: Option<WorkspaceId>) -> Result<Option<WorkspaceId>> {
+    match agent.workspace {
+        Some(id) if known_active == Some(id) => Ok(Some(id)),
+        Some(id) => view.value("SELECT id FROM workspaces WHERE id = ?1 AND state = 'active'", (id,)),
+        None => Ok(None),
+    }
+}
+
+fn is_apart_from(view: &View, id: WorkspaceId, shown: Option<WorkspaceId>) -> Result<bool> {
+    if shown == Some(id) {
+        return Ok(false);
+    }
+    match shown {
+        Some(shown) => Ok(view.value::<i64>("SELECT 1 FROM workspaces WHERE id = ?1 AND went_to = ?2", (id, shown))?.is_none()),
+        None => Ok(true),
+    }
 }
 
 /// Somebody needed no edits. Where trunk and the person had different versions, they have seen both, and
@@ -196,13 +224,23 @@ pub struct Offer {
 }
 
 pub fn offer(view: &View, draft: &mut Draft, person: &Workspace, me: Option<&Workspace>) -> Result<Offer> {
-    let mut offer = Offer { tree: basis(view, draft, person)?, others: BTreeMap::new(), free: vec![] };
+    let taken = all(view, person)?;
+    let from = if person.tree == person.base_tree && view.is_person(&person.agent)? {
+        person.base_tree
+    } else {
+        basis_with(view, draft, person, &taken)?
+    };
+    offer_from(view, draft, person, from, taken, me)
+}
+
+fn offer_from(view: &View, draft: &mut Draft, person: &Workspace, from: Hash, taken: Vec<Taken>, me: Option<&Workspace>) -> Result<Offer> {
+    let mut offer = Offer { tree: from, others: BTreeMap::new(), free: vec![] };
     for s in view.all::<Submission>("WHERE workspace = ?1 AND state = 'open' ORDER BY id", (person.id,))? {
         let [from, to] = s.as_handed();
         let edits = [basis_of(view, draft, &s, from)?, to];
         offer.is_brought(draft, edits, Some(&person.agent))?;
     }
-    let open: Vec<Taken> = all(view, person)?.into_iter().filter(|t| t.landed.is_none()).collect();
+    let open: Vec<Taken> = taken.into_iter().filter(|t| t.landed.is_none()).collect();
     let holders = if open.is_empty() { BTreeMap::new() } else { holders(view, me.map_or(WorkspaceId(0), |me| me.id))? };
     let mine: BTreeSet<i64> = those(view, me.map_or(&[], |me| &me.taken))?.iter().map(|t| t.id).collect();
     for t in open {
@@ -319,27 +357,76 @@ pub fn not_on_trunk(view: &View, stuck: bool) -> Result<Vec<String>> {
     left(view, stuck, None)
 }
 
+const MERGE_OPTIONS: Options = Options { labels: None, syntax: Some(&knujia_code::Meaning) };
+
+/// Whether merging `yours` from `from` onto `trunk` collides and whether any edits remain on top of
+/// `trunk`, without computing unsettled markers or packing new objects.
+fn merge_status(view: &View, draft: &Draft, from: Hash, yours: Hash, trunk: Hash) -> Result<(bool, bool)> {
+    if from == trunk {
+        return Ok((false, yours != trunk));
+    }
+    if from == yours || yours == trunk {
+        return Ok((false, false));
+    }
+    let status = view.versions.merges.get("", &[Some(from), Some(yours), Some(trunk)], || {
+        let mut scratch = Draft::new(draft);
+        let (tree, merged) = merge_trees(&mut scratch, from, yours, trunk, &MERGE_OPTIONS)?;
+        Ok((!merged.conflicts.is_empty(), tree != trunk))
+    })?;
+    Ok(*status)
+}
+
+// Force `workspaces_active` so `ORDER BY id DESC` never falls back to scanning closed workspaces.
+const LEFT_ALL_SQL: &str = "INDEXED BY workspaces_active
+    WHERE state = 'active' AND review IS NULL AND tree <> base_tree
+      AND (task IS NULL AND updated > ?1 OR agent IN (SELECT name FROM agents WHERE person))
+    ORDER BY id DESC";
+const LEFT_STUCK_SQL: &str = "INDEXED BY workspaces_active
+    WHERE state = 'active' AND review IS NULL AND tree <> base_tree
+      AND agent IN (SELECT name FROM agents WHERE person)
+    ORDER BY id DESC";
+
 /// `about`: of what agents have left, only what has to do with these files.
 fn left(view: &View, stuck: bool, about: Option<&[String]>) -> Result<Vec<String>> {
     // What went unnoticed for long is hardly what somebody means.
     const LEFT: usize = 3;
-    let all: Vec<Workspace> = view.all(
-        "WHERE state = 'active' AND review IS NULL AND tree <> base_tree AND (task IS NULL AND updated > ?1 OR agent IN (SELECT name FROM agents WHERE person)) ORDER BY id DESC",
-        (now() - 24 * 3_600_000,),
-    )?;
+    let workspaces: Vec<Workspace> = if stuck {
+        view.all(LEFT_STUCK_SQL, ())?
+    } else {
+        view.all(LEFT_ALL_SQL, (now() - 24 * 3_600_000,))?
+    };
+    if workspaces.is_empty() {
+        return Ok(vec![]);
+    }
     let (mut lines, mut left, trunk) = (vec![], 0, view.head()?.tree);
-    for w in &all {
-        let (who, person, is_apart) = (&w.agent, view.is_person(&w.agent)?, is_apart(view, w)?);
-        if (!person || is_apart) && (stuck && !person || left == LEFT || !is_left(view, w)?) {
-            continue;
-        }
-        let news = work::renew(view, w)?;
-        let collides = person && !is_apart && !news.merged.conflicts.is_empty();
-        if !collides && (stuck && !is_apart || !news.w.has_edits()) {
+    let mut agents: HashMap<&str, (bool, Option<WorkspaceId>)> = HashMap::new();
+    for w in &workspaces {
+        let who = &w.agent;
+        let (person, shown) = match agents.get(who.as_str()) {
+            Some(&info) => info,
+            None => {
+                let info = match view.agent(who)? {
+                    Some(agent) if agent.person => (true, shown_workspace(view, &agent, Some(w.id))?),
+                    _ => (false, None),
+                };
+                agents.insert(who, info);
+                info
+            }
+        };
+        let is_apart = person && is_apart_from(view, w.id, shown)?;
+        let is_gone = || view.project.seems_gone(who) || !view.project.is_here(who);
+        if (!person || is_apart) && (stuck && !person || left == LEFT || (!person && !(w.is_loose() && is_gone()))) {
             continue;
         }
         let mut draft = Draft::new(view);
-        let offer = offer(view, &mut draft, w, None)?;
+        let taken = all(view, w)?;
+        let from = basis_with(view, &mut draft, w, &taken)?;
+        let (has_conflicts, has_edits) = merge_status(view, &draft, from, w.tree, trunk)?;
+        let collides = person && !is_apart && has_conflicts;
+        if !collides && (stuck && !is_apart || !has_edits) {
+            continue;
+        }
+        let offer = offer_from(view, &mut draft, w, from, taken, None)?;
         let mut free: BTreeSet<String> = diff_trees(&draft, offer.tree, w.tree)?.into_iter().map(|d| d.path).filter(|path| !offer.others.contains_key(path)).collect();
         if !person {
             let gone = free.iter().filter(|path| !has_place(view, trunk, w, path).unwrap_or(true)).cloned().collect::<Vec<_>>();
@@ -471,27 +558,45 @@ pub fn had(view: &View, from: &Workspace, by: &str) -> Result<HashSet<String>> {
 
 // --- The folder ---
 
+const FOLLOW_MINE_SQL: &str = "WHERE agent = ?1 AND state = 'active' AND review IS NULL AND ifnull(went_to, 0) IS NOT (SELECT workspace FROM agents WHERE name = ?1)";
+
+fn next_to_follow(view: &View, who: &str) -> Result<Option<(Workspace, bool)>> {
+    // What waits for the end of a review stays as it was left.
+    let mine: Vec<Workspace> = view.all(FOLLOW_MINE_SQL, (who,))?;
+    if mine.is_empty() {
+        return Ok(None);
+    }
+    let head = view.head()?;
+    for w in mine {
+        let mut draft = Draft::new(view);
+        let from = basis(view, &mut draft, &w)?;
+        let (has_conflicts, has_edits) = merge_status(view, &draft, from, w.tree, head.tree)?;
+        if has_conflicts {
+            continue;
+        }
+        // Edits that are away for a moment have to come back to here, as long as somebody may land them.
+        let is_over = !has_edits
+            && !all(view, &w)?.iter().any(|t| t.landed.is_none())
+            && view.value::<i64>("SELECT 1 FROM submissions WHERE workspace = ?1 AND state = 'open'", (w.id,))?.is_none();
+        if is_over || head.id != w.base {
+            return Ok(Some((w, is_over)));
+        }
+    }
+    Ok(None)
+}
+
 /// A person never brings in trunk. Their folder follows it by itself, with what they have edited on
 /// top. Where the two don't merge it stays as it is, until an agent has settled that. What was set apart
 /// goes the same way, so it is over as soon as it is on trunk.
 pub fn follow(ctx: &Ctx) -> Result<()> {
     let who = &ctx.who.name;
     let work_out = |view: &View| {
-        // What waits for the end of a review stays as it was left.
-        let mine: Vec<Workspace> = view.all("WHERE agent = ?1 AND state = 'active' AND review IS NULL AND ifnull(went_to, 0) IS NOT (SELECT workspace FROM agents WHERE name = ?1)", (who,))?;
-        for w in mine {
-            let news = work::renew(view, &w)?;
-            // Edits that are away for a moment have to come back to here, as long as somebody may land them.
-            let is_out = all(view, &w)?.iter().any(|t| t.landed.is_none());
-            let is_over = !news.w.has_edits() && !is_out && view.value::<i64>("SELECT 1 FROM submissions WHERE workspace = ?1 AND state = 'open'", (w.id,))?.is_none();
-            if news.merged.conflicts.is_empty() && (is_over || news.w.base != w.base) {
-                return Ok(Some((w, news, is_over)));
-            }
-        }
-        Ok(None)
+        let Some((w, is_over)) = next_to_follow(view, who)? else { return Ok(None) };
+        let news = work::renew(view, &w)?;
+        Ok(news.merged.conflicts.is_empty().then_some((w, news, is_over)))
     };
     // Mostly there is nothing to do, and that has to wait for nobody.
-    while ctx.project.read(work_out)?.is_some() {
+    while ctx.project.read(|view| Ok(next_to_follow(view, who)?.is_some()))? {
         ctx.project.change(work_out, |tx, plan| {
             let Some((before, news, is_over)) = plan else { return Ok(Some(())) };
             if tx.workspace(before.id)? != before || news.w.base != tx.head()?.id || !tx.put(&news.packed)? {
@@ -904,5 +1009,200 @@ mod tests {
         eprintln!("BENCH not_on_trunk(true)  warm runs_us={warm_true:?} median_us={:.1}", median(&warm_true));
         eprintln!("BENCH taken::follow       cold runs_us={cold_follow:?} median_us={:.1}", median(&cold_follow));
         eprintln!("BENCH taken::follow       warm runs_us={warm_follow:?} median_us={:.1}", median(&warm_follow));
+    }
+
+    #[test]
+    fn left_and_follow_queries_use_workspaces_active_without_scanning_closed_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("eqp", &dir.path().join("eqp.db")).unwrap();
+
+        let check = || {
+            let eqp = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Vec<String> {
+                project
+                    .read(|view| {
+                        let rows: Vec<(i64, i64, i64, String)> = view.rows(&format!("EXPLAIN QUERY PLAN {sql}"), params)?;
+                        Ok(rows.into_iter().map(|(_, _, _, detail)| detail).collect())
+                    })
+                    .unwrap()
+            };
+
+            let all_sql = crate::project::select::<Workspace>(LEFT_ALL_SQL);
+            let all_plan = eqp(&all_sql, &[&1i64]);
+            let all_joined = all_plan.join("\n");
+            assert!(all_joined.contains("USING INDEX workspaces_active") || all_joined.contains("USING COVERING INDEX workspaces_active"), "{all_joined}");
+            for line in &all_plan {
+                if line.starts_with("SCAN workspaces") {
+                    assert!(line.contains("workspaces_active"), "full scan on workspaces: {line}\n{all_joined}");
+                }
+            }
+
+            let stuck_sql = crate::project::select::<Workspace>(LEFT_STUCK_SQL);
+            let stuck_plan = eqp(&stuck_sql, &[]);
+            let stuck_joined = stuck_plan.join("\n");
+            assert!(stuck_joined.contains("SEARCH workspaces USING INDEX workspaces_active (agent=?)"), "{stuck_joined}");
+            for line in &stuck_plan {
+                assert!(!line.starts_with("SCAN workspaces"), "unexpected scan on workspaces: {line}\n{stuck_joined}");
+            }
+
+            let follow_sql = crate::project::select::<Workspace>(FOLLOW_MINE_SQL);
+            let follow_plan = eqp(&follow_sql, &[&"eva"]);
+            let follow_joined = follow_plan.join("\n");
+            assert!(follow_joined.contains("SEARCH workspaces USING INDEX workspaces_active (agent=?)"), "{follow_joined}");
+            for line in &follow_plan {
+                assert!(!line.starts_with("SCAN workspaces"), "unexpected scan on workspaces: {line}\n{follow_joined}");
+            }
+        };
+
+        // Check both before and after populating closed/active workspaces + running ANALYZE.
+        check();
+        project
+            .write(|tx| {
+                add_agent(tx, "eva", true)?;
+                add_agent(tx, "bot", false)?;
+                for _ in 0..500 {
+                    add_workspace(tx, "bot", None, None, "closed", ChangeId(1), *EMPTY_TREE, *EMPTY_TREE, 1)?;
+                }
+                add_workspace(tx, "eva", None, None, "active", ChangeId(1), *EMPTY_TREE, *EMPTY_TREE, now())?;
+                tx.run("ANALYZE", ())?;
+                Ok(())
+            })
+            .unwrap();
+        check();
+    }
+
+    #[test]
+    fn merge_status_cache_matches_work_renew_across_edge_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("cache", &dir.path().join("cache.db")).unwrap();
+
+        let (c1, c2, workspaces) = project
+            .write(|tx| {
+                add_agent(tx, "eva", true)?;
+                add_agent(tx, "bot", false)?;
+                let c1 = put_tree(
+                    tx,
+                    *EMPTY_TREE,
+                    &[
+                        ("src/a.rs", rust_module(0, &[])),
+                        ("src/b.rs", rust_module(1, &[])),
+                    ],
+                )?;
+                tx.add_change(Change { summary: "Seed".into(), ..Change::new(ChangeKind::Land, c1) })?;
+                let c2 = put_tree(
+                    tx,
+                    c1,
+                    &[
+                        ("src/a.rs", rust_module(0, &[(0, "x + 10")])),
+                        ("src/b.rs", rust_module(1, &[(0, "x + 20")])),
+                    ],
+                )?;
+                tx.add_change(Change { summary: "Trunk".into(), ..Change::new(ChangeKind::Land, c2) })?;
+
+                let t = now();
+                // 1. Fast-path: from == head (at C3, with edit)
+                let head_edit = put_tree(tx, c2, &[("src/b.rs", rust_module(1, &[(5, "x + 5")]))])?;
+                let w_head = add_workspace(tx, "eva", None, None, "active", ChangeId(3), c2, head_edit, t)?;
+                // 2. Fast-path: from == yours (at C2, no edits)
+                let w_empty = add_workspace(tx, "eva", None, None, "active", ChangeId(2), c1, c1, t)?;
+                // 3. Fast-path: yours == head (at C2, tree == c2)
+                let w_same_head = add_workspace(tx, "eva", None, None, "active", ChangeId(2), c1, c2, t)?;
+                // 4. Colliding edit (at C2, edits same fn as C3)
+                let collide_tree = put_tree(tx, c1, &[("src/a.rs", rust_module(0, &[(0, "x + 99")]))])?;
+                let w_collide = add_workspace(tx, "eva", None, None, "active", ChangeId(2), c1, collide_tree, t)?;
+                // 5. Clean 3-way merge (at C2, edits different fn)
+                let clean_tree = put_tree(tx, c1, &[("src/a.rs", rust_module(0, &[(11, "x + 88")]))])?;
+                let w_clean = add_workspace(tx, "eva", None, None, "active", ChangeId(2), c1, clean_tree, t)?;
+                // 6. Edits identical to one file of C3 -> after merge, tree == c2 (has_edits == false)
+                let ident_tree = put_tree(tx, c1, &[("src/a.rs", rust_module(0, &[(0, "x + 10")]))])?;
+                let w_ident = add_workspace(tx, "eva", None, None, "active", ChangeId(2), c1, ident_tree, t)?;
+                // 7. YouDeleted conflict: workspace deletes src/b.rs while C3 modified src/b.rs -> collides=true, has_edits=false!
+                let mut draft = Draft::new(&**tx);
+                let del_tree = draft.apply(c1, &Edits::from([("src/b.rs".into(), None)]))?.tree;
+                tx.put(&tx.pack(draft.new)?)?;
+                let w_del = add_workspace(tx, "bot", None, None, "active", ChangeId(2), c1, del_tree, t)?;
+                // 8. Non-trivial basis: landed taken row shifts `from` away from `base_tree`.
+                let taken_tree = put_tree(tx, c1, &[("src/a.rs", rust_module(0, &[(1, "x + 1")]))])?;
+                let both_tree = put_tree(tx, taken_tree, &[("src/a.rs", rust_module(0, &[(1, "x + 1"), (10, "x + 10")]))])?;
+                let w_taken = add_workspace(tx, "eva", None, None, "active", ChangeId(2), c1, both_tree, t)?;
+                let tid = new(tx, w_taken, [c1, taken_tree], None)?;
+                tx.run("UPDATE taken SET landed = 3 WHERE id = ?1", (tid,))?;
+
+                Ok((c1, c2, vec![w_head, w_empty, w_same_head, w_collide, w_clean, w_ident, w_del, w_taken]))
+            })
+            .unwrap();
+
+        project
+            .read(|view| {
+                for &wid in &workspaces {
+                    let w = view.workspace(wid)?;
+                    let news = work::renew(view, &w)?;
+                    let expected = (!news.merged.conflicts.is_empty(), news.w.has_edits());
+
+                    // Cold check
+                    let mut draft = Draft::new(view);
+                    let from = basis(view, &mut draft, &w)?;
+                    let cold = merge_status(view, &draft, from, w.tree, c2)?;
+                    assert_eq!(cold, expected, "cold mismatch for {wid}");
+
+                    // Warm check (hits cache for non-trivial merges, fast-path for trivial ones)
+                    let warm = merge_status(view, &draft, from, w.tree, c2)?;
+                    assert_eq!(warm, expected, "warm mismatch for {wid}");
+                }
+                // Verify specific semantics and cache population.
+                let w_del = view.workspace(workspaces[6])?;
+                assert_eq!(view.versions.merges.peek("", &[Some(c1), Some(w_del.tree), Some(c2)]).as_deref(), Some(&(true, false)));
+                let w_head = view.workspace(workspaces[0])?;
+                assert!(view.versions.merges.peek("", &[Some(c2), Some(w_head.tree), Some(c2)]).is_none(), "from == trunk fast-path should bypass cache");
+                Ok(())
+            })
+            .unwrap();
+
+        // forget_versions() must clear the merges cache.
+        project.forget_versions();
+        project
+            .read(|view| {
+                let w_del = view.workspace(workspaces[6])?;
+                assert!(view.versions.merges.peek("", &[Some(c1), Some(w_del.tree), Some(c2)]).is_none());
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn follow_closes_workspace_when_edits_land_and_respects_taken_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("follow", &dir.path().join("follow.db")).unwrap();
+
+        let (c1, w_eva, taken_id) = project
+            .write(|tx| {
+                add_agent(tx, "eva", true)?;
+                let c1 = put_tree(tx, *EMPTY_TREE, &[("src/a.rs", rust_module(0, &[]))])?;
+                tx.add_change(Change { summary: "Seed".into(), ..Change::new(ChangeKind::Land, c1) })?;
+                let eva_tree = put_tree(tx, c1, &[("src/a.rs", rust_module(0, &[(4, "x + 44")]))])?;
+                let w_eva = add_workspace(tx, "eva", None, None, "active", ChangeId(2), c1, eva_tree, now())?;
+                tx.run("UPDATE agents SET workspace = ?1 WHERE name = 'eva'", (w_eva,))?;
+                // Someone took eva's edit along, unlanded.
+                let tid = new(tx, w_eva, [c1, eva_tree], None)?;
+                // Trunk lands the exact same edit.
+                tx.add_change(Change { summary: "Landed same".into(), ..Change::new(ChangeKind::Land, eva_tree) })?;
+                Ok((c1, w_eva, tid))
+            })
+            .unwrap();
+        let _ = c1;
+
+        let eva = Caller::person("eva");
+        let ctx = Ctx { project: &project, who: &eva, id: "", late: false };
+
+        // While taken row is still unlanded (is_out == true), follow advances base to C3 but does NOT close w_eva.
+        follow(&ctx).unwrap();
+        let ws = project.read(|view| view.workspace(w_eva)).unwrap();
+        assert_eq!(ws.base, ChangeId(3));
+        assert_eq!(ws.state, WorkState::Active);
+
+        // Once the taken row lands, is_out becomes false -> follow closes w_eva cleanly.
+        project.write(|tx| tx.run("UPDATE taken SET landed = 3 WHERE id = ?1", (taken_id,))).unwrap();
+        follow(&ctx).unwrap();
+        let ws = project.read(|view| view.workspace(w_eva)).unwrap();
+        assert_eq!(ws.state, WorkState::Closed);
     }
 }
