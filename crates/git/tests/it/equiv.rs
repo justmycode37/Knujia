@@ -1,7 +1,7 @@
 //! Equivalence and edge-case tests for Git tree diffing, commit-line walking, and mirror sync.
 
 use crate::import::history;
-use crate::objects::{RawChange, Reader, Trees, Until, main_line};
+use crate::objects::{RawChange, Trees, Until, main_line};
 use knujia_core::ids::ChangeId;
 use knujia_core::objects::{Draft, EMPTY_TREE, Edits, FileRef, Kind, MemoryStore, NewObjects};
 use knujia_core::Hash;
@@ -157,11 +157,10 @@ fn tree_diff_matches_git_diff_tree_on_tricky_names_and_transitions() {
     git_with(&repo, &["fast-import", "--quiet", "--done"], stream.as_bytes()).unwrap();
 
     let head = git(&repo, &["rev-parse", "main"]);
-    let mut reader = Reader::open(&repo, None).unwrap();
-    let line = main_line(&mut reader, &head, 100, |_, _| Ok(true)).unwrap();
+    let until = until_long();
+    let line = main_line(&repo, &head, None, 100, &until).unwrap();
     assert_eq!(line.len(), 6);
 
-    let until = until_long();
     let mut trees = Trees::open(&repo, &until).unwrap();
     let mut prev: Option<&str> = None;
     for (_, tree) in &line {
@@ -540,5 +539,74 @@ fn mirror_incoming_handles_long_branches_and_second_parent_merges() {
     // Verify `main_line` with Duration::ZERO returns `git_too_large` via `history`.
     let zero = Until::new(Duration::ZERO, &Arc::new(AtomicBool::new(false)));
     let err = history(&shallow_repo, &head, &zero, false, &mut MemoryStore::default(), |_, _, _| Ok(())).unwrap_err();
+    assert!(err.is("git_too_large"), "{err:?}");
+}
+
+/// `main_line` matches first-parent walking with `merge-base --is-ancestor` on merges, second-parent
+/// ancestors, criss-cross merges, skewed timestamps, shallow roots, limits, and missing commits.
+#[test]
+fn main_line_matches_reference_across_tricky_commit_graphs() {
+    let dir = TempDir::new().unwrap();
+    let repo = bare(&dir, "r");
+    let stream = "\
+        blob\nmark :1\ndata 2\n1\n\n\
+        blob\nmark :2\ndata 2\n2\n\n\
+        commit refs/heads/main\nmark :10\ncommitter A <a@a> 2000000000 +0000\ndata 2\nc0\nM 100644 :1 a\n\n\
+        commit refs/heads/side\nmark :11\ncommitter A <a@a> 1500000000 +0000\ndata 2\ns1\nfrom :10\nM 100644 :2 s\n\n\
+        commit refs/heads/main\nmark :12\ncommitter A <a@a> 1900000000 +0000\ndata 2\nc1\nfrom :10\nM 100644 :2 b\n\n\
+        commit refs/heads/main\nmark :13\ncommitter A <a@a> 1000000000 +0000\ndata 2\nm1\nfrom :12\nmerge :11\nM 100644 :2 s\n\n\
+        commit refs/heads/from_side\nmark :14\ncommitter A <a@a> 1800000000 +0000\ndata 2\nf1\nfrom :11\nM 100644 :1 f1\n\n\
+        commit refs/heads/from_side\nmark :15\ncommitter A <a@a> 1200000000 +0000\ndata 2\nf2\nfrom :14\nM 100644 :2 f2\n\n\
+        done\n";
+    git_with(&repo, &["fast-import", "--quiet", "--done"], stream.as_bytes()).unwrap();
+
+    let until = until_long();
+    let main = git(&repo, &["rev-parse", "refs/heads/main"]);
+    let from_side = git(&repo, &["rev-parse", "refs/heads/from_side"]);
+    let side = git(&repo, &["rev-parse", "refs/heads/side"]);
+    let tree_of = |c: &str| git(&repo, &["rev-parse", &format!("{c}^{{tree}}")]);
+
+    // Skewed timestamps on main: must follow strict first-parent order c0 -> c1 -> m1.
+    let line_main = main_line(&repo, &main, None, 100, &until).unwrap();
+    let expected_main: Vec<_> = ["refs/heads/main~2", "refs/heads/main~1", "refs/heads/main"]
+        .into_iter()
+        .map(|r| {
+            let c = git(&repo, &["rev-parse", r]);
+            let t = tree_of(&c);
+            (c, t)
+        })
+        .collect();
+    assert_eq!(line_main, expected_main);
+
+    // Stop at `main`: `side` is a SECOND-parent ancestor of `main`, so `from_side` must stop before `side`!
+    let line_stop = main_line(&repo, &from_side, Some(&main), 100, &until).unwrap();
+    let expected_stop: Vec<_> = ["refs/heads/from_side~1", "refs/heads/from_side"]
+        .into_iter()
+        .map(|r| {
+            let c = git(&repo, &["rev-parse", r]);
+            let t = tree_of(&c);
+            (c, t)
+        })
+        .collect();
+    assert_eq!(line_stop, expected_stop);
+
+    // Max-count cap keeps only the newest N commits, oldest first.
+    let capped = main_line(&repo, &main, None, 2, &until).unwrap();
+    assert_eq!(capped, expected_main[1..]);
+
+    // Shallow file stops cleanly at `side` (including `side`, excluding `c0`).
+    std::fs::write(repo.join("shallow"), format!("{side}\n")).unwrap();
+    let shallow_line = main_line(&repo, &from_side, None, 100, &until).unwrap();
+    assert_eq!(shallow_line.len(), 3);
+    assert_eq!(shallow_line[0].0, side);
+    assert_eq!(shallow_line[2].0, from_side);
+
+    // Missing commit returns `git_history_missing`.
+    let err = main_line(&repo, &"1".repeat(40), None, 100, &until).unwrap_err();
+    assert!(err.is("git_history_missing"), "{err:?}");
+
+    // Expired deadline returns `git_too_large`.
+    let zero = Until::new(Duration::ZERO, &Arc::new(AtomicBool::new(false)));
+    let err = main_line(&repo, &main, None, 100, &zero).unwrap_err();
     assert!(err.is("git_too_large"), "{err:?}");
 }

@@ -1,6 +1,6 @@
 //! Reads what is in a Git repository: commits, files, and what differs between two commits.
 
-use crate::program::{Running, bounded, spawn};
+use crate::program::{Running, bounded, failure, spawn};
 use knujia_core::objects::{Kind, MAX_FILE};
 use knujia_core::time::{Millis, now};
 use knujia_core::{Error, Result, err, fail};
@@ -581,18 +581,74 @@ fn validate_tree(data: Vec<u8>) -> Result<Arc<[u8]>> {
     Ok(Arc::from(out))
 }
 
-/// The commits on the main line up to `head` with their trees, oldest first, at most so many. What was merged
-/// into it counts as the one commit that merged it. `goes_on` gets a commit and the one before it.
-pub fn main_line(reader: &mut Reader, head: &str, most: usize, goes_on: impl Fn(&str, &str) -> Result<bool>) -> Result<Vec<(String, String)>> {
-    let mut line = vec![];
-    let mut next = Some(head.to_string());
-    while let Some(name) = next.filter(|_| line.len() < most) {
-        let commit = reader.commits(&[&name])?.remove(0);
-        next = commit.parent.map(|parent| Ok::<_, Error>(goes_on(&name, &parent)?.then_some(parent))).transpose()?.flatten();
-        line.push((name, commit.tree));
+/// The commits on the main line up to `head` with their trees, oldest first, at most `most` commits.
+/// What was merged into it counts as the one commit that merged it. Stops before any commit reachable
+/// from `stop`, and honors `<repo>/shallow` automatically.
+pub fn main_line(repo: &Path, head: &str, stop: Option<&str>, most: usize, until: &Until) -> Result<Vec<(String, String)>> {
+    until.check()?;
+    if most == 0 {
+        return Ok(vec![]);
     }
-    line.reverse();
-    Ok(line)
+    if head.starts_with('-') || stop.is_some_and(|s| s.starts_with('-')) {
+        fail!("bad_input", "This isn't the name of a commit.");
+    }
+    let mut cmd = bounded(repo, MOST);
+    let limit = format!("--max-count={most}");
+    cmd.args(["rev-list", "--first-parent", &limit, "--format=%H %T", head]);
+    if let Some(stop) = stop {
+        cmd.args(["--not", stop]);
+    }
+    cmd.envs([MEMORY]);
+
+    std::thread::scope(|scope| {
+        let mut child = spawn(&mut cmd)?;
+        let stdout = child.0.stdout.take().expect("it is piped");
+        let mut stderr = child.0.stderr.take().expect("it is piped");
+        // Drain stderr on a scoped thread so git cannot block on a full pipe; `child` lives inside
+        // this scope, so any early `?` kills and reaps git before the thread joins.
+        let err = scope.spawn(move || {
+            let mut said = Vec::new();
+            let _ = (&mut stderr).take(64 << 10).read_to_end(&mut said);
+            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+            said
+        });
+
+        let mut reader = BufReader::with_capacity(1 << 16, stdout);
+        let mut raw = String::with_capacity(128);
+        let mut line = Vec::new();
+        loop {
+            raw.clear();
+            if reader.read_line(&mut raw)? == 0 {
+                break;
+            }
+            if line.len().is_multiple_of(64) {
+                until.check()?;
+            }
+            let text = raw.trim_end_matches(['\r', '\n']);
+            if text.is_empty() || text.starts_with("commit ") {
+                continue;
+            }
+            let Some((commit, tree)) = text.split_once(' ') else {
+                fail!("git_failed", "Git could not read the history.");
+            };
+            if line.len() >= most {
+                fail!("git_failed", "Git returned more commits than asked.");
+            }
+            line.push((commit.to_string(), tree.to_string()));
+        }
+        until.check()?;
+        let status = child.0.wait()?;
+        let said = err.join().unwrap_or_default();
+        if !status.success() {
+            let text = String::from_utf8_lossy(&said);
+            if text.contains("bad object") || text.contains("unknown revision") || text.contains("missing") {
+                return Err(missing(head));
+            }
+            return Err(failure("read the history", &said));
+        }
+        line.reverse();
+        Ok(line)
+    })
 }
 
 #[cfg(test)]

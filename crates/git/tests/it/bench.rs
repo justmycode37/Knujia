@@ -2,7 +2,7 @@
 //! Run: `cargo test --release -p knujia-git bench_all -- --ignored --nocapture`
 
 use crate::import::history;
-use crate::objects::{Reader, Trees, Until, main_line};
+use crate::objects::{Trees, Until, main_line};
 use knujia_core::Hash;
 use knujia_core::ids::ChangeId;
 use knujia_core::objects::{Draft, EMPTY_TREE, Edits, FileRef, Kind, MemoryStore, NewObjects};
@@ -119,8 +119,7 @@ fn bench_all() {
         let repo = dir.path().join("b1_trees");
         make_repo(&repo, 2_000, 3, 300);
         let head = git(&repo, &["rev-parse", "main"]);
-        let mut reader = Reader::open(&repo, Some(until.clone())).unwrap();
-        let line = main_line(&mut reader, &head, 10_000, |_, _| Ok(true)).unwrap();
+        let line = main_line(&repo, &head, None, 10_000, &until).unwrap();
         assert_eq!(line.len(), 2_000);
 
         run_bench(

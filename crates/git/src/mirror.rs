@@ -342,7 +342,7 @@ impl Mirror {
         };
         objects.trees = draft.new.trees;
         objects.blobs.extend(draft.new.blobs);
-        let line = main_line(&mut contents.reader, commit, 100, |_, before| Ok(!self.contains(tip.commit.as_deref(), before, &until)?))?;
+        let line = main_line(&self.dir, commit, tip.commit.as_deref(), 100, &until)?;
         let commits = contents.reader.commits(&line.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>())?;
         let newest = commits.last().ok_or_else(|| objects::missing(commit))?;
         let (summary, why) = tell(&commits);

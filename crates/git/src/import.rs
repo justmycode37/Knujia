@@ -34,10 +34,7 @@ const MOST_CONTENTS_OF_OTHERS: usize = if cfg!(test) { 100 } else { 1_000_000 };
 /// is complete; from then on `store` must have it. Says in the end whether all of it has arrived.
 pub fn history<S: Source>(repo: &Path, head: &str, until: &Until, is_for_others: bool, store: &mut S, mut keep: impl FnMut(&mut S, NewObjects, Option<Commit>) -> Result<()>) -> Result<Arrived> {
     let mut contents = Contents::open(repo, until, is_for_others)?;
-    // Where a history ends that isn't whole.
-    let ends = std::fs::read_to_string(repo.join("shallow")).unwrap_or_default();
-    let ends: HashSet<&str> = ends.lines().collect();
-    let line = main_line(&mut contents.reader, head, MOST_COMMITS, |name, _| Ok(!ends.contains(name)))?;
+    let line = main_line(repo, head, None, MOST_COMMITS, until)?;
     let mut trees = Trees::open(repo, until)?;
     let read = Cell::new(0);
     let goes_on = |size: usize| {
