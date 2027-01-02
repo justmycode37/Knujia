@@ -13,7 +13,7 @@ use knujia_core::ids::ChangeId;
 use knujia_core::reply::short;
 use knujia_core::time::{Millis, now};
 use rusqlite::{Connection, OptionalExtension, Params, Row, params_from_iter};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::Write;
 
 /// A heart counts as one of the last ones for so long.
@@ -54,12 +54,35 @@ pub struct Profile {
 /// What somebody and their agents landed on one day.
 pub type Day = Vec<(Place, Vec<(Landed, Option<(i64, i64)>)>)>;
 
-const LISTED: &str = "SELECT p.id, p.owner, p.name, p.since, p.file,
-     (?1 IS NOT NULL AND EXISTS (SELECT 1 FROM members WHERE project = p.id AND person = ?1)) AS own,
-     p.says, p.hearts,
-     (?1 IS NOT NULL AND EXISTS (SELECT 1 FROM hearts WHERE project = p.id AND person = ?1))
-   FROM projects p WHERE p.gone IS NULL AND (p.since IS NOT NULL OR own)";
-const LIKES_REST: &str = "AND p.id IN (SELECT project FROM hearts WHERE person = ?2) ORDER BY p.hearts DESC, p.id DESC LIMIT ?3";
+const LISTED_ANON: &str = "SELECT p.id, p.owner, p.name, p.since, p.file, 0 AS own, p.says, p.hearts, 0
+   FROM projects p WHERE p.gone IS NULL AND p.since IS NOT NULL";
+const LISTED_BY: &str = "SELECT p.id, p.owner, p.name, p.since, p.file,
+     m.person IS NOT NULL AS own, p.says, p.hearts,
+     EXISTS (SELECT 1 FROM hearts WHERE project = p.id AND person = ?1)
+   FROM projects p
+   LEFT JOIN members m ON m.project = p.id AND m.person = ?1
+   WHERE p.gone IS NULL AND (p.since IS NOT NULL OR m.person IS NOT NULL)";
+
+const LIKES_ANON: &str = "SELECT p.id, p.owner, p.name, p.since, p.file, 0, p.says, p.hearts, 0
+   FROM hearts h
+   JOIN projects p ON p.id = h.project
+   WHERE h.person = ?1 AND p.gone IS NULL AND p.since IS NOT NULL
+   ORDER BY p.hearts DESC, p.id DESC LIMIT ?2";
+const LIKES_SELF: &str = "SELECT p.id, p.owner, p.name, p.since, p.file,
+     m.person IS NOT NULL, p.says, p.hearts, 1
+   FROM hearts h
+   JOIN projects p ON p.id = h.project
+   LEFT JOIN members m ON m.project = p.id AND m.person = ?1
+   WHERE h.person = ?1 AND p.gone IS NULL AND (p.since IS NOT NULL OR m.person IS NOT NULL)
+   ORDER BY p.hearts DESC, p.id DESC LIMIT ?2";
+const LIKES_BY: &str = "SELECT p.id, p.owner, p.name, p.since, p.file,
+     m.person IS NOT NULL, p.says, p.hearts,
+     EXISTS (SELECT 1 FROM hearts WHERE project = p.id AND person = ?1)
+   FROM hearts h
+   JOIN projects p ON p.id = h.project
+   LEFT JOIN members m ON m.project = p.id AND m.person = ?1
+   WHERE h.person = ?2 AND p.gone IS NULL AND (p.since IS NOT NULL OR m.person IS NOT NULL)
+   ORDER BY p.hearts DESC, p.id DESC LIMIT ?3";
 
 fn listed_row(row: &Row<'_>, by: Option<&str>) -> rusqlite::Result<Listed> {
     let owner: String = row.get(1)?;
@@ -74,89 +97,171 @@ fn listed_row(row: &Row<'_>, by: Option<&str>) -> rusqlite::Result<Listed> {
 
 /// The first two parameters are who looks, and one more.
 fn listed(db: &Connection, rest: &str, by: Option<&str>, params: impl Params) -> Result<Vec<Listed>> {
-    let mut all = db.prepare_cached(&format!("{LISTED} {rest}"))?;
+    let base = if by.is_some() { LISTED_BY } else { LISTED_ANON };
+    let mut all = db.prepare_cached(&format!("{base} {rest}"))?;
     let rows = all.query_map(params, |row| listed_row(row, by))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-const EXPLORE_RECENT_BROWSE: &str = "WITH recent AS (
+fn likes_of(db: &Connection, name: &str, by: Option<&str>) -> Result<Vec<Listed>> {
+    match by {
+        None => {
+            let mut stmt = db.prepare_cached(LIKES_ANON)?;
+            let rows = stmt.query_map((name, MANY), |row| listed_row(row, None))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        }
+        Some(viewer) if viewer == name => {
+            let mut stmt = db.prepare_cached(LIKES_SELF)?;
+            let rows = stmt.query_map((viewer, MANY), |row| listed_row(row, by))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        }
+        Some(viewer) => {
+            let mut stmt = db.prepare_cached(LIKES_BY)?;
+            let rows = stmt.query_map((viewer, name, MANY), |row| listed_row(row, by))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        }
+    }
+}
+
+const EXPLORE_RECENT_ANON: &str = "WITH recent AS (
+       SELECT project, count(*) AS n
+       FROM hearts INDEXED BY hearts_at
+       WHERE at > ?1
+       GROUP BY project
+     )
+     SELECT p.id, p.owner, p.name, p.since, p.file, 0, p.says, p.hearts, 0
+     FROM recent r
+     JOIN projects p ON p.id = r.project
+     WHERE p.since IS NOT NULL AND p.gone IS NULL
+     ORDER BY r.n DESC, p.hearts DESC, p.id DESC
+     LIMIT ?2";
+
+const EXPLORE_TOP_ANON: &str = "SELECT p.id, p.owner, p.name, p.since, p.file, 0, p.says, p.hearts, 0
+     FROM projects p
+     WHERE p.since IS NOT NULL AND p.gone IS NULL
+     ORDER BY p.hearts DESC, p.id DESC
+     LIMIT ?1";
+
+const EXPLORE_RECENT_BY: &str = "WITH recent AS (
        SELECT project, count(*) AS n
        FROM hearts INDEXED BY hearts_at
        WHERE at > ?2
        GROUP BY project
      )
      SELECT p.id, p.owner, p.name, p.since, p.file,
-            (?1 IS NOT NULL AND EXISTS (SELECT 1 FROM members WHERE project = p.id AND person = ?1)) AS own,
+            EXISTS (SELECT 1 FROM members WHERE project = p.id AND person = ?1),
             p.says, p.hearts,
-            (?1 IS NOT NULL AND EXISTS (SELECT 1 FROM hearts WHERE project = p.id AND person = ?1))
+            EXISTS (SELECT 1 FROM hearts WHERE project = p.id AND person = ?1)
      FROM recent r
      JOIN projects p ON p.id = r.project
      WHERE p.since IS NOT NULL AND p.gone IS NULL
      ORDER BY r.n DESC, p.hearts DESC, p.id DESC
      LIMIT ?3";
 
-const EXPLORE_TOP_BROWSE: &str = "SELECT p.id, p.owner, p.name, p.since, p.file,
-       (?1 IS NOT NULL AND EXISTS (SELECT 1 FROM members WHERE project = p.id AND person = ?1)) AS own,
+const EXPLORE_TOP_BY: &str = "SELECT p.id, p.owner, p.name, p.since, p.file,
+       EXISTS (SELECT 1 FROM members WHERE project = p.id AND person = ?1),
        p.says, p.hearts,
-       (?1 IS NOT NULL AND EXISTS (SELECT 1 FROM hearts WHERE project = p.id AND person = ?1))
+       EXISTS (SELECT 1 FROM hearts WHERE project = p.id AND person = ?1)
      FROM projects p
      WHERE p.since IS NOT NULL AND p.gone IS NULL
      ORDER BY p.hearts DESC, p.id DESC
      LIMIT ?2";
 
-fn explore_recent_sql(words: usize) -> String {
+fn explore_browse_read(
+    db: &Connection,
+    recent_sql: &str,
+    recent_params: impl Params,
+    top_sql: &str,
+    top_params: impl Params,
+    by: Option<&str>,
+) -> Result<Vec<Listed>> {
+    let mut out = Vec::with_capacity(MANY as usize);
+    let mut seen = [0i64; MANY as usize];
+    let mut seen_len = 0usize;
+    {
+        let mut stmt = db.prepare_cached(recent_sql)?;
+        let mut rows = stmt.query(recent_params)?;
+        while let Some(row) = rows.next()? {
+            let item = listed_row(row, by)?;
+            seen[seen_len] = item.place.id;
+            seen_len += 1;
+            out.push(item);
+        }
+    }
+    if (out.len() as i64) < MANY {
+        let mut stmt = db.prepare_cached(top_sql)?;
+        let mut rows = stmt.query(top_params)?;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            if seen[..seen_len].contains(&id) {
+                continue;
+            }
+            out.push(listed_row(row, by)?);
+            if out.len() as i64 == MANY {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Builds the CTE-backed search query and parameter list. Words have no spaces, so plain terms can match
+/// `says`, `name`, or `owner` directly with ASCII case-insensitive `LIKE` instead of concatenating and lowercasing.
+fn explore_search_query(by: Option<&str>, cutoff: Millis, words: &[String]) -> (String, Vec<rusqlite::types::Value>) {
     let mut sql = String::from(
         "WITH recent AS (
            SELECT project, count(*) AS n
            FROM hearts INDEXED BY hearts_at
-           WHERE at > ?2
+           WHERE at > ?",
+    );
+    let mut params: Vec<rusqlite::types::Value> = Vec::with_capacity(3 + words.len());
+    let first_word = if let Some(viewer) = by {
+        params.push(viewer.to_owned().into());
+        params.push(cutoff.into());
+        params.push(MANY.into());
+        sql.push_str(
+            "2
            GROUP BY project
          )
          SELECT p.id, p.owner, p.name, p.since, p.file,
-                (?1 IS NOT NULL AND EXISTS (SELECT 1 FROM members WHERE project = p.id AND person = ?1)) AS own,
+                EXISTS (SELECT 1 FROM members WHERE project = p.id AND person = ?1),
                 p.says, p.hearts,
-                (?1 IS NOT NULL AND EXISTS (SELECT 1 FROM hearts WHERE project = p.id AND person = ?1))
-         FROM recent r
-         JOIN projects p ON p.id = r.project
+                EXISTS (SELECT 1 FROM hearts WHERE project = p.id AND person = ?1)
+         FROM projects p NOT INDEXED
+         LEFT JOIN recent r ON r.project = p.id
          WHERE p.since IS NOT NULL AND p.gone IS NULL",
-    );
-    for i in 0..words {
-        let _ = write!(sql, " AND instr(lower(p.owner || '/' || p.name || ' ' || p.says), ?{}) > 0", 4 + i);
-    }
-    sql.push_str(" ORDER BY r.n DESC, p.hearts DESC, p.id DESC LIMIT ?3");
-    sql
-}
-
-fn explore_top_sql(words: usize) -> String {
-    let mut sql = String::from(
-        "SELECT p.id, p.owner, p.name, p.since, p.file,
-                (?1 IS NOT NULL AND EXISTS (SELECT 1 FROM members WHERE project = p.id AND person = ?1)) AS own,
-                p.says, p.hearts,
-                (?1 IS NOT NULL AND EXISTS (SELECT 1 FROM hearts WHERE project = p.id AND person = ?1))
-         FROM projects p
+        );
+        4
+    } else {
+        params.push(cutoff.into());
+        params.push(MANY.into());
+        sql.push_str(
+            "1
+           GROUP BY project
+         )
+         SELECT p.id, p.owner, p.name, p.since, p.file, 0, p.says, p.hearts, 0
+         FROM projects p NOT INDEXED
+         LEFT JOIN recent r ON r.project = p.id
          WHERE p.since IS NOT NULL AND p.gone IS NULL",
-    );
-    for i in 0..words {
-        let _ = write!(sql, " AND instr(lower(p.owner || '/' || p.name || ' ' || p.says), ?{}) > 0", 3 + i);
-    }
-    sql.push_str(" ORDER BY p.hearts DESC, p.id DESC LIMIT ?2");
-    sql
-}
-
-fn fill_explore_top(stmt: &mut rusqlite::CachedStatement<'_>, params: impl Params, by: Option<&str>, out: &mut Vec<Listed>) -> Result<()> {
-    let seen: HashSet<i64> = out.iter().map(|p| p.place.id).collect();
-    let mut rows = stmt.query(params)?;
-    while let Some(row) = rows.next()? {
-        let id: i64 = row.get(0)?;
-        if seen.contains(&id) {
-            continue;
-        }
-        out.push(listed_row(row, by)?);
-        if out.len() as i64 == MANY {
-            break;
+        );
+        3
+    };
+    for (i, word) in words.iter().enumerate() {
+        let p = first_word + i;
+        if word.contains(['%', '_', '\0']) {
+            let _ = write!(sql, " AND instr(lower(p.owner || '/' || p.name || ' ' || p.says), ?{p}) > 0");
+            params.push(word.clone().into());
+        } else if word.contains('/') {
+            let _ = write!(sql, " AND (p.says LIKE ?{p} OR (p.owner || '/' || p.name) LIKE ?{p})");
+            params.push(format!("%{word}%").into());
+        } else {
+            let _ = write!(sql, " AND (p.says LIKE ?{p} OR p.name LIKE ?{p} OR p.owner LIKE ?{p})");
+            params.push(format!("%{word}%").into());
         }
     }
-    Ok(())
+    let limit = if by.is_some() { 3 } else { 2 };
+    let _ = write!(sql, " ORDER BY coalesce(r.n, 0) DESC, p.hearts DESC, p.id DESC LIMIT ?{limit}");
+    (sql, params)
 }
 
 impl People {
@@ -167,42 +272,19 @@ impl People {
         words.retain(|word| !word.is_empty());
         let cutoff = now() - LATELY;
         if words.is_empty() {
-            return self.read(|db| {
-                let mut out: Vec<Listed> = {
-                    let mut stmt = db.prepare_cached(EXPLORE_RECENT_BROWSE)?;
-                    let rows = stmt.query_map((by, cutoff, MANY), |row| listed_row(row, by))?;
-                    rows.collect::<rusqlite::Result<_>>()?
-                };
-                if (out.len() as i64) < MANY {
-                    let mut stmt = db.prepare_cached(EXPLORE_TOP_BROWSE)?;
-                    fill_explore_top(&mut stmt, (by, MANY), by, &mut out)?;
-                }
-                Ok(out)
+            return self.read(|db| match by {
+                None => explore_browse_read(db, EXPLORE_RECENT_ANON, (cutoff, MANY), EXPLORE_TOP_ANON, (MANY,), None),
+                Some(viewer) => explore_browse_read(db, EXPLORE_RECENT_BY, (viewer, cutoff, MANY), EXPLORE_TOP_BY, (viewer, MANY), by),
             });
         }
         // Check longer, more selective terms first so non-matching rows reject on the first predicate.
         words.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         words.dedup();
+        let (sql, params) = explore_search_query(by, cutoff, &words);
         self.read(|db| {
-            let mut out: Vec<Listed> = {
-                let mut stmt = db.prepare_cached(&explore_recent_sql(words.len()))?;
-                let mut params: Vec<rusqlite::types::Value> = Vec::with_capacity(3 + words.len());
-                params.push(by.map(str::to_owned).into());
-                params.push(cutoff.into());
-                params.push(MANY.into());
-                params.extend(words.iter().cloned().map(rusqlite::types::Value::from));
-                let rows = stmt.query_map(params_from_iter(params), |row| listed_row(row, by))?;
-                rows.collect::<rusqlite::Result<_>>()?
-            };
-            if (out.len() as i64) < MANY {
-                let mut stmt = db.prepare_cached(&explore_top_sql(words.len()))?;
-                let mut params: Vec<rusqlite::types::Value> = Vec::with_capacity(2 + words.len());
-                params.push(by.map(str::to_owned).into());
-                params.push(MANY.into());
-                params.extend(words.into_iter().map(rusqlite::types::Value::from));
-                fill_explore_top(&mut stmt, params_from_iter(params), by, &mut out)?;
-            }
-            Ok(out)
+            let mut stmt = db.prepare_cached(&sql)?;
+            let rows = stmt.query_map(params_from_iter(params), |row| listed_row(row, by))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
 
@@ -234,7 +316,7 @@ impl Hub {
             let at: Option<Millis> = db.query_row(sql, (name, by), |row| row.get(0)).optional()?;
             let at = at.ok_or_else(|| err!("not_found", "Nobody here is called {}.", short(name, 40)).status(404))?;
             let projects = listed(db, "AND p.id IN (SELECT project FROM members WHERE person = ?2) ORDER BY p.id DESC", by, (by, name))?;
-            let likes = listed(db, LIKES_REST, by, (by, name, MANY))?;
+            let likes = likes_of(db, name, by)?;
             Ok((at, projects, likes))
         })?;
         let (days, sums) = self.people.contributed(name, by)?;
@@ -675,7 +757,7 @@ mod tests {
                     let owner = if id % 2 == 0 { "ben" } else { "eve" };
                     let name = if id == 1 { "site".to_string() } else { format!("rust-hub-{id}") };
                     let says = match id {
-                        1 => "The Site of BEN with 100% pure_code and über fast Rust hub!".to_string(),
+                        1 => "The Site of BEN with 100% pure_code, path\\slash and a/b über fast Rust hub!".to_string(),
                         2 => "Alpha beta gamma delta epsilon zeta eta theta iota".to_string(),
                         3 => "rust hub agent".to_string(),
                         _ if id <= 75 => format!("Common Rust Hub project {id}"),
@@ -707,11 +789,14 @@ mod tests {
 
         let queries = [
             "rust",
+            "rust rust",
             "RUST HUB",
             "hub rust",
             "@ben",
             "@ben rust",
             "ben/rust-hub-2",
+            "a/b",
+            "path\\slash",
             "common",
             "common @ben",
             "alpha beta gamma delta epsilon zeta eta theta",
@@ -1010,7 +1095,7 @@ mod tests {
                 let want = ref_one(&people, id, by);
                 assert_eq!(got.as_ref().map(listed_key), want.as_ref().map(listed_key), "seed={SEED:#x} one id={id} by={by:?}");
             }
-            let got_likes = people.read(|db| listed(db, LIKES_REST, by, (by, names[0].as_str(), MANY))).unwrap();
+            let got_likes = people.read(|db| likes_of(db, &names[0], by)).unwrap();
             let want_likes = ref_profile_likes(&people, &names[0], by);
             assert_listed_eq(&got_likes, &want_likes, &format!("seed={SEED:#x} likes by={by:?}"));
         }
@@ -1022,42 +1107,66 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let people = open_people(dir.path());
         let cutoff_recent = now() - LATELY;
+        let search_words = vec!["rust".to_string(), "hub".to_string()];
+        let (search_sql_anon, search_params_anon) = explore_search_query(None, cutoff_recent, &search_words);
+        let (search_sql_by, search_params_by) = explore_search_query(Some("pat"), cutoff_recent, &search_words);
 
         people
             .read(|db| {
-                let phase1 = explain_plan(db, EXPLORE_RECENT_BROWSE, (None::<&str>, cutoff_recent, MANY));
-                assert!(phase1.contains("COVERING INDEX hearts_at"), "phase1: {phase1}");
-                assert!(phase1.contains("SEARCH p USING INTEGER PRIMARY KEY"), "phase1: {phase1}");
-                assert!(!phase1.contains("SCAN p"), "phase1: {phase1}");
-                assert!(!phase1.contains("json_each"), "phase1: {phase1}");
+                let p1_anon = explain_plan(db, EXPLORE_RECENT_ANON, (cutoff_recent, MANY));
+                assert!(p1_anon.contains("COVERING INDEX hearts_at"), "p1_anon: {p1_anon}");
+                assert!(p1_anon.contains("SEARCH p USING INTEGER PRIMARY KEY"), "p1_anon: {p1_anon}");
+                assert!(!p1_anon.contains("SCAN p"), "p1_anon: {p1_anon}");
+                assert!(!p1_anon.contains("members"), "p1_anon: {p1_anon}");
 
-                let phase2 = explain_plan(db, EXPLORE_TOP_BROWSE, (None::<&str>, MANY));
-                assert!(phase2.contains("projects_public_rank"), "phase2: {phase2}");
-                assert!(!phase2.contains("TEMP B-TREE FOR ORDER BY"), "phase2: {phase2}");
-                assert!(!phase2.contains("SEARCH hearts USING PRIMARY KEY (project=?)"), "phase2: {phase2}");
+                let p2_anon = explain_plan(db, EXPLORE_TOP_ANON, (MANY,));
+                assert!(p2_anon.contains("projects_public_rank"), "p2_anon: {p2_anon}");
+                assert!(!p2_anon.contains("TEMP B-TREE FOR ORDER BY"), "p2_anon: {p2_anon}");
+                assert!(!p2_anon.contains("members"), "p2_anon: {p2_anon}");
+                assert!(!p2_anon.contains("hearts"), "p2_anon: {p2_anon}");
 
-                let search_p1 = explain_plan(db, &explore_recent_sql(2), (None::<&str>, cutoff_recent, MANY, "rust", "hub"));
-                assert!(search_p1.contains("COVERING INDEX hearts_at"), "search_p1: {search_p1}");
-                assert!(search_p1.contains("SEARCH p USING INTEGER PRIMARY KEY"), "search_p1: {search_p1}");
-                assert!(!search_p1.contains("json_each"), "search_p1: {search_p1}");
+                let p1_by = explain_plan(db, EXPLORE_RECENT_BY, ("pat", cutoff_recent, MANY));
+                assert!(p1_by.contains("COVERING INDEX hearts_at"), "p1_by: {p1_by}");
+                assert!(p1_by.contains("SEARCH p USING INTEGER PRIMARY KEY"), "p1_by: {p1_by}");
+                assert!(!p1_by.contains("SCAN p"), "p1_by: {p1_by}");
 
-                let search_p2 = explain_plan(db, &explore_top_sql(2), (None::<&str>, MANY, "rust", "hub"));
-                assert!(search_p2.contains("projects_public_rank"), "search_p2: {search_p2}");
-                assert!(!search_p2.contains("TEMP B-TREE FOR ORDER BY"), "search_p2: {search_p2}");
-                assert!(!search_p2.contains("json_each"), "search_p2: {search_p2}");
+                let p2_by = explain_plan(db, EXPLORE_TOP_BY, ("pat", MANY));
+                assert!(p2_by.contains("projects_public_rank"), "p2_by: {p2_by}");
+                assert!(!p2_by.contains("TEMP B-TREE FOR ORDER BY"), "p2_by: {p2_by}");
+                assert!(!p2_by.contains("SEARCH hearts USING PRIMARY KEY (project=?)"), "p2_by: {p2_by}");
 
-                let one = explain_plan(db, &format!("{LISTED} AND p.id = ?2"), (Some("pat"), 1i64));
-                assert!(one.contains("SEARCH p USING INTEGER PRIMARY KEY"), "one: {one}");
-                assert!(!one.contains("SEARCH hearts USING PRIMARY KEY (project=?)"), "one: {one}");
+                let search_anon = explain_plan(db, &search_sql_anon, params_from_iter(search_params_anon));
+                assert!(search_anon.contains("COVERING INDEX hearts_at"), "search_anon: {search_anon}");
+                assert!(!search_anon.contains("json_each"), "search_anon: {search_anon}");
+                assert!(!search_anon.contains("members"), "search_anon: {search_anon}");
 
-                let likes = explain_plan(db, &format!("{LISTED} {LIKES_REST}"), (Some("pat"), "pat", MANY));
-                assert!(likes.contains("hearts_person"), "likes: {likes}");
-                assert!(likes.contains("SEARCH p USING INTEGER PRIMARY KEY"), "likes: {likes}");
-                assert!(!likes.contains("SEARCH hearts USING PRIMARY KEY (project=?)"), "likes: {likes}");
+                let search_by = explain_plan(db, &search_sql_by, params_from_iter(search_params_by));
+                assert!(search_by.contains("COVERING INDEX hearts_at"), "search_by: {search_by}");
+                assert!(!search_by.contains("json_each"), "search_by: {search_by}");
+                assert!(!search_by.contains("SEARCH hearts USING PRIMARY KEY (project=?)"), "search_by: {search_by}");
+
+                let one_anon = explain_plan(db, &format!("{LISTED_ANON} AND p.id = ?2"), (None::<&str>, 1i64));
+                assert!(one_anon.contains("SEARCH p USING INTEGER PRIMARY KEY"), "one_anon: {one_anon}");
+                assert!(!one_anon.contains("members"), "one_anon: {one_anon}");
+                assert!(!one_anon.contains("hearts"), "one_anon: {one_anon}");
+
+                let one_by = explain_plan(db, &format!("{LISTED_BY} AND p.id = ?2"), (Some("pat"), 1i64));
+                assert!(one_by.contains("SEARCH p USING INTEGER PRIMARY KEY"), "one_by: {one_by}");
+                assert!(!one_by.contains("SEARCH hearts USING PRIMARY KEY (project=?)"), "one_by: {one_by}");
+
+                let likes_self = explain_plan(db, LIKES_SELF, ("pat", MANY));
+                assert!(likes_self.contains("hearts_person"), "likes_self: {likes_self}");
+                assert!(likes_self.contains("SEARCH p USING INTEGER PRIMARY KEY"), "likes_self: {likes_self}");
+                assert!(!likes_self.contains("SEARCH hearts USING PRIMARY KEY"), "likes_self: {likes_self}");
+
+                let likes_anon = explain_plan(db, LIKES_ANON, ("pat", MANY));
+                assert!(likes_anon.contains("hearts_person"), "likes_anon: {likes_anon}");
+                assert!(!likes_anon.contains("members"), "likes_anon: {likes_anon}");
+                assert!(!likes_anon.contains("SEARCH hearts USING PRIMARY KEY"), "likes_anon: {likes_anon}");
 
                 let day_rest = "AND p.id IN (SELECT project FROM days WHERE person = ?2 AND day = ?3)
                      AND (SELECT iif(own, changes, open_changes) FROM days WHERE project = p.id AND person = ?2 AND day = ?3) > 0 ORDER BY p.id DESC LIMIT ?4";
-                let day = explain_plan(db, &format!("{LISTED} {day_rest}"), (Some("pat"), "pat", 0i64, OPENED as i64));
+                let day = explain_plan(db, &format!("{LISTED_BY} {day_rest}"), (Some("pat"), "pat", 0i64, OPENED as i64));
                 assert!(day.contains("days_person"), "day: {day}");
                 assert!(!day.contains("SEARCH hearts USING PRIMARY KEY (project=?)"), "day: {day}");
                 Ok(())
@@ -1072,15 +1181,18 @@ mod tests {
         let (people, popular) = seed_10k_projects_hub(dir.path());
         let cutoff_recent = now() - LATELY;
         let cutoff_gone = now() - WEEK;
+        let search_words = vec!["rust".to_string(), "hub".to_string()];
+        let (search_sql_anon, search_params_anon) = explore_search_query(None, cutoff_recent, &search_words);
         let queries: Vec<(&str, String)> = people
             .read(|db| {
                 Ok(vec![
-                    ("explore_browse_phase1", explain_plan(db, EXPLORE_RECENT_BROWSE, (None::<&str>, cutoff_recent, MANY))),
-                    ("explore_browse_phase2", explain_plan(db, EXPLORE_TOP_BROWSE, (None::<&str>, MANY))),
-                    ("explore_search_phase1", explain_plan(db, &explore_recent_sql(2), (None::<&str>, cutoff_recent, MANY, "rust", "hub"))),
-                    ("explore_search_phase2", explain_plan(db, &explore_top_sql(2), (None::<&str>, MANY, "rust", "hub"))),
-                    ("one_member", explain_plan(db, &format!("{LISTED} AND p.id = ?2"), (Some("pat"), popular.id))),
-                    ("profile_likes", explain_plan(db, &format!("{LISTED} {LIKES_REST}"), (Some("pat"), "pat", MANY))),
+                    ("explore_browse_phase1_anon", explain_plan(db, EXPLORE_RECENT_ANON, (cutoff_recent, MANY))),
+                    ("explore_browse_phase2_anon", explain_plan(db, EXPLORE_TOP_ANON, (MANY,))),
+                    ("explore_browse_phase1_member", explain_plan(db, EXPLORE_RECENT_BY, ("pat", cutoff_recent, MANY))),
+                    ("explore_browse_phase2_member", explain_plan(db, EXPLORE_TOP_BY, ("pat", MANY))),
+                    ("explore_search_2_words", explain_plan(db, &search_sql_anon, params_from_iter(search_params_anon))),
+                    ("one_member", explain_plan(db, &format!("{LISTED_BY} AND p.id = ?2"), (Some("pat"), popular.id))),
+                    ("profile_likes_self", explain_plan(db, LIKES_SELF, ("pat", MANY))),
                     ("delete_old", explain_plan(db, OLD_PROJECTS_SQL, (cutoff_gone,))),
                 ])
             })
@@ -1122,7 +1234,7 @@ mod tests {
         });
         let (one_likes_ns, one_likes_iters) = median_ns(5, 20_000, || {
             let one = people.one(&popular, Some("pat")).unwrap();
-            let likes = people.read(|db| listed(db, LIKES_REST, Some("pat"), (Some("pat"), "pat", MANY))).unwrap();
+            let likes = people.read(|db| likes_of(db, "pat", Some("pat"))).unwrap();
             black_box((one.hearts, likes.len()));
         });
 
