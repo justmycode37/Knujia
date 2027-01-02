@@ -298,11 +298,29 @@ fn told(look: &Look, mut reply: Reply, task: Option<TaskId>, [why, ruled_out]: [
     Ok(reply)
 }
 
-const SUBPATH_PROBE_SQL: &str = "SELECT 1 FROM paths WHERE path > ?1 AND path < ?2 LIMIT 1";
+const SUBPATH_IDS_SQL: &str = "SELECT id FROM paths WHERE path > ?1 AND path < ?2 LIMIT ?3";
+const EXACT_PATH_ID_SQL: &str = "SELECT id FROM paths WHERE path = ?1";
 const SINGLE_FILE_SQL: &str = "JOIN change_paths c ON c.change = changes.id
      JOIN paths p ON p.id = c.path
      WHERE p.path = ?1 AND c.change > ?2 AND c.change <= ?3
      ORDER BY c.change DESC LIMIT ?4";
+const TOP_CHANGE_SQL: &str = "SELECT id FROM changes WHERE id > ?1 AND id <= ?2 ORDER BY id DESC LIMIT 1";
+const DIR_EXISTS_SQL: &str = "WHERE EXISTS (
+         SELECT 1 FROM change_paths c CROSS JOIN paths p ON p.id = c.path
+         WHERE c.change = changes.id AND (p.path = ?1 OR (p.path > ?2 AND p.path < ?3))
+     ) AND id > ?4 AND id <= ?5 ORDER BY id DESC LIMIT ?6";
+const PER_PATH_CHANGES_SQL: &str =
+    "SELECT change FROM change_paths WHERE path = ?1 AND change > ?2 AND change <= ?3 ORDER BY change DESC LIMIT ?4";
+
+/// Directories at or below this size go straight to bounded per-path reverse-PK seeks.
+const TINY_DIR: usize = 32;
+/// Bounds for the recent-change window scanned backward before checking folder size.
+const MIN_WINDOW: i64 = 500;
+const MAX_WINDOW: i64 = 2_000;
+/// Path-count bounds for Phase 2's per-path reverse-PK fallback (scales down when `remaining` is large).
+const PER_PATH_MIN: usize = 500;
+const PER_PATH_MAX: usize = 2_000;
+const PER_PATH_BUDGET: usize = 8_000;
 
 /// The last changes to a file or a directory, after one and up to another.
 pub fn changes_in(view: &View, path: &str, after: ChangeId, upto: ChangeId, most: usize) -> Result<Vec<Change>> {
@@ -311,21 +329,70 @@ pub fn changes_in(view: &View, path: &str, after: ChangeId, upto: ChangeId, most
     }
     let limit = i64::try_from(most).unwrap_or(i64::MAX);
     let (lo, hi) = (format!("{path}/"), format!("{path}0"));
-    // If no subpath ever existed under `path/`, read at most `most` rows straight from `change_paths`
-    // PK `(path, change)` in reverse order instead of materializing all touches into a list subquery.
-    if view.value::<i64>(SUBPATH_PROBE_SQL, (&lo, &hi))?.is_none() {
+    // One covering index scan on `paths(path)` separates single files, tiny folders, and larger directories.
+    let mut subpaths: Vec<i64> = view.column(SUBPATH_IDS_SQL, (&lo, &hi, (TINY_DIR + 1) as i64))?;
+    if subpaths.is_empty() {
         return view.all(SINGLE_FILE_SQL, (path, after, upto, limit));
     }
-    const IN: &str = "(p.path = ?1 OR p.path > ?1 || '/' AND p.path < ?1 || '0')";
-    // In a large directory something happens all the time, so it is found soon by going back. In a
-    // small one that could take all of history, but its paths are few.
-    let is_large = view.value::<i64>(&format!("SELECT 1 FROM paths p WHERE {IN} LIMIT 1 OFFSET 10000"), (path,))?.is_some();
-    let touched = if is_large {
-        format!("EXISTS (SELECT 1 FROM change_paths c CROSS JOIN paths p ON p.id = c.path WHERE c.change = changes.id AND {IN})")
-    } else {
-        format!("id IN (SELECT c.change FROM paths p CROSS JOIN change_paths c ON c.path = p.id WHERE {IN})")
+    if subpaths.len() <= TINY_DIR {
+        if let Some(exact) = view.value::<i64>(EXACT_PATH_ID_SQL, (path,))? {
+            subpaths.push(exact);
+        }
+        return changes_by_paths(view, &subpaths, after, upto, most);
+    }
+
+    // Anchor to the real tip in `(after, upto]` so callers passing `ChangeId(i64::MAX)` still hit the recent window.
+    let Some(top): Option<ChangeId> = view.value(TOP_CHANGE_SQL, (after, upto))? else {
+        return Ok(vec![]);
     };
-    view.all(&format!("WHERE {touched} AND id > ?2 AND id <= ?3 ORDER BY id DESC LIMIT ?4"), (path, after, upto, limit))
+    let window = limit.saturating_mul(2).clamp(MIN_WINDOW, MAX_WINDOW);
+    let window_start = after.max(ChangeId(top.0.saturating_sub(window)));
+    // Phase 1: active directories fill `most` within a handful of recent changes regardless of folder size.
+    let mut found: Vec<Change> = view.all(DIR_EXISTS_SQL, (path, &lo, &hi, window_start, top, limit))?;
+    if found.len() >= most || window_start <= after {
+        return Ok(found);
+    }
+
+    // Phase 2: dormant directories either do bounded per-path reverse-PK seeks (avoiding long history scans)
+    // or continue scanning backward when the directory has too many paths.
+    let remaining = most - found.len();
+    let per_path_limit = (PER_PATH_BUDGET / remaining.max(1)).clamp(PER_PATH_MIN, PER_PATH_MAX);
+    let mut path_ids: Vec<i64> = view.column(SUBPATH_IDS_SQL, (&lo, &hi, (per_path_limit + 1) as i64))?;
+    if path_ids.len() <= per_path_limit {
+        if let Some(exact) = view.value::<i64>(EXACT_PATH_ID_SQL, (path,))? {
+            path_ids.push(exact);
+        }
+        found.extend(changes_by_paths(view, &path_ids, after, window_start, remaining)?);
+    } else {
+        let rest_limit = i64::try_from(remaining).unwrap_or(i64::MAX);
+        found.extend(view.all::<Change>(DIR_EXISTS_SQL, (path, &lo, &hi, after, window_start, rest_limit))?);
+    }
+    Ok(found)
+}
+
+/// Collects up to `most` newest distinct changes in `(after, upto]` across `path_ids` using reverse-PK
+/// seeks on `change_paths(path, change)` and raising `floor` once `most` candidates are found.
+fn changes_by_paths(view: &View, path_ids: &[i64], after: ChangeId, upto: ChangeId, most: usize) -> Result<Vec<Change>> {
+    let mut top: BTreeSet<ChangeId> = BTreeSet::new();
+    let mut floor = after;
+    let limit = i64::try_from(most).unwrap_or(i64::MAX);
+    for &pid in path_ids {
+        for id in view.column::<ChangeId>(PER_PATH_CHANGES_SQL, (pid, floor, upto, limit))? {
+            if top.insert(id) && top.len() > most {
+                top.pop_first();
+            }
+        }
+        if top.len() == most
+            && let Some(&lowest) = top.first()
+        {
+            floor = lowest;
+            // Every integer in `[floor, upto]` is already in `top`, so no other path can improve it.
+            if (upto.0 as i128 - floor.0 as i128) < most as i128 {
+                break;
+            }
+        }
+    }
+    top.into_iter().rev().map(|id| view.get_change(id)).collect()
 }
 
 /// What happened in between.
@@ -740,70 +807,104 @@ mod tests {
     fn changes_in_query_plans_avoid_list_subquery_and_temp_btree() {
         let dir = tempfile::tempdir().unwrap();
         let project = Project::open("p", &dir.path().join("p.db")).unwrap();
+        let verify = |project: &Project, phase: &str| {
+            project
+                .read(|view| {
+                    // Subpath probe uses covering unique index on paths(path).
+                    let probe = explain(view, SUBPATH_IDS_SQL, ("src/", "src0", (TINY_DIR + 1) as i64));
+                    assert!(
+                        probe.iter().any(|l| l.contains("SEARCH paths USING COVERING INDEX sqlite_autoindex_paths_1")),
+                        "{phase}: expected covering index range seek on paths: {probe:?}"
+                    );
+                    assert!(probe.iter().all(|l| !l.contains("SCAN ") && !l.contains("TEMP B-TREE")), "{phase}: unexpected scan/sort: {probe:?}");
+
+                    // Exact path lookup uses covering unique index on paths(path).
+                    let exact = explain(view, EXACT_PATH_ID_SQL, ("src",));
+                    assert!(
+                        exact.iter().any(|l| l.contains("SEARCH paths USING COVERING INDEX sqlite_autoindex_paths_1 (path=?)")),
+                        "{phase}: expected covering index lookup on paths: {exact:?}"
+                    );
+
+                    // Top anchor uses changes INTEGER PRIMARY KEY reverse seek.
+                    let top = explain(view, TOP_CHANGE_SQL, (ChangeId(0), ChangeId(i64::MAX)));
+                    assert!(
+                        top.iter().any(|l| l.contains("SEARCH changes USING INTEGER PRIMARY KEY")),
+                        "{phase}: expected PK seek on changes: {top:?}"
+                    );
+                    assert!(top.iter().all(|l| !l.contains("SCAN ") && !l.contains("TEMP B-TREE")), "{phase}: unexpected scan/sort: {top:?}");
+
+                    // Single-file fast path drives from paths(path) UNIQUE -> change_paths PK (path, change) DESC -> changes PK.
+                    let single_sql = format!("SELECT {} FROM changes {SINGLE_FILE_SQL}", Change::COLUMNS);
+                    let single = explain(view, &single_sql, ("src/main.rs", ChangeId(0), ChangeId(50_000), 3_i64));
+                    assert!(
+                        single.iter().any(|l| l.contains("SEARCH p USING COVERING INDEX sqlite_autoindex_paths_1 (path=?)")),
+                        "{phase}: expected paths unique lookup: {single:?}"
+                    );
+                    assert!(
+                        single.iter().any(|l| l.contains("SEARCH c USING PRIMARY KEY (path=? AND change>? AND change<?)")),
+                        "{phase}: expected change_paths PK reverse seek: {single:?}"
+                    );
+                    assert!(
+                        single.iter().all(|l| !l.contains("LIST SUBQUERY") && !l.contains("TEMP B-TREE") && !l.contains("SCAN ")),
+                        "{phase}: unexpected list subquery, temp B-tree, or scan in single-file plan: {single:?}"
+                    );
+
+                    // Recent-window directory EXISTS drives from changes PK DESC -> change_paths_change covering index -> paths PK.
+                    let window_sql = format!("SELECT {} FROM changes {DIR_EXISTS_SQL}", Change::COLUMNS);
+                    let window = explain(view, &window_sql, ("src", "src/", "src0", ChangeId(49_500), ChangeId(50_000), 3_i64));
+                    assert!(
+                        window.iter().any(|l| l.contains("SEARCH c USING COVERING INDEX change_paths_change (change=?)")),
+                        "{phase}: expected change_paths_change covering index: {window:?}"
+                    );
+                    assert!(
+                        window.iter().all(|l| !l.contains("LIST SUBQUERY") && !l.contains("TEMP B-TREE") && !l.contains("SCAN ")),
+                        "{phase}: unexpected list subquery, temp B-tree, or scan in window plan: {window:?}"
+                    );
+
+                    // Per-path reverse-PK query for tiny and dormant folders.
+                    let per_path = explain(view, PER_PATH_CHANGES_SQL, (1_i64, ChangeId(0), ChangeId(49_500), 3_i64));
+                    assert!(
+                        per_path.iter().any(|l| l.contains("SEARCH change_paths USING PRIMARY KEY (path=? AND change>? AND change<?)")),
+                        "{phase}: expected change_paths PK reverse seek: {per_path:?}"
+                    );
+                    assert!(
+                        per_path.iter().all(|l| !l.contains("TEMP B-TREE") && !l.contains("SCAN ")),
+                        "{phase}: unexpected sort/scan in per-path plan: {per_path:?}"
+                    );
+                    Ok(())
+                })
+                .unwrap();
+        };
+
+        verify(&project, "empty_db");
+
+        // Also verify query plans remain optimal after populating data and running ANALYZE.
         project
-            .read(|view| {
-                // Subpath probe uses covering unique index on paths(path).
-                let probe = explain(view, SUBPATH_PROBE_SQL, ("src/", "src0"));
-                assert!(
-                    probe.iter().any(|l| l.contains("SEARCH paths USING COVERING INDEX sqlite_autoindex_paths_1")),
-                    "expected covering index range seek on paths: {probe:?}"
-                );
-                assert!(probe.iter().all(|l| !l.contains("SCAN ") && !l.contains("TEMP B-TREE")), "unexpected scan/sort: {probe:?}");
-
-                // Single-file fast path drives from paths(path) UNIQUE -> change_paths PK (path, change) DESC -> changes PK.
-                let single_sql = format!("SELECT {} FROM changes {SINGLE_FILE_SQL}", Change::COLUMNS);
-                let single = explain(view, &single_sql, ("src/main.rs", ChangeId(0), ChangeId(50_000), 3_i64));
-                assert!(
-                    single.iter().any(|l| l.contains("SEARCH p USING COVERING INDEX sqlite_autoindex_paths_1 (path=?)")),
-                    "expected paths unique lookup: {single:?}"
-                );
-                assert!(
-                    single.iter().any(|l| l.contains("SEARCH c USING PRIMARY KEY (path=? AND change>? AND change<?)")),
-                    "expected change_paths PK reverse seek: {single:?}"
-                );
-                assert!(
-                    single.iter().all(|l| !l.contains("LIST SUBQUERY") && !l.contains("TEMP B-TREE") && !l.contains("SCAN ")),
-                    "unexpected list subquery, temp B-tree, or scan in single-file plan: {single:?}"
-                );
-
-                // Recent-window directory EXISTS drives from changes PK DESC -> change_paths_change covering index -> paths PK.
-                let window_sql = format!(
-                    "SELECT {} FROM changes
-                     WHERE EXISTS (
-                         SELECT 1 FROM change_paths c CROSS JOIN paths p ON p.id = c.path
-                         WHERE c.change = changes.id AND (p.path = ?1 OR (p.path > ?2 AND p.path < ?3))
-                     )
-                     AND id > ?4 AND id <= ?5
-                     ORDER BY id DESC LIMIT ?6",
-                    Change::COLUMNS
-                );
-                let window = explain(view, &window_sql, ("src", "src/", "src0", ChangeId(49_500), ChangeId(50_000), 3_i64));
-                assert!(
-                    window.iter().any(|l| l.contains("SEARCH c USING COVERING INDEX change_paths_change (change=?)")),
-                    "expected change_paths_change covering index: {window:?}"
-                );
-                assert!(
-                    window.iter().all(|l| !l.contains("LIST SUBQUERY") && !l.contains("TEMP B-TREE") && !l.contains("SCAN ")),
-                    "unexpected list subquery, temp B-tree, or scan in window plan: {window:?}"
-                );
-
-                // Per-path reverse-PK query for dormant folders.
-                let per_path = explain(
-                    view,
-                    "SELECT change FROM change_paths WHERE path = ?1 AND change > ?2 AND change <= ?3 ORDER BY change DESC LIMIT ?4",
-                    (1_i64, ChangeId(0), ChangeId(49_500), 3_i64),
-                );
-                assert!(
-                    per_path.iter().any(|l| l.contains("SEARCH change_paths USING PRIMARY KEY (path=? AND change>? AND change<?)")),
-                    "expected change_paths PK reverse seek: {per_path:?}"
-                );
-                assert!(
-                    per_path.iter().all(|l| !l.contains("TEMP B-TREE") && !l.contains("SCAN ")),
-                    "unexpected sort/scan in per-path plan: {per_path:?}"
-                );
+            .write(|tx| {
+                seed_changes(tx, 2_000);
+                let main_id = tx.path_id("src/main.rs")?;
+                tx.run(
+                    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200)
+                     INSERT INTO paths (path) SELECT printf('src/f%03d.rs', i) FROM n",
+                    (),
+                )?;
+                tx.run(
+                    "WITH RECURSIVE c(i) AS (SELECT 2 UNION ALL SELECT i + 2 FROM c WHERE i < 2000)
+                     INSERT OR IGNORE INTO change_paths (path, change) SELECT ?1, i FROM c",
+                    (main_id,),
+                )?;
+                tx.run(
+                    "WITH RECURSIVE c(i) AS (SELECT 2 UNION ALL SELECT i + 1 FROM c WHERE i < 2001)
+                     INSERT OR IGNORE INTO change_paths (path, change)
+                     SELECT p.id, c.i FROM c JOIN paths p ON p.path = printf('src/f%03d.rs', (c.i % 200) + 1)",
+                    (),
+                )?;
+                tx.run("ANALYZE", ())?;
                 Ok(())
             })
             .unwrap();
+
+        verify(&project, "post_analyze");
     }
 
     /// Reproducible `--release` benchmark on a realistic 50,000-change project (~250k change_paths rows).
@@ -944,6 +1045,24 @@ mod tests {
 
         project
             .read(|view| {
+                // Print exact query plans on the 50k-change DB.
+                eprintln!(
+                    "EQP subpath_ids:  {:?}",
+                    explain(view, SUBPATH_IDS_SQL, ("src/", "src0", (TINY_DIR + 1) as i64))
+                );
+                eprintln!(
+                    "EQP single_file:  {:?}",
+                    explain(view, &format!("SELECT {} FROM changes {SINGLE_FILE_SQL}", Change::COLUMNS), ("src/main.rs", ChangeId(0), head, 3_i64))
+                );
+                eprintln!(
+                    "EQP dir_exists:   {:?}",
+                    explain(view, &format!("SELECT {} FROM changes {DIR_EXISTS_SQL}", Change::COLUMNS), ("src", "src/", "src0", ChangeId(49_501), head, 3_i64))
+                );
+                eprintln!(
+                    "EQP per_path:     {:?}",
+                    explain(view, PER_PATH_CHANGES_SQL, (2001_i64, ChangeId(0), ChangeId(49_501), 3_i64))
+                );
+
                 // Verify file-turned-directory semantics on the realistic DB too.
                 let pkg: Vec<ChangeId> = changes_in(view, "pkg", ChangeId(0), head, 10)?.into_iter().map(|c| c.id).collect();
                 assert_eq!(
