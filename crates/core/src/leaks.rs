@@ -4,10 +4,12 @@
 //! It looks for exactly these values, and doesn't guess what a secret looks like. Only those count that
 //! look drawn at random: "localhost" is in every project.
 
-use crate::hash::Hash;
 use crate::keys::is_random;
 use crate::sealed::{is_name, is_open, parts as names, said_of};
+use ring::digest::{SHA256, digest};
+use std::collections::hash_map::{Entry, RandomState};
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 
 /// Shorter ones are found by chance.
 const LEAST: usize = 12;
@@ -15,16 +17,98 @@ const LEAST: usize = 12;
 const MOST: usize = 500;
 /// Every sixth place of a text is compared with all places that a value can have there.
 const STEP: usize = 6;
+/// 32 KB L1-resident register-blocked Bloom filter (4096 × 64-bit words = 262,144 bits).
+/// Each 6-byte window sets two bits in one 64-bit word so every pre-filter probe is a single L1 load.
+const FILTER_BITS: u32 = 12;
+const FILTER_WORDS: usize = 1 << FILTER_BITS;
+const MIX: u64 = 0x9E37_79B9_7F4A_7C15;
+const MASK48: u64 = (1u64 << 48) - 1;
+const MAX_FORMS: usize = 1 << 29;
+
+#[derive(Clone)]
+struct FastBuildHasher {
+    seed: u64,
+}
+
+impl Default for FastBuildHasher {
+    fn default() -> Self {
+        Self { seed: RandomState::new().hash_one(0u64) }
+    }
+}
+
+struct FastHasher(u64);
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            h = (h ^ u64::from_le_bytes(*chunk)).wrapping_mul(MIX);
+        }
+        for &b in rem {
+            h = (h ^ b as u64).wrapping_mul(MIX);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0 ^ value).wrapping_mul(MIX);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        let h = self.0;
+        h ^ (h >> 33)
+    }
+}
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> FastHasher {
+        FastHasher(self.seed)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Form {
+    start: usize,
+    len: usize,
+    value: u32,
+}
+
+/// Either one inline `(form << 3) | before` hit, or the tail index of a circular list in `links`.
+#[derive(Clone, Copy)]
+enum Slot {
+    One(u32),
+    Many(u32),
+}
+
+#[derive(Clone, Copy)]
+struct Link {
+    hit: u32,
+    next: u32,
+}
 
 #[derive(Default)]
 pub struct Leaks {
+    /// All indexed form bytes packed into one flat buffer.
+    bytes: Vec<u8>,
     /// What to look for, and what it is the value of.
-    forms: Vec<(Vec<u8>, usize)>,
+    forms: Vec<Form>,
     values: Vec<Value>,
-    windows: HashMap<[u8; STEP], Vec<(u32, u8)>>,
+    /// L1-resident pre-filter checked before touching `windows`.
+    filter: Option<Box<[u64; FILTER_WORDS]>>,
+    /// Maps each 6-byte window (packed into 48 bits) to its inline hit or flat chain in `links`.
+    windows: HashMap<u64, Slot, FastBuildHasher>,
+    links: Vec<Link>,
     /// Files and secret parts already indexed, so repeated worktrees do no redundant work.
-    seen_files: HashSet<Hash>,
-    seen_parts: HashSet<Vec<u8>>,
+    seen_files: HashSet<[u8; 32], FastBuildHasher>,
+    seen_parts: HashMap<u64, u32, FastBuildHasher>,
+    seen_collisions: Vec<(u64, u32)>,
 }
 
 /// A value that has to stay here.
@@ -38,12 +122,16 @@ pub struct Value {
 impl Leaks {
     /// Adds what is in a file of this computer: a `.env`, or a key, which is a file of lines without names.
     pub fn add(&mut self, path: &str, text: &[u8]) {
-        if text.is_empty() || !self.seen_files.insert(Hash::of(text)) {
+        if text.is_empty() {
+            return;
+        }
+        let file_hash: [u8; 32] = digest(&SHA256, text).as_ref().try_into().expect("SHA-256 is 32 bytes");
+        if !self.seen_files.insert(file_hash) {
             return;
         }
         let all = names(text);
         let said = said_of(&all);
-        let mut open = HashSet::new();
+        let mut open = HashSet::with_hasher(self.seen_parts.hasher().clone());
         let mut hidden = Vec::with_capacity(all.len());
         for (name, value) in all {
             if is_open(name, value, &said) {
@@ -53,6 +141,7 @@ impl Leaks {
             }
         }
         let mut left = MOST;
+        let hidden_len = hidden.len();
         for (name, value) in hidden {
             let mut value_idx = None;
             for part in parts(value) {
@@ -62,7 +151,8 @@ impl Leaks {
                 if part.len() < LEAST || (!open.is_empty() && open.contains(part)) {
                     continue;
                 }
-                if self.seen_parts.contains(part) {
+                let part_hash = self.seen_parts.hasher().hash_one(part);
+                if self.has_seen_part(part_hash, part) {
                     left -= 1;
                     continue;
                 }
@@ -70,18 +160,22 @@ impl Leaks {
                     continue;
                 }
                 left -= 1;
+                if self.forms.is_empty() {
+                    let est = hidden_len.min(MOST);
+                    self.windows.reserve(est * 36);
+                    self.forms.reserve(est * 8);
+                    self.bytes.reserve(est * 384);
+                }
+                let Ok(idx) = u32::try_from(self.values.len()) else { break };
                 let value_idx = *value_idx.get_or_insert_with(|| {
                     let name = is_name(name).then(|| String::from_utf8_lossy(name).into_owned());
                     self.values.push(Value { path: path.into(), name });
-                    self.values.len() - 1
+                    idx
                 });
-                self.seen_parts.insert(part.to_vec());
-                for form in forms(part) {
-                    for at in 0..STEP {
-                        let window = form[at..at + STEP].try_into().expect("every form is longer than two of them");
-                        self.windows.entry(window).or_default().push((self.forms.len() as u32, at as u8));
-                    }
-                    self.forms.push((form, value_idx));
+                let first_form = self.forms.len();
+                self.add_part(part, value_idx);
+                if self.forms.len() > first_form {
+                    self.record_seen_part(part_hash, first_form as u32);
                 }
             }
             if left == 0 {
@@ -90,14 +184,145 @@ impl Leaks {
         }
     }
 
+    fn has_seen_part(&self, hash: u64, part: &[u8]) -> bool {
+        let matches = |idx: u32| {
+            let form = self.forms[idx as usize];
+            &self.bytes[form.start..form.start + form.len] == part
+        };
+        let Some(&idx) = self.seen_parts.get(&hash) else {
+            return false;
+        };
+        matches(idx) || self.seen_collisions.iter().any(|&(h, idx)| h == hash && matches(idx))
+    }
+
+    fn record_seen_part(&mut self, hash: u64, form_idx: u32) {
+        match self.seen_parts.entry(hash) {
+            Entry::Vacant(slot) => {
+                slot.insert(form_idx);
+            }
+            Entry::Occupied(_) => {
+                self.seen_collisions.push((hash, form_idx));
+            }
+        }
+    }
+
+    /// Encodes all disguises of `part` directly into `self.bytes` and indexes their 6-byte windows.
+    fn add_part(&mut self, part: &[u8], value: u32) {
+        let first = self.forms.len();
+        let start = self.bytes.len();
+        self.bytes.extend_from_slice(part);
+        self.commit_form(first, start, value);
+        if self.forms.len() == first {
+            return;
+        }
+        for shift in 0..3 {
+            let start = self.bytes.len();
+            encode_base64(part, shift, &mut self.bytes);
+            self.commit_form(first, start, value);
+        }
+        let base_end = self.forms.len();
+        // Percent-encoded '+' and '/' for raw and base64 forms.
+        for i in first..base_end {
+            let Form { start, len, .. } = self.forms[i];
+            if has_plus_or_slash(&self.bytes[start..start + len]) {
+                let out_start = self.bytes.len();
+                self.bytes.reserve(len.saturating_add(8));
+                for at in start..start + len {
+                    match self.bytes[at] {
+                        b'+' => self.bytes.extend_from_slice(b"%2B"),
+                        b'/' => self.bytes.extend_from_slice(b"%2F"),
+                        c => self.bytes.push(c),
+                    }
+                }
+                self.commit_form(first, out_start, value);
+            }
+        }
+        // URL-safe base64 ('+' -> '-', '/' -> '_') for base64 forms only.
+        for i in first + 1..base_end {
+            let Form { start, len, .. } = self.forms[i];
+            if has_plus_or_slash(&self.bytes[start..start + len]) {
+                let out_start = self.bytes.len();
+                self.bytes.reserve(len);
+                for at in start..start + len {
+                    let c = match self.bytes[at] {
+                        b'+' => b'-',
+                        b'/' => b'_',
+                        c => c,
+                    };
+                    self.bytes.push(c);
+                }
+                self.commit_form(first, out_start, value);
+            }
+        }
+    }
+
+    fn commit_form(&mut self, first: usize, start: usize, value: u32) {
+        let len = self.bytes.len() - start;
+        if len < LEAST || self.forms.len() >= MAX_FORMS {
+            self.bytes.truncate(start);
+            return;
+        }
+        let candidate = &self.bytes[start..];
+        if self.forms[first..].iter().any(|f| f.len == len && &self.bytes[f.start..f.start + f.len] == candidate) {
+            self.bytes.truncate(start);
+            return;
+        }
+        let form_idx = self.forms.len() as u32;
+        self.forms.push(Form { start, len, value });
+        let filter = self.filter.get_or_insert_with(|| Box::new([0u64; FILTER_WORDS]));
+        for at in 0..STEP {
+            let window: &[u8; STEP] = self.bytes[start + at..start + at + STEP].try_into().expect("every form is longer than two of them");
+            let key = pack(window);
+            let (word, b1, b2) = filter_pos(key);
+            filter[word] |= 1u64.wrapping_shl(b1) | 1u64.wrapping_shl(b2);
+            let hit = (form_idx << 3) | (at as u32);
+            match self.windows.entry(key) {
+                Entry::Vacant(slot) => {
+                    slot.insert(Slot::One(hit));
+                }
+                Entry::Occupied(mut slot) => match *slot.get() {
+                    Slot::One(prev) => {
+                        let Ok(head) = u32::try_from(self.links.len()) else { return };
+                        let Some(tail) = head.checked_add(1) else { return };
+                        self.links.push(Link { hit: prev, next: tail });
+                        self.links.push(Link { hit, next: head });
+                        slot.insert(Slot::Many(tail));
+                    }
+                    Slot::Many(tail) => {
+                        let Ok(new_tail) = u32::try_from(self.links.len()) else { return };
+                        let head = self.links[tail as usize].next;
+                        self.links.push(Link { hit, next: head });
+                        self.links[tail as usize].next = new_tail;
+                        slot.insert(Slot::Many(new_tail));
+                    }
+                },
+            }
+        }
+    }
+
+    #[inline]
+    fn check_hit<'a>(&'a self, text: &'a [u8], at: usize, hit: u32) -> Option<(&'a Value, usize, &'a [u8])> {
+        let before = (hit & 7) as usize;
+        let start = at.checked_sub(before)?;
+        let form = self.forms[(hit >> 3) as usize];
+        let needle = &self.bytes[form.start..form.start + form.len];
+        text[start..].starts_with(needle).then(|| (&self.values[form.value as usize], start, &text[start..start + form.len]))
+    }
+
     /// The same text with names instead of values, for what nobody can be asked about.
     pub fn cover(&self, text: &[u8]) -> Vec<u8> {
         let mut found: Vec<_> = self.find(text).map(|(value, at, there)| (at, at + there.len(), value)).collect();
+        if found.is_empty() {
+            return text.to_vec();
+        }
         found.sort_unstable_by_key(|(at, ..)| *at);
-        let (mut out, mut done) = (vec![], 0);
+        let (mut out, mut done) = (Vec::with_capacity(text.len()), 0);
         for (at, end, value) in found {
             if at >= done {
-                out.extend([&text[done..at], b"[", value.name.as_deref().unwrap_or("secret").as_bytes(), b"]"].concat());
+                out.extend_from_slice(&text[done..at]);
+                out.push(b'[');
+                out.extend_from_slice(value.name.as_deref().unwrap_or("secret").as_bytes());
+                out.push(b']');
             }
             done = done.max(end);
         }
@@ -107,15 +332,127 @@ impl Leaks {
 
     /// The values in a text, each with where it begins and what stands there.
     pub fn find<'a>(&'a self, text: &'a [u8]) -> impl Iterator<Item = (&'a Value, usize, &'a [u8])> {
-        let windows = if self.windows.is_empty() { &[] } else { text.as_chunks::<STEP>().0 };
-        windows.iter().enumerate().filter_map(|(n, window)| Some((n * STEP, self.windows.get(window)?))).flat_map(move |(at, places)| {
-            places.iter().filter_map(move |(form, before)| {
-                let (form, value) = &self.forms[*form as usize];
-                let start = at.checked_sub(*before as usize)?;
-                text[start..].starts_with(form).then(|| (&self.values[*value], start, &text[start..start + form.len()]))
-            })
-        })
+        let filter = (text.len() >= LEAST).then_some(self.filter.as_deref()).flatten();
+        let chunks = if filter.is_some() { text.as_chunks::<STEP>().0 } else { &[] };
+        Matches { leaks: self, text, filter, chunks, pos: 0, pending: None }
     }
+}
+
+struct Matches<'a> {
+    leaks: &'a Leaks,
+    text: &'a [u8],
+    filter: Option<&'a [u64; FILTER_WORDS]>,
+    chunks: &'a [[u8; STEP]],
+    pos: usize,
+    pending: Option<(usize, u32, u32)>,
+}
+
+impl<'a> Matches<'a> {
+    #[cold]
+    #[inline(never)]
+    fn next_pending(&mut self) -> Option<(&'a Value, usize, &'a [u8])> {
+        while let Some((at, cur, tail)) = self.pending {
+            let link = self.leaks.links[cur as usize];
+            self.pending = (cur != tail).then_some((at, link.next, tail));
+            if let Some(found) = self.leaks.check_hit(self.text, at, link.hit) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_key(&mut self, at: usize, key: u64) -> Option<(&'a Value, usize, &'a [u8])> {
+        match *self.leaks.windows.get(&key)? {
+            Slot::One(hit) => self.leaks.check_hit(self.text, at, hit),
+            Slot::Many(tail) => {
+                let head = self.leaks.links[tail as usize].next;
+                self.pending = Some((at, head, tail));
+                self.next_pending()
+            }
+        }
+    }
+}
+
+impl<'a> Iterator for Matches<'a> {
+    type Item = (&'a Value, usize, &'a [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.pending.is_some()
+            && let Some(found) = self.next_pending()
+        {
+            return Some(found);
+        }
+        let filter = self.filter?;
+        let start_pos = self.pos;
+        let (blocks, _) = self.text[start_pos * STEP..].as_chunks::<24>();
+        for (bi, block) in blocks.iter().enumerate() {
+            let [k0, k1, k2, k3] = unpack4(block);
+            let h0 = filter_bit(filter, k0);
+            let h1 = filter_bit(filter, k1);
+            let h2 = filter_bit(filter, k2);
+            let h3 = filter_bit(filter, k3);
+            if ((h0 | h1 | h2 | h3) & 1) == 0 {
+                continue;
+            }
+            let block_pos = start_pos + bi * 4;
+            let base = block_pos * STEP;
+            for (off, (key, bit)) in [(k0, h0), (k1, h1), (k2, h2), (k3, h3)].into_iter().enumerate() {
+                if (bit & 1) != 0
+                    && let Some(found) = self.check_key(base + off * STEP, key)
+                {
+                    self.pos = block_pos + off + 1;
+                    return Some(found);
+                }
+            }
+        }
+        let mut pos = start_pos + blocks.len() * 4;
+        while pos < self.chunks.len() {
+            let key = pack(&self.chunks[pos]);
+            let at = pos * STEP;
+            pos += 1;
+            if (filter_bit(filter, key) & 1) != 0
+                && let Some(found) = self.check_key(at, key)
+            {
+                self.pos = pos;
+                return Some(found);
+            }
+        }
+        self.pos = pos;
+        None
+    }
+}
+
+#[inline(always)]
+fn pack(w: &[u8; STEP]) -> u64 {
+    u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], 0, 0])
+}
+
+#[inline(always)]
+fn unpack4(block: &[u8; 24]) -> [u64; 4] {
+    [
+        u64::from_le_bytes([block[0], block[1], block[2], block[3], block[4], block[5], block[6], block[7]]) & MASK48,
+        u64::from_le_bytes([block[6], block[7], block[8], block[9], block[10], block[11], block[12], block[13]]) & MASK48,
+        u64::from_le_bytes([block[12], block[13], block[14], block[15], block[16], block[17], block[18], block[19]]) & MASK48,
+        u64::from_le_bytes([block[16], block[17], block[18], block[19], block[20], block[21], block[22], block[23]]) >> 16,
+    ]
+}
+
+#[inline(always)]
+fn filter_pos(key: u64) -> (usize, u32, u32) {
+    let h = key.wrapping_mul(MIX);
+    let word = (h >> (64 - FILTER_BITS)) as usize;
+    let b1 = (h >> 46) as u32;
+    let b2 = (h >> 40) as u32;
+    (word, b1, b2)
+}
+
+#[inline(always)]
+fn filter_bit(filter: &[u64; FILTER_WORDS], key: u64) -> u64 {
+    let (word, b1, b2) = filter_pos(key);
+    let w = filter[word];
+    w.wrapping_shr(b1) & w.wrapping_shr(b2)
 }
 
 /// The parts of a value that are the same in JSON and in most addresses, such as the password in one. What
@@ -128,51 +465,12 @@ fn parts(value: &[u8]) -> impl Iterator<Item = &[u8]> {
     })
 }
 
-/// How a value may look in a text: as it is, in an address, and in base64, wherever it begins there. JSON
-/// changes nothing that is in it.
-fn forms(value: &[u8]) -> Vec<Vec<u8>> {
-    let mut forms = Vec::with_capacity(11);
-    forms.push(value.to_vec());
-    for shift in 0..3 {
-        forms.push(base64(value, shift));
-    }
-    let base_count = forms.len();
-    for i in 0..base_count {
-        if has_plus_or_slash(&forms[i]) {
-            let mut escaped = Vec::with_capacity(forms[i].len() + 8);
-            for &c in &forms[i] {
-                match c {
-                    b'+' => escaped.extend_from_slice(b"%2B"),
-                    b'/' => escaped.extend_from_slice(b"%2F"),
-                    c => escaped.push(c),
-                }
-            }
-            forms.push(escaped);
-        }
-    }
-    for i in 1..base_count {
-        if has_plus_or_slash(&forms[i]) {
-            let url_safe = forms[i]
-                .iter()
-                .map(|&c| match c {
-                    b'+' => b'-',
-                    b'/' => b'_',
-                    c => c,
-                })
-                .collect();
-            forms.push(url_safe);
-        }
-    }
-    forms.sort_unstable();
-    forms.dedup();
-    forms
-}
-
 fn has_plus_or_slash(bytes: &[u8]) -> bool {
     bytes.iter().any(|&c| c == b'+' || c == b'/')
 }
 
 /// The letters that only depend on `value`, if `shift` bytes of something else stand before it.
+#[cfg(test)]
 fn base64(value: &[u8], shift: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(value.len() + value.len() / 3 + 2);
     encode_base64(value, shift, &mut out);
@@ -181,6 +479,7 @@ fn base64(value: &[u8], shift: usize) -> Vec<u8> {
 
 fn encode_base64(value: &[u8], shift: usize, out: &mut Vec<u8>) {
     const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    out.reserve(value.len() + value.len() / 3 + 2);
     let rest = match shift {
         0 => value,
         1 => {
@@ -462,6 +761,13 @@ mod tests {
 
     #[test]
     fn base64_and_forms_match_reference_for_all_lengths_and_shifts() {
+        let indexed_forms = |value: &[u8]| {
+            let mut leaks = Leaks::default();
+            leaks.add_part(value, 0);
+            let mut got: Vec<Vec<u8>> = leaks.forms.iter().map(|f| leaks.bytes[f.start..f.start + f.len].to_vec()).collect();
+            got.sort_unstable();
+            got
+        };
         let mut state = 0x1234_5678_9abc_def0u64;
         for len in 0..=64 {
             let bytes: Vec<u8> = (0..len)
@@ -474,14 +780,37 @@ mod tests {
                 assert_eq!(base64(&bytes, shift), ref_base64(&bytes, shift), "len {len} shift {shift}");
             }
             if len >= LEAST {
-                assert_eq!(forms(&bytes), ref_forms(&bytes), "forms len {len}");
+                assert_eq!(indexed_forms(&bytes), ref_forms(&bytes), "forms len {len}");
             }
         }
         for fixed in [vec![0u8; 32], vec![0xffu8; 32], vec![b'+'; 20], vec![b'/'; 20], b"a+b/c+d/e+f/g+h/".to_vec()] {
             for shift in 0..3 {
                 assert_eq!(base64(&fixed, shift), ref_base64(&fixed, shift));
             }
-            assert_eq!(forms(&fixed), ref_forms(&fixed));
+            assert_eq!(indexed_forms(&fixed), ref_forms(&fixed));
+        }
+        // Verify 24-byte batch unpack matches 6-byte pack across all 4 slots, and matches across block/tail boundaries.
+        let block: [u8; 24] = std::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(11));
+        assert_eq!(
+            unpack4(&block),
+            [
+                pack(block[0..6].try_into().unwrap()),
+                pack(block[6..12].try_into().unwrap()),
+                pack(block[12..18].try_into().unwrap()),
+                pack(block[18..24].try_into().unwrap()),
+            ]
+        );
+        let secret = draw_plain(2027, 12);
+        let mut leaks = Leaks::default();
+        leaks.add(".env", format!("EDGE={secret}\n").as_bytes());
+        for pad in 0..48 {
+            let mut text = vec![b'.'; pad];
+            text.extend_from_slice(secret.as_bytes());
+            let mut it = leaks.find(&text);
+            let (_, at, there) = it.next().unwrap();
+            assert_eq!((at, there), (pad, secret.as_bytes()), "pad {pad}");
+            assert!(it.next().is_none(), "extra match at pad {pad}");
+            assert!(it.next().is_none(), "not fused at pad {pad}");
         }
     }
 

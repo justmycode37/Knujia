@@ -283,8 +283,12 @@ pub(crate) fn is_open(name: &[u8], value: &[u8], said: &HashMap<&[u8], &[u8]>) -
     let is_said = |(name, value): (&[u8], &[u8])| said.get(name) == Some(&value);
     match name {
         b"" => false,
-        COMMENT => public(value).is_some_and(is_said),
-        name => is_placeholder(value) || plain(value).is_some_and(|value| is_in_browsers(name) || is_said((name, value))),
+        COMMENT => !said.is_empty() && public(value).is_some_and(is_said),
+        name => {
+            is_placeholder(value)
+                || (is_in_browsers(name) && plain(value).is_some())
+                || (!said.is_empty() && plain(value).is_some_and(|value| is_said((name, value))))
+        }
     }
 }
 
