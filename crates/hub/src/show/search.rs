@@ -6,7 +6,6 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 use super::users::is_import;
 use super::*;
-use crate::talk::distance;
 use crate::versions::last;
 use memchr::memmem;
 
@@ -414,21 +413,151 @@ pub fn gone_path(look: &Look, path: &str) -> Result<Option<Reply>> {
     Ok(Some(reply! { "gone": change_line(look.view, &look.view.get_change(id)?)?, "now": now, "it_was_in": format!("show {path} --at {}", ChangeId(id.0 - 1)) }))
 }
 
-/// There is nothing. What comes near it?
-fn nothing(look: &Look, what: &str) -> Result<Error> {
-    let mut near: BTreeSet<(usize, String)> = BTreeSet::new();
-    for name in words::names(what).take(5).map(str::to_lowercase) {
-        let most = name.chars().count().div_ceil(4);
-        for marked in look.index.like(&words::defines(&name.chars().take(1).collect::<String>()))? {
-            let other: String = marked.chars().skip(1).collect();
-            let is_longer = other.starts_with(&name);
-            if is_longer || name.len().abs_diff(other.len()) <= most * 2 && distance(&name, &other) <= most {
-                near.insert((distance(&name, &other), other));
+/// Bitmask of ASCII bytes present in an all-ASCII string, for an O(1) edit-distance lower bound.
+#[inline]
+fn ascii_mask(bytes: &[u8]) -> u128 {
+    let mut mask = 0u128;
+    for &b in bytes {
+        mask |= 1u128 << b;
+    }
+    mask
+}
+
+/// Exact Levenshtein distance if `<= most`, or `None` if `> most`, reusing `row`.
+fn bounded_distance<T: Eq>(a: &[T], b: &[T], most: usize, row: &mut Vec<usize>) -> Option<usize> {
+    if a.len().abs_diff(b.len()) > most {
+        return None;
+    }
+    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a[prefix..], &b[prefix..]);
+    let suffix = a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a[..a.len() - suffix], &b[..b.len() - suffix]);
+    let (n, m) = (a.len(), b.len());
+    if n == 0 {
+        return Some(m);
+    }
+    if m == 0 {
+        return Some(n);
+    }
+    if most == 0 {
+        return None;
+    }
+    if most == 1 {
+        return (n == 1 && m == 1).then_some(1);
+    }
+    let inf = most + 1;
+    if row.len() <= m {
+        row.resize(m + 1, inf);
+    }
+    for (j, slot) in row.iter_mut().take(m.min(most) + 1).enumerate() {
+        *slot = j;
+    }
+    for (idx, x) in a.iter().enumerate() {
+        let i = idx + 1;
+        let j_lo = i.saturating_sub(most).max(1);
+        let j_hi = (i + most).min(m);
+        if j_hi == i + most {
+            row[j_hi] = inf;
+        }
+        let mut corner = row[j_lo - 1];
+        row[j_lo - 1] = if j_lo == 1 { i } else { inf };
+        let mut row_min = row[j_lo - 1];
+        for j in j_lo..=j_hi {
+            let above = row[j];
+            let left = row[j - 1];
+            let cost = (corner + usize::from(*x != b[j - 1])).min(above + 1).min(left + 1);
+            row[j] = cost;
+            corner = above;
+            if cost < row_min {
+                row_min = cost;
             }
         }
+        if row_min > most {
+            return None;
+        }
     }
+    let d = row[m];
+    (d <= most).then_some(d)
+}
+
+/// One lowercased query word prepared for `nothing()`.
+struct NearWord {
+    name: String,
+    chars: Vec<char>,
+    most: usize,
+    is_ascii: bool,
+    mask: u128,
+}
+
+/// There is nothing. What comes near it?
+fn nothing(look: &Look, what: &str) -> Result<Error> {
     if let Some(theirs) = not_landed(look, what)? {
         return Ok(err!("not_found", "\"{}\" is not on trunk yet.", short(what, 80)).status(404).next(theirs));
+    }
+    // Deduplicate the first 5 words and group by leading char so `index.like` runs once per group.
+    let mut groups: Vec<(char, Vec<NearWord>)> = vec![];
+    for name in words::names(what).take(5).map(str::to_lowercase) {
+        let Some(first) = name.chars().next() else { continue };
+        let group = match groups.iter_mut().find(|(c, _)| *c == first) {
+            Some((_, group)) => group,
+            None => {
+                groups.push((first, vec![]));
+                &mut groups.last_mut().expect("just pushed").1
+            }
+        };
+        if group.iter().any(|w| w.name == name) {
+            continue;
+        }
+        let is_ascii = name.is_ascii();
+        let chars: Vec<char> = name.chars().collect();
+        let most = chars.len().div_ceil(4);
+        let mask = if is_ascii { ascii_mask(name.as_bytes()) } else { 0 };
+        group.push(NearWord { name, chars, most, is_ascii, mask });
+    }
+    let mut near: BTreeSet<(usize, String)> = BTreeSet::new();
+    let mut row: Vec<usize> = vec![];
+    let mut other_chars: Vec<char> = vec![];
+    let mut first_buf = [0u8; 4];
+    for (first, group) in &groups {
+        let prefix = words::defines(first.encode_utf8(&mut first_buf));
+        for marked in look.index.like(&prefix)? {
+            let other = &marked[marked.chars().next().map_or(0, char::len_utf8)..];
+            let other_is_ascii = other.is_ascii();
+            let mut other_mask: Option<u128> = None;
+            let mut has_other_chars = false;
+            for q in group {
+                if other.starts_with(&q.name) {
+                    let tail = &other[q.name.len()..];
+                    let dist = if other_is_ascii { tail.len() } else { tail.chars().count() };
+                    near.insert((dist, other.to_string()));
+                    continue;
+                }
+                if q.name.len().abs_diff(other.len()) > q.most * 2 {
+                    continue;
+                }
+                let dist = if q.is_ascii && other_is_ascii {
+                    if q.name.len().abs_diff(other.len()) > q.most {
+                        continue;
+                    }
+                    let om = *other_mask.get_or_insert_with(|| ascii_mask(other.as_bytes()));
+                    let lower = (q.mask & !om).count_ones().max((om & !q.mask).count_ones()) as usize;
+                    if lower > q.most {
+                        continue;
+                    }
+                    bounded_distance(q.name.as_bytes(), other.as_bytes(), q.most, &mut row)
+                } else {
+                    if !has_other_chars {
+                        other_chars.clear();
+                        other_chars.extend(other.chars());
+                        has_other_chars = true;
+                    }
+                    bounded_distance(&q.chars, &other_chars, q.most, &mut row)
+                };
+                if let Some(dist) = dist {
+                    near.insert((dist, other.to_string()));
+                }
+            }
+        }
     }
     let hint = if near.is_empty() { "Try another word for it. show without anything tells what there is.".into() } else { format!("There is {}.", some(near.into_iter().map(|(_, name)| name), 5)) };
     Ok(err!("not_found", "Nothing here has \"{}\".", short(what, 80)).status(404).next(hint))
@@ -451,6 +580,7 @@ fn not_landed(look: &Look, what: &str) -> Result<Option<String>> {
 mod tests {
     use super::*;
     use crate::project::{Project, Tx};
+    use crate::talk::distance;
     use knujia_core::objects::{Draft, Edits, FileRef, Kind as ObjKind};
     use knujia_core::time::now;
 
@@ -1213,6 +1343,56 @@ mod tests {
             let tail = &full[prefix.len()..];
             let fast = if tail.is_ascii() { tail.len() } else { tail.chars().count() };
             assert_eq!(fast, expected, "prefix={prefix:?} full={full:?}");
+        }
+    }
+
+    #[test]
+    fn bounded_distance_and_ascii_mask_match_talk_distance() {
+        let seed: u64 = 0xB0AD_ED17_5EED_0009;
+        let mut state = seed;
+        let mut next_u64 = || -> u64 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        let ascii_chars = b"abcdef_01";
+        let uni_chars = ['a', 'b', 'é', 'ü', 'α', '🦀'];
+        let mut row = vec![];
+
+        for step in 0..2000 {
+            let ascii = step < 1200;
+            let len_a = (next_u64() % 18) as usize;
+            let len_b = (next_u64() % 18) as usize;
+            let (a, b): (String, String) = if ascii {
+                (
+                    (0..len_a).map(|_| ascii_chars[(next_u64() as usize) % ascii_chars.len()] as char).collect(),
+                    (0..len_b).map(|_| ascii_chars[(next_u64() as usize) % ascii_chars.len()] as char).collect(),
+                )
+            } else {
+                (
+                    (0..len_a).map(|_| uni_chars[(next_u64() as usize) % uni_chars.len()]).collect(),
+                    (0..len_b).map(|_| uni_chars[(next_u64() as usize) % uni_chars.len()]).collect(),
+                )
+            };
+            let exact = distance(&a, &b);
+            if ascii {
+                let (ma, mb) = (ascii_mask(a.as_bytes()), ascii_mask(b.as_bytes()));
+                let lower = (ma & !mb).count_ones().max((mb & !ma).count_ones()) as usize;
+                assert!(lower <= exact, "seed={seed:#x} step={step}: mask lower {lower} > exact {exact} for {a:?} vs {b:?}");
+            }
+            let ac: Vec<char> = a.chars().collect();
+            let bc: Vec<char> = b.chars().collect();
+            for most in 0..=6 {
+                let expected = (exact <= most).then_some(exact);
+                let got = if ascii {
+                    bounded_distance(a.as_bytes(), b.as_bytes(), most, &mut row)
+                } else {
+                    bounded_distance(&ac, &bc, most, &mut row)
+                };
+                assert_eq!(got, expected, "seed={seed:#x} step={step} most={most}: {a:?} vs {b:?} (exact={exact})");
+            }
         }
     }
 
