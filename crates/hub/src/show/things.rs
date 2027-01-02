@@ -298,8 +298,24 @@ fn told(look: &Look, mut reply: Reply, task: Option<TaskId>, [why, ruled_out]: [
     Ok(reply)
 }
 
+const SUBPATH_PROBE_SQL: &str = "SELECT 1 FROM paths WHERE path > ?1 AND path < ?2 LIMIT 1";
+const SINGLE_FILE_SQL: &str = "JOIN change_paths c ON c.change = changes.id
+     JOIN paths p ON p.id = c.path
+     WHERE p.path = ?1 AND c.change > ?2 AND c.change <= ?3
+     ORDER BY c.change DESC LIMIT ?4";
+
 /// The last changes to a file or a directory, after one and up to another.
 pub fn changes_in(view: &View, path: &str, after: ChangeId, upto: ChangeId, most: usize) -> Result<Vec<Change>> {
+    if most == 0 || after >= upto {
+        return Ok(vec![]);
+    }
+    let limit = i64::try_from(most).unwrap_or(i64::MAX);
+    let (lo, hi) = (format!("{path}/"), format!("{path}0"));
+    // If no subpath ever existed under `path/`, read at most `most` rows straight from `change_paths`
+    // PK `(path, change)` in reverse order instead of materializing all touches into a list subquery.
+    if view.value::<i64>(SUBPATH_PROBE_SQL, (&lo, &hi))?.is_none() {
+        return view.all(SINGLE_FILE_SQL, (path, after, upto, limit));
+    }
     const IN: &str = "(p.path = ?1 OR p.path > ?1 || '/' AND p.path < ?1 || '0')";
     // In a large directory something happens all the time, so it is found soon by going back. In a
     // small one that could take all of history, but its paths are few.
@@ -309,7 +325,7 @@ pub fn changes_in(view: &View, path: &str, after: ChangeId, upto: ChangeId, most
     } else {
         format!("id IN (SELECT c.change FROM paths p CROSS JOIN change_paths c ON c.path = p.id WHERE {IN})")
     };
-    view.all(&format!("WHERE {touched} AND id > ?2 AND id <= ?3 ORDER BY id DESC LIMIT ?4"), (path, after, upto, most as i64))
+    view.all(&format!("WHERE {touched} AND id > ?2 AND id <= ?3 ORDER BY id DESC LIMIT ?4"), (path, after, upto, limit))
 }
 
 /// What happened in between.
@@ -727,7 +743,7 @@ mod tests {
         project
             .read(|view| {
                 // Subpath probe uses covering unique index on paths(path).
-                let probe = explain(view, "SELECT id FROM paths WHERE path > ?1 AND path < ?2 LIMIT 1", ("src/", "src0"));
+                let probe = explain(view, SUBPATH_PROBE_SQL, ("src/", "src0"));
                 assert!(
                     probe.iter().any(|l| l.contains("SEARCH paths USING COVERING INDEX sqlite_autoindex_paths_1")),
                     "expected covering index range seek on paths: {probe:?}"
@@ -735,14 +751,7 @@ mod tests {
                 assert!(probe.iter().all(|l| !l.contains("SCAN ") && !l.contains("TEMP B-TREE")), "unexpected scan/sort: {probe:?}");
 
                 // Single-file fast path drives from paths(path) UNIQUE -> change_paths PK (path, change) DESC -> changes PK.
-                let single_sql = format!(
-                    "SELECT {} FROM changes
-                     JOIN change_paths c ON c.change = changes.id
-                     JOIN paths p ON p.id = c.path
-                     WHERE p.path = ?1 AND c.change > ?2 AND c.change <= ?3
-                     ORDER BY c.change DESC LIMIT ?4",
-                    Change::COLUMNS
-                );
+                let single_sql = format!("SELECT {} FROM changes {SINGLE_FILE_SQL}", Change::COLUMNS);
                 let single = explain(view, &single_sql, ("src/main.rs", ChangeId(0), ChangeId(50_000), 3_i64));
                 assert!(
                     single.iter().any(|l| l.contains("SEARCH p USING COVERING INDEX sqlite_autoindex_paths_1 (path=?)")),
