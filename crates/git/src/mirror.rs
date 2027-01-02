@@ -355,24 +355,61 @@ impl Mirror {
     /// refers to them here afterwards: they are only there to be read with [`Mirror::incoming`].
     pub fn pulls(&self, from: &str, numbers: &[u32]) -> Result<Vec<(u32, String)>> {
         check_address(from)?;
+        if numbers.is_empty() {
+            return Ok(vec![]);
+        }
         let _talking = lock(&self.talking);
-        let name = |n: &u32| format!("refs/knujia/pull/{n}");
-        let get = |numbers: &[u32]| {
-            let refs: Vec<String> = numbers.iter().map(|n| format!("+refs/pull/{n}/head:{}", name(n))).collect();
+        let mut seen = HashSet::with_capacity(numbers.len());
+        let unique: Vec<u32> = numbers.iter().copied().filter(|n| seen.insert(*n)).collect();
+        let get = |batch: &[u32]| {
+            let refs: Vec<String> = batch.iter().map(|n| format!("+refs/pull/{n}/head:refs/knujia/pull/{n}")).collect();
             let args = ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--", from];
             self.far(&self.dir, &args.into_iter().chain(refs.iter().map(String::as_str)).collect::<Vec<_>>(), "fetch", SENDING)
         };
-        // If only one of them is gone, Git gets none.
-        match get(numbers) {
-            Err(error) if error.message.contains("find remote ref") => numbers.iter().for_each(|n| _ = get(&[*n])),
+        // If only one of them is gone, Git gets none; ask once which exist and fetch those in one batch.
+        match get(&unique) {
+            Err(error) if error.message.contains("find remote ref") => {
+                let wanted: Vec<String> = unique.iter().map(|n| format!("refs/pull/{n}/head")).collect();
+                let ls_args: Vec<&str> = ["ls-remote", "--", from].into_iter().chain(wanted.iter().map(String::as_str)).collect();
+                if let Ok(out) = self.far(&self.dir, &ls_args, "reach the other repository", ASKING) {
+                    let present: HashSet<u32> = String::from_utf8_lossy(&out)
+                        .lines()
+                        .filter_map(|line| {
+                            let (_, r) = line.split_once('\t')?;
+                            r.strip_prefix("refs/pull/")?.strip_suffix("/head")?.parse().ok()
+                        })
+                        .collect();
+                    let existing: Vec<u32> = unique.iter().copied().filter(|n| present.contains(n)).collect();
+                    if !existing.is_empty()
+                        && let Err(error) = get(&existing)
+                        && error.message.contains("find remote ref")
+                    {
+                        existing.iter().for_each(|n| _ = get(&[*n]));
+                    }
+                }
+            }
             done => _ = done?,
         }
-        let mut found = vec![];
-        for n in numbers {
-            if let Some(commit) = check(local(&self.dir).args(["rev-parse", "--quiet", "--verify", &name(n)]), "read a name")? {
-                found.push((*n, String::from_utf8_lossy(&commit).trim().to_string()));
-                run(local(&self.dir).args(["update-ref", "-d", &name(n)]), "forget a name")?;
+        let listed = run(local(&self.dir).args(["for-each-ref", "--format=%(refname) %(objectname)", "refs/knujia/pull/"]), "read a name")?;
+        let mut refs: HashMap<u32, String> = HashMap::new();
+        for line in String::from_utf8_lossy(&listed).lines() {
+            if let Some((refname, oid)) = line.split_once(' ')
+                && let Some(n) = refname.strip_prefix("refs/knujia/pull/").and_then(|s| s.parse().ok())
+            {
+                refs.insert(n, oid.to_string());
             }
+        }
+        let mut found = Vec::with_capacity(refs.len().min(numbers.len()));
+        let mut deletes = String::new();
+        use std::fmt::Write as _;
+        for &n in numbers {
+            if let Some(oid) = refs.remove(&n) {
+                found.push((n, oid));
+                _ = writeln!(deletes, "delete refs/knujia/pull/{n}");
+            }
+        }
+        if !deletes.is_empty() {
+            run_with(local(&self.dir).args(["update-ref", "--stdin"]), deletes.as_bytes(), "forget a name")?;
         }
         Ok(found)
     }
@@ -714,5 +751,108 @@ fn tell(commits: &[RawCommit]) -> (String, String) {
             let more = many.len() - 1;
             (format!("{newest}, and {more} more commit{}", if more == 1 { "" } else { "s" }), short(&why, 4000))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use knujia_core::objects::MemoryStore;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use tempfile::TempDir;
+
+    fn git_out(dir: &Path, args: &[&str], input: &[u8]) -> String {
+        let mut child = Command::new("git")
+            .args(["-c", "gc.auto=0", "-c", "core.ignoreCase=false"])
+            .arg("--git-dir")
+            .arg(dir)
+            .args(args)
+            .envs([("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1")])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn make_pr_remote(dir: &Path, pr_numbers: &[u32]) -> HashMap<u32, String> {
+        git_out(dir, &["init", "-q", "--bare", "-b", "main"], b"");
+        let mut stream = String::from(
+            "commit refs/heads/main\nmark :1\ncommitter Ann <a@example.org> 1700000000 +0000\ndata 4\nBase\nM 100644 inline base.txt\ndata 5\nbase\n\n\n",
+        );
+        for (idx, &n) in pr_numbers.iter().enumerate() {
+            let msg = format!("PR {n}");
+            let body = format!("content for pr {n}\n");
+            stream.push_str(&format!(
+                "commit refs/pull/{n}/head\ncommitter Ann <a@example.org> {} +0000\ndata {}\n{msg}\nfrom :1\nM 100644 inline pr_{n}.txt\ndata {}\n{body}\n\n",
+                1_700_000_001 + idx,
+                msg.len(),
+                body.len(),
+            ));
+        }
+        stream.push_str("done\n");
+        git_out(dir, &["fast-import", "--quiet", "--done"], stream.as_bytes());
+        pr_numbers.iter().map(|&n| (n, git_out(dir, &["rev-parse", &format!("refs/pull/{n}/head")], b""))).collect()
+    }
+
+    #[test]
+    fn pulls_preserves_exact_order_and_deletes_local_refs() {
+        let dir = TempDir::new().unwrap();
+        let remote = dir.path().join("remote.git");
+        let expected = make_pr_remote(&remote, &[1, 2, 5, 7, 10]);
+        let mirror_dir = dir.path().join("mirror.git");
+        let mirror = Mirror::open(&mirror_dir, "main", None).unwrap();
+        let from = remote.to_str().unwrap();
+
+        let order = [7, 2, 10, 1, 5];
+        let got = mirror.pulls(from, &order).unwrap();
+        let want: Vec<(u32, String)> = order.iter().map(|&n| (n, expected[&n].clone())).collect();
+        assert_eq!(got, want);
+        assert_eq!(git_out(&mirror_dir, &["for-each-ref", "refs/knujia/pull"], b""), "");
+
+        // Objects were fetched and can be read via `incoming` even after refs are deleted.
+        let inc = mirror.incoming(&got[0].1, &MemoryStore::default()).unwrap();
+        assert_eq!(inc.commit.summary, "PR 7, and 1 more commit");
+    }
+
+    #[test]
+    fn pulls_handles_missing_refs_duplicates_empty_and_preserves_unrelated_refs() {
+        let dir = TempDir::new().unwrap();
+        let remote = dir.path().join("remote.git");
+        let expected = make_pr_remote(&remote, &[1, 2, 3]);
+        let mirror_dir = dir.path().join("mirror.git");
+        let mirror = Mirror::open(&mirror_dir, "main", None).unwrap();
+        let from = remote.to_str().unwrap();
+
+        // Seed an unrelated ref under `refs/knujia/pull/` to verify only requested refs are removed.
+        let main_oid = git_out(&remote, &["rev-parse", "refs/heads/main"], b"");
+        git_out(&mirror_dir, &["fetch", "-q", from, "+refs/heads/main:refs/knujia/pull/888"], b"");
+
+        // Mixed existing + missing + duplicate PR numbers (triggers fallback path).
+        let mixed = mirror.pulls(from, &[99, 3, 101, 1, 3, 55, 2]).unwrap();
+        assert_eq!(mixed, vec![(3, expected[&3].clone()), (1, expected[&1].clone()), (2, expected[&2].clone())]);
+        assert_eq!(git_out(&mirror_dir, &["for-each-ref", "--format=%(refname) %(objectname)", "refs/knujia/pull"], b""), format!("refs/knujia/pull/888 {main_oid}"));
+
+        // Duplicate PR numbers when all requested PRs exist.
+        let dups = mirror.pulls(from, &[2, 1, 2]).unwrap();
+        assert_eq!(dups, vec![(2, expected[&2].clone()), (1, expected[&1].clone())]);
+        assert_eq!(git_out(&mirror_dir, &["for-each-ref", "--format=%(refname)", "refs/knujia/pull"], b""), "refs/knujia/pull/888");
+
+        // All non-existent PR numbers.
+        assert_eq!(mirror.pulls(from, &[500, 501, 502]).unwrap(), vec![]);
+        assert_eq!(git_out(&mirror_dir, &["for-each-ref", "--format=%(refname)", "refs/knujia/pull"], b""), "refs/knujia/pull/888");
+
+        // Empty numbers list.
+        assert_eq!(mirror.pulls(from, &[]).unwrap(), vec![]);
+        assert_eq!(git_out(&mirror_dir, &["for-each-ref", "--format=%(refname)", "refs/knujia/pull"], b""), "refs/knujia/pull/888");
+
+        // Invalid address is still rejected even when `numbers` is empty.
+        assert!(mirror.pulls("-bad", &[]).unwrap_err().is("bad_address"));
+        assert!(mirror.pulls("", &[]).unwrap_err().is("bad_address"));
     }
 }
