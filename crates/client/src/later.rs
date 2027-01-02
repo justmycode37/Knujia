@@ -15,7 +15,7 @@ use std::collections::HashSet;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const PLACE: &str = ".knujia/desk/later";
 /// In front of what a call names as proof, or to show: its id, and the hash. No list of files has it.
@@ -26,6 +26,7 @@ const ASIDE: &str = "unread-";
 const MOST_CALLS: usize = 1000;
 /// No call takes this long.
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+const DAY_NANOS: i64 = (DAY.as_secs() as i64) * 1_000_000_000;
 
 pub struct Later {
     root: PathBuf,
@@ -96,30 +97,28 @@ impl Later {
     /// The id it was asked with, and the call. Nothing if that is no call: an agent can put anything there. It is an
     /// error if it can't be read right now.
     pub fn read(&self, name: &str) -> Result<Option<(String, Kept)>> {
-        let Some((_, id)) = parts(name) else { return Ok(None) };
-        Ok(self.data(name)?.and_then(|data| serde_json::from_slice(&data).ok()).map(|kept| (id.into(), kept)))
+        if parts(name).is_none() {
+            return Ok(None);
+        }
+        let Some(own) = self.own()? else { return Ok(None) };
+        read_in(&own, name)
     }
 
     /// Another call may have named the same, and its copy is as good.
     pub fn content(&self, hash: Hash) -> Result<Arc<[u8]>> {
+        let Some(own) = self.own()? else { return Err(file_gone(hash)) };
         let name = hash.to_string();
-        for copy in std::iter::once(name.clone()).chain(self.all()?.into_iter().filter(|copy| copy.starts_with(NAMED) && copy.ends_with(&name))) {
-            if let Some(data) = self.data(&copy)?.filter(|data| Hash::of(data) == hash) {
-                return Ok(data.into());
+        let mut unreadable = None;
+        if let Some(data) = read_matching(&own, &name, hash, &mut unreadable) {
+            return Ok(data);
+        }
+        // Only scan the directory if the direct `<hash>` file was absent, invalid, or unreadable.
+        for copy in own.names()?.iter().filter(|copy| copy.starts_with(NAMED) && copy.ends_with(&name)) {
+            if let Some(data) = read_matching(&own, copy, hash, &mut unreadable) {
+                return Ok(data);
             }
         }
-        Err(err!("file_gone", "What was to be shown as {hash} isn't here.").status(409).next("Name the file by its path alone, without @ and what follows it."))
-    }
-
-    /// Nothing if there is no such file, whatever else has its name.
-    fn data(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
-        let Some(own) = self.own()? else { return Ok(None) };
-        let mut data = vec![];
-        match own.file(name, OFlags::RDONLY).and_then(|file| file.take(MAX_FILE).read_to_end(&mut data)) {
-            Ok(_) => Ok(Some(data)),
-            Err(e) if e.raw_os_error().is_none_or(|code| [Errno::NOENT, Errno::LOOP].iter().any(|e| e.raw_os_error() == code)) => Ok(None),
-            Err(e) => Err(e),
-        }
+        Err(unreadable.map_or_else(|| file_gone(hash), Into::into))
     }
 
     /// The hub has it.
@@ -132,13 +131,8 @@ impl Later {
     /// After the last call nobody needs the contents either. What a call names that isn't kept is only left if its
     /// program has ended in the middle.
     pub fn clear(&self) {
-        if self.is_empty() {
-            let is_left = |name: &str| {
-                let at = self.own().ok().flatten().and_then(|own| own.file(name, OFlags::RDONLY).ok()?.metadata().ok()?.modified().ok());
-                at.is_some_and(|at| at.elapsed().is_ok_and(|since| since > DAY))
-            };
-            let all = self.all().unwrap_or_default();
-            all.iter().filter(|name| !name.starts_with(ASIDE) && (!name.starts_with(NAMED) || is_left(name))).for_each(|name| self.remove(name));
+        if let Ok(Some(own)) = self.own() {
+            clear_in(&own);
         }
     }
 
@@ -200,6 +194,59 @@ pub fn drop_named(args: &mut Value, is_secret: impl Fn(Hash) -> bool) {
 fn parts(name: &str) -> Option<(u64, &str)> {
     let (number, id) = name.split_once('-')?;
     (number.len() == 20 && is_id(id)).then_some((number.parse().ok()?, id))
+}
+
+fn file_gone(hash: Hash) -> knujia_core::Error {
+    err!("file_gone", "What was to be shown as {hash} isn't here.")
+        .status(409)
+        .next("Name the file by its path alone, without @ and what follows it.")
+}
+
+/// Nothing if there is no such file, whatever else has its name.
+fn data_in(own: &Own, name: &str) -> io::Result<Option<Vec<u8>>> {
+    let read = |file: std::fs::File| {
+        let mut data = Vec::with_capacity(4096);
+        file.take(MAX_FILE).read_to_end(&mut data)?;
+        Ok(data)
+    };
+    match own.file(name, OFlags::RDONLY).and_then(read) {
+        Ok(data) => Ok(Some(data)),
+        Err(e) if e.raw_os_error().is_none_or(|code| [Errno::NOENT, Errno::LOOP].iter().any(|e| e.raw_os_error() == code)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn read_in(own: &Own, name: &str) -> Result<Option<(String, Kept)>> {
+    let Some((_, id)) = parts(name) else { return Ok(None) };
+    Ok(data_in(own, name)?.and_then(|data| serde_json::from_slice(&data).ok()).map(|kept| (id.into(), kept)))
+}
+
+fn read_matching(own: &Own, name: &str, hash: Hash, unreadable: &mut Option<io::Error>) -> Option<Arc<[u8]>> {
+    match data_in(own, name) {
+        Ok(Some(data)) if Hash::of(&data) == hash => Some(data.into()),
+        Ok(_) => None,
+        Err(e) => {
+            unreadable.get_or_insert(e);
+            None
+        }
+    }
+}
+
+fn clear_in(own: &Own) {
+    let Ok(all) = own.written() else { return };
+    if all.iter().any(|(_, name)| parts(name).is_some()) {
+        return;
+    }
+    let cutoff = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|now| i64::try_from(now.as_nanos()).ok())
+        .map(|now| now.saturating_sub(DAY_NANOS));
+    for (at, name) in &all {
+        if !name.starts_with(ASIDE) && (!name.starts_with(NAMED) || cutoff.is_some_and(|cutoff| *at < cutoff)) {
+            own.remove(name);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -353,15 +400,19 @@ mod tests {
         later.add_file(&id(5), dir_hash, dir_bytes).unwrap();
         assert_eq!(&*later.content(dir_hash).unwrap(), dir_bytes);
 
-        // Unreadable `<hash>` without any fallback surfaces an I/O error rather than `file_gone`.
+        // Unreadable `<hash>` without any fallback surfaces an I/O error rather than `file_gone`,
+        // while still falling back to a valid `named-*-<hash>` copy when one exists.
         let locked_bytes = b"unreadable-direct-blob";
         let locked_hash = Hash::of(locked_bytes);
         let locked_path = place.join(locked_hash.to_string());
         fs::write(&locked_path, locked_bytes).unwrap();
         fs::set_permissions(&locked_path, fs::Permissions::from_mode(0o000)).unwrap();
         let err = later.content(locked_hash).unwrap_err();
-        fs::set_permissions(&locked_path, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(!err.is("file_gone"), "expected I/O error, got {err:?}");
+        later.add_file(&id(6), locked_hash, locked_bytes).unwrap();
+        let fallback = later.content(locked_hash);
+        fs::set_permissions(&locked_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(&*fallback.unwrap(), locked_bytes);
     }
 
     #[test]
