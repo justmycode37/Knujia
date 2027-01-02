@@ -9,14 +9,15 @@
 //! Units carry the space in front of them, so what comes out looks like what somebody wrote.
 
 use crate::languages::Role;
-use crate::outline::{Item, items, walk};
-use crate::tree::{MAX_DEPTH, Parsed, children, parse, parse_once};
+use crate::outline::{MinimalItem, usage_hash, walk_minimal};
+use crate::tree::{MAX_DEPTH, Parsed, for_each_flat_piece, parse, parse_once};
 use crate::{Kind, last};
+use knujia_core::Hash;
 use knujia_core::diff::{Hunk, hunks, lines};
 use knujia_core::merge::{Labels, merge_text};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 use tree_sitter::Node;
 
 pub fn merge(path: &str, base: &[u8], yours: &[u8], trunk: &[u8]) -> Option<Vec<u8>> {
@@ -24,7 +25,8 @@ pub fn merge(path: &str, base: &[u8], yours: &[u8], trunk: &[u8]) -> Option<Vec<
     let (y, t) = (parse(path, yours)?, parse(path, trunk)?);
     let merger = Merger { p: [&b, &y, &t], inline: RefCell::default(), disagree: Cell::default() };
     let root = |p: &'_ Parsed| 0..p.text.len();
-    let out = merger.node([b.tree.root_node(), y.tree.root_node(), t.tree.root_node()], [root(&b), root(&y), root(&t)], true, 0)?;
+    let mut out = Vec::with_capacity(yours.len().max(trunk.len()));
+    merger.node([b.tree.root_node(), y.tree.root_node(), t.tree.root_node()], [root(&b), root(&y), root(&t)], true, 0, &mut out)?;
     // Some grammars can't read everything that is right, above all in C with its macros. So it's enough
     // that nothing got worse.
     let result = parse_once(path, &out)?;
@@ -85,24 +87,27 @@ pub fn says_twice(path: &str, [base, yours, trunk]: [&[u8]; 3], merged: &[u8]) -
     twice.is_new([&b_w, &y_w, &t_w])
 }
 
-/// A parsed file whose outline items and imports are computed at most once.
+/// A parsed file whose minimal outline items and imports are computed at most once in a single pass.
 struct Walked<'t, 'a> {
     p: &'t Parsed<'a>,
-    items: OnceCell<Vec<Item<'t>>>,
-    imports: OnceCell<Vec<Node<'t>>>,
+    walked: OnceCell<(Vec<MinimalItem<'t>>, Vec<Node<'t>>)>,
 }
 
 impl<'t, 'a> Walked<'t, 'a> {
     fn new(p: &'t Parsed<'a>) -> Walked<'t, 'a> {
-        Walked { p, items: OnceCell::new(), imports: OnceCell::new() }
+        Walked { p, walked: OnceCell::new() }
     }
 
-    fn items(&self) -> &[Item<'t>] {
-        self.items.get_or_init(|| walk(self.p))
+    fn both(&self) -> &(Vec<MinimalItem<'t>>, Vec<Node<'t>>) {
+        self.walked.get_or_init(|| walk_minimal(self.p))
+    }
+
+    fn items(&self) -> &[MinimalItem<'t>] {
+        &self.both().0
     }
 
     fn imports(&self) -> &[Node<'t>] {
-        self.imports.get_or_init(|| imports(self.p))
+        &self.both().1
     }
 }
 
@@ -111,82 +116,137 @@ fn has_all_it_needs(sides: [&Walked; 3], merged: &Walked) -> bool {
 }
 
 /// The names of functions, types and values that a merge has no more.
-fn gone(base: &Walked, merged: &Walked) -> HashSet<String> {
-    &names(base) - &names(merged)
+fn gone<'w>(base: &'w Walked<'_, '_>, merged: &Walked<'_, '_>) -> HashSet<&'w str> {
+    let now = names(merged);
+    names(base).into_iter().filter(|name| !now.contains(name)).collect()
 }
 
-fn names(w: &Walked) -> HashSet<String> {
-    w.items().iter().filter(|item| item.symbol.kind != Kind::Section).map(|item| last(&item.symbol.name).to_string()).collect()
+fn names<'w>(w: &'w Walked<'_, '_>) -> HashSet<&'w str> {
+    w.items().iter().filter(|item| item.kind != Kind::Section).map(|item| last(&item.name)).collect()
 }
 
 /// Whether the word itself is gone on one side, and the other, which still has what it names, uses
 /// it in a new place.
-fn needs_what_is_gone(gone: &HashSet<String>, [b, y, t]: [&Walked; 3]) -> bool {
+fn needs_what_is_gone(gone: &HashSet<&str>, [b, y, t]: [&Walked; 3]) -> bool {
     if gone.is_empty() {
         return false;
     }
+    let (y_names, t_names) = (names(y), names(t));
+    let mut in_t: Vec<&[u8]> = gone.iter().filter(|name| t_names.contains(*name)).map(|name| name.as_bytes()).collect();
+    let mut in_y: Vec<&[u8]> = gone.iter().filter(|name| y_names.contains(*name)).map(|name| name.as_bytes()).collect();
+    if in_t.is_empty() && in_y.is_empty() {
+        return false;
+    }
     // Where something gets this name, inside of a function too, it isn't used.
-    let uses = |p: &Parsed| {
-        let mut uses: HashMap<Vec<u8>, usize> = HashMap::new();
-        p.leaves(p.tree.root_node(), |leaf, above| {
+    // Defining still inserts `Some(0)` so `Some(0) > None` matches the full-map semantics.
+    fn count_uses<'k>(p: &Parsed, wanted: &[&'k [u8]]) -> HashMap<&'k [u8], usize> {
+        let mut uses: HashMap<&'k [u8], usize> = HashMap::with_capacity(wanted.len());
+        p.leaves_matching(wanted, |leaf, above, key| {
             let defines = above.is_some_and(|above| matches!(p.role(above), Role::Item(_)) && above.child_by_field_name("name") == Some(leaf));
-            *uses.entry(p.text[leaf.byte_range()].to_vec()).or_default() += usize::from(!defines);
+            *uses.entry(key).or_default() += usize::from(!defines);
+            ControlFlow::Continue(())
         });
         uses
+    }
+    // Single-direction fast path: walk `without` first to narrow candidates, stopping early if all
+    // are seen, then `with`, then `base` — each at most once.
+    let check_one = |without: &Walked, with: &Walked, targets: &[&[u8]]| -> bool {
+        let mut missing: HashSet<&[u8]> = targets.iter().copied().collect();
+        without.p.leaves_matching(targets, |_, _, key| {
+            missing.remove(key);
+            if missing.is_empty() { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+        });
+        if missing.is_empty() {
+            return false;
+        }
+        let absent: Vec<&[u8]> = missing.into_iter().collect();
+        let with_uses = count_uses(with.p, &absent);
+        let still: Vec<&[u8]> = absent.into_iter().filter(|n| with_uses.contains_key(n)).collect();
+        if still.is_empty() {
+            return false;
+        }
+        let before_uses = count_uses(b.p, &still);
+        still.iter().any(|n| with_uses.get(n) > before_uses.get(n))
     };
-    let before = uses(b.p);
-    [(y, t), (t, y)].into_iter().any(|(without, with)| {
-        let (without, still, with) = (uses(without.p), names(with), uses(with.p));
-        let count = |uses: &HashMap<Vec<u8>, usize>, name: &str| uses.get(name.as_bytes()).copied();
-        gone.intersection(&still).any(|name| count(&without, name).is_none() && count(&with, name) > count(&before, name))
-    })
+    match (!in_t.is_empty(), !in_y.is_empty()) {
+        (true, false) => check_one(y, t, &in_t),
+        (false, true) => check_one(t, y, &in_y),
+        (true, true) => {
+            let mut wanted_y = in_t.clone();
+            wanted_y.extend(&in_y);
+            wanted_y.sort_unstable();
+            wanted_y.dedup();
+            let uses_y = count_uses(y.p, &wanted_y);
+            in_t.retain(|n| !uses_y.contains_key(n));
+            let mut wanted_t = in_t.clone();
+            wanted_t.extend(&in_y);
+            wanted_t.sort_unstable();
+            wanted_t.dedup();
+            let uses_t = count_uses(t.p, &wanted_t);
+            in_y.retain(|n| !uses_t.contains_key(n) && uses_y.contains_key(n));
+            in_t.retain(|n| uses_t.contains_key(n));
+            let mut need_b = in_t.clone();
+            need_b.extend(&in_y);
+            need_b.sort_unstable();
+            need_b.dedup();
+            if need_b.is_empty() {
+                return false;
+            }
+            let uses_b = count_uses(b.p, &need_b);
+            in_t.iter().any(|n| uses_t.get(n) > uses_b.get(n)) || in_y.iter().any(|n| uses_y.get(n) > uses_b.get(n))
+        }
+        (false, false) => false,
+    }
 }
 
 /// Functions and types that are there twice in one place. A value can be set again.
-fn defined_twice(w: &Walked) -> HashSet<String> {
+fn defined_twice<'w>(w: &'w Walked<'_, '_>) -> HashSet<&'w str> {
     let mut seen = HashSet::new();
     let mut twice = HashSet::new();
-    for item in w.items().iter().filter(|item| matches!(item.symbol.kind, Kind::Function | Kind::Type)) {
+    for item in w.items().iter().filter(|item| matches!(item.kind, Kind::Function | Kind::Type)) {
         let mut place = item.node.parent();
         while let Some(wrap) = place.filter(|node| w.p.role(*node) == Role::Wrap) {
             place = wrap.parent();
         }
-        let one = (place.map(|node| node.id()), item.symbol.name.as_str());
+        let one = (place.map(|node| node.id()), item.name.as_str());
         if !seen.insert(one) {
-            twice.insert(item.symbol.name.clone());
+            twice.insert(item.name.as_str());
         }
     }
     twice
 }
 
 /// What is there more than once: names that are imported, and how often something is defined.
-struct Twice<'a> {
+struct Twice<'w, 'a> {
     imports: HashSet<&'a [u8]>,
-    names: HashSet<String>,
-    defined: HashMap<Definition<'a>, usize>,
+    names: HashSet<&'w str>,
+    defined: HashMap<(&'w str, &'a [u8]), usize>,
     by_name: bool,
 }
 
-/// A name, and all of it if the name alone isn't enough: overloads share it. Then a single line says
-/// too little: many have `version = "1.0.0"`.
-type Definition<'a> = (String, &'a [u8]);
-
-fn definitions<'a>(w: &Walked<'_, 'a>, by_name: bool) -> HashMap<Definition<'a>, usize> {
-    let mut count = HashMap::new();
+/// Definitions that appear more than once in `w`. Only inspects item texts when two items share a name.
+fn duplicate_definitions<'w, 'a>(w: &'w Walked<'_, 'a>, by_name: bool) -> HashMap<(&'w str, &'a [u8]), usize> {
+    let mut name_counts: HashMap<&'w str, usize> = HashMap::new();
     for item in w.items() {
+        *name_counts.entry(item.name.as_str()).or_default() += 1;
+    }
+    let mut count: HashMap<(&'w str, &'a [u8]), usize> = HashMap::new();
+    for item in w.items() {
+        if name_counts[item.name.as_str()] < 2 {
+            continue;
+        }
         let text: &[u8] = if by_name { b"" } else { w.p.text[item.node.byte_range()].trim_ascii() };
         if by_name || text.contains(&b'\n') {
-            *count.entry((item.symbol.name.clone(), text)).or_default() += 1;
+            *count.entry((item.name.as_str(), text)).or_default() += 1;
         }
     }
+    count.retain(|_, c| *c > 1);
     count
 }
 
-impl<'a> Twice<'a> {
-    fn of(w: &Walked<'_, 'a>, by_name: bool) -> Twice<'a> {
-        let mut defined = definitions(w, by_name);
-        defined.retain(|_, count| *count > 1);
-        Twice { imports: imported_twice(w), names: defined_twice(w), defined, by_name }
+impl<'w, 'a> Twice<'w, 'a> {
+    fn of(w: &'w Walked<'_, 'a>, by_name: bool) -> Twice<'w, 'a> {
+        Twice { imports: imported_twice(w), names: defined_twice(w), defined: duplicate_definitions(w, by_name), by_name }
     }
 
     fn is_nothing(&self) -> bool {
@@ -198,32 +258,51 @@ impl<'a> Twice<'a> {
         if self.is_nothing() {
             return false;
         }
-        if !self.imports.is_empty() && !self.imports.is_subset(&(&imported_twice(versions[1]) | &imported_twice(versions[2]))) {
-            return true;
+        if !self.imports.is_empty() {
+            let (y_imp, t_imp) = (imported_twice(versions[1]), imported_twice(versions[2]));
+            if self.imports.iter().any(|name| !y_imp.contains(name) && !t_imp.contains(name)) {
+                return true;
+            }
         }
-        if !self.names.is_empty() && !self.names.is_subset(&(&defined_twice(versions[1]) | &defined_twice(versions[2]))) {
-            return true;
+        if !self.names.is_empty() {
+            let (y_names, t_names) = (defined_twice(versions[1]), defined_twice(versions[2]));
+            if self.names.iter().any(|name| !y_names.contains(name) && !t_names.contains(name)) {
+                return true;
+            }
         }
         if self.defined.is_empty() {
             return false;
         }
         let [b, y, t] = versions.map(|w| {
-            let count = definitions(w, self.by_name);
-            move |one: &Definition<'_>| count.get(one).copied().unwrap_or(0)
+            let mut count: HashMap<(&str, &[u8]), usize> = HashMap::new();
+            for item in w.items() {
+                let text: &[u8] = if self.by_name { b"" } else { w.p.text[item.node.byte_range()].trim_ascii() };
+                let key = (item.name.as_str(), text);
+                if self.defined.contains_key(&key) {
+                    *count.entry(key).or_default() += 1;
+                }
+            }
+            count
         });
-        self.defined.iter().any(|(one, now)| y(one) > b(one) && t(one) > b(one) && *now > y(one).max(t(one)))
+        self.defined.iter().any(|(one, now)| {
+            let (b, y, t) = (b.get(one).copied().unwrap_or(0), y.get(one).copied().unwrap_or(0), t.get(one).copied().unwrap_or(0));
+            y > b && t > b && *now > y.max(t)
+        })
     }
 }
 
 /// Whether one side did away with an import because it had no use for it any more, and the other has.
 fn misses_an_import([b, y, t]: [&Walked; 3], merged: &Walked) -> bool {
-    let names = |w: &Walked| imported(w).into_iter().map(|(_, name)| name.to_vec()).collect::<HashSet<_>>();
-    let gone = &names(b) - &names(merged);
+    fn imported_names<'a>(w: &Walked<'_, 'a>) -> HashSet<&'a [u8]> {
+        imported(w).into_iter().map(|(_, name)| name).collect()
+    }
+    let merged_names = imported_names(merged);
+    let gone: HashSet<&[u8]> = imported_names(b).into_iter().filter(|n| !merged_names.contains(n)).collect();
     if gone.is_empty() {
         return false;
     }
     // `a.name` is something else.
-    let used = |w: &Walked| {
+    let used = |w: &Walked| -> HashSet<&[u8]> {
         let mut used = HashSet::new();
         let mut last: &[u8] = b"";
         let mut inside = 0..0;
@@ -233,25 +312,41 @@ fn misses_an_import([b, y, t]: [&Walked; 3], merged: &Walked) -> bool {
                 inside = leaf.start_byte()..*end;
             }
             let text = &w.p.text[leaf.byte_range()];
-            if !inside.contains(&leaf.start_byte()) && !matches!(last, b"." | b"->" | b"::" | b"?.") && gone.contains(text) {
-                used.insert(text.to_vec());
+            if !inside.contains(&leaf.start_byte()) && !matches!(last, b"." | b"->" | b"::" | b"?.") && let Some(&name) = gone.get(text) {
+                used.insert(name);
             }
             last = text;
         });
         used
     };
     let now = used(merged);
-    [y, t].into_iter().any(|side| !now.is_subset(&(&used(side) | &names(side))))
+    [y, t].into_iter().any(|side| {
+        let side_used = used(side);
+        let side_names = imported_names(side);
+        now.iter().any(|name| !side_used.contains(name) && !side_names.contains(name))
+    })
 }
 
 /// Whether one side did away with an import of everything (`import a.*`), and the other wrote
 /// something new, which may need it: nobody sees where a name of its comes from.
 fn misses_a_wildcard(base: &Walked, gone: &Walked, other: &Walked) -> bool {
-    let wildcards = |w: &Walked| -> HashSet<Vec<u8>> {
-        let text = |import: &Node| w.p.text[import.byte_range()].split(u8::is_ascii_whitespace).collect::<Vec<_>>().concat();
-        w.imports().iter().map(text).filter(|text| text.trim_ascii_end().strip_suffix(b";").unwrap_or(text).ends_with(b"*")).collect()
+    let is_wildcard = |bytes: &[u8]| {
+        let trimmed = bytes.trim_ascii_end();
+        trimmed.strip_suffix(b";").unwrap_or(trimmed).trim_ascii_end().ends_with(b"*")
     };
-    wildcards(base).difference(&wildcards(gone)).next().is_some() && {
+    let wildcards = |w: &Walked| -> HashSet<Vec<u8>> {
+        w.imports()
+            .iter()
+            .map(|import| &w.p.text[import.byte_range()])
+            .filter(|bytes| is_wildcard(bytes))
+            .map(|bytes| bytes.split(u8::is_ascii_whitespace).collect::<Vec<_>>().concat())
+            .collect()
+    };
+    let base_wild = wildcards(base);
+    !base_wild.is_empty() && {
+        let gone_wild = wildcards(gone);
+        base_wild.iter().any(|w| !gone_wild.contains(w))
+    } && {
         let known: HashSet<&[u8]> = words(base.p.text).collect();
         let told: HashSet<&[u8]> = other.imports().iter().flat_map(|import| words(&other.p.text[import.byte_range()])).collect();
         words(other.p.text).any(|word| !known.contains(word) && !told.contains(word))
@@ -260,33 +355,55 @@ fn misses_a_wildcard(base: &Walked, gone: &Walked, other: &Walked) -> bool {
 
 /// Whether one side gives a function another signature, and the other begins to call it.
 fn calls_what_changed(versions: [&Walked; 3]) -> bool {
-    /// What tells of their signatures. Of functions with the same name nobody knows which is meant.
-    fn functions(w: &Walked) -> HashMap<String, Option<u64>> {
+    /// Unique functions by bare name. Of functions with the same name nobody knows which is meant.
+    fn functions<'w, 't>(w: &'w Walked<'t, '_>) -> HashMap<&'w str, Option<&'w MinimalItem<'t>>> {
         let mut found = HashMap::new();
-        for symbol in items(w.p).into_iter().map(|item| item.symbol).filter(|symbol| symbol.kind == Kind::Function) {
-            found.entry(last(&symbol.name).to_string()).and_modify(|usage| *usage = None).or_insert(Some(symbol.usage));
+        for item in w.items().iter().filter(|item| item.kind == Kind::Function) {
+            found.entry(last(&item.name)).and_modify(|slot| *slot = None).or_insert(Some(item));
         }
         found
     }
-    let [b, y, t] = versions.map(functions);
-    let changed = |now: &HashMap<String, Option<u64>>| -> HashSet<&[u8]> {
-        b.iter().filter(|(name, was)| was.is_some() && now.get(*name).is_some_and(|now| now.is_some() && now != *was)).map(|(name, _)| name.as_bytes()).collect()
-    };
-    [(changed(&y), &t, versions[2]), (changed(&t), &y, versions[1])].into_iter().any(|(changed, same, caller)| {
-        if changed.is_empty() {
-            return false;
+    fn header_bytes<'a>(p: &Parsed<'a>, item: &MinimalItem) -> &'a [u8] {
+        let end = item.body.map_or(item.node.end_byte(), |b| b.start_byte());
+        &p.text[item.node.start_byte()..end]
+    }
+    // Equal raw header bytes on clean nodes guarantee equal usage hashes; only hash when bytes differ.
+    let same_usage = |p1: &Parsed, a: &MinimalItem, p2: &Parsed, b: &MinimalItem| -> bool {
+        if a.node.kind_id() == b.node.kind_id() && !a.node.has_error() && !b.node.has_error() && header_bytes(p1, a) == header_bytes(p2, b) {
+            return true;
         }
-        let count = |p: &Parsed| {
-            let mut count: HashMap<Vec<u8>, usize> = HashMap::new();
-            p.leaves(p.tree.root_node(), |leaf, _| if let Some(name) = changed.get(&p.text[leaf.byte_range()]) { *count.entry(name.to_vec()).or_default() += 1 });
-            count
-        };
-        let before = count(versions[0].p);
-        count(caller.p).into_iter().any(|(name, now)| {
-            let as_before = std::str::from_utf8(&name).is_ok_and(|name| same.get(name) == b.get(name));
-            as_before && now > before.get(&name).copied().unwrap_or(0)
-        })
-    })
+        usage_hash(p1, a.node, a.body, &a.name) == usage_hash(p2, b.node, b.body, &b.name)
+    };
+    let [b_w, y_w, t_w] = versions;
+    let [b, y, t] = versions.map(functions);
+    let mut changed_y: Vec<&[u8]> = vec![];
+    let mut changed_t: Vec<&[u8]> = vec![];
+    for (&name, &base_item) in &b {
+        let (Some(fb), Some(Some(fy)), Some(Some(ft))) = (base_item, y.get(name), t.get(name)) else { continue };
+        let y_same = same_usage(b_w.p, fb, y_w.p, fy);
+        let t_same = same_usage(b_w.p, fb, t_w.p, ft);
+        if !y_same && t_same {
+            changed_y.push(name.as_bytes());
+        } else if !t_same && y_same {
+            changed_t.push(name.as_bytes());
+        }
+    }
+    if changed_y.is_empty() && changed_t.is_empty() {
+        return false;
+    }
+    fn count<'k>(p: &Parsed, wanted: &[&'k [u8]]) -> HashMap<&'k [u8], usize> {
+        let mut counts: HashMap<&'k [u8], usize> = HashMap::with_capacity(wanted.len());
+        p.leaves_matching(wanted, |_, _, key| {
+            *counts.entry(key).or_default() += 1;
+            ControlFlow::Continue(())
+        });
+        counts
+    }
+    let mut all_changed = changed_y.clone();
+    all_changed.extend(&changed_t);
+    let before = count(b_w.p, &all_changed);
+    (!changed_y.is_empty() && count(t_w.p, &changed_y).into_iter().any(|(name, now)| now > before.get(name).copied().unwrap_or(0)))
+        || (!changed_t.is_empty() && count(y_w.p, &changed_t).into_iter().any(|(name, now)| now > before.get(name).copied().unwrap_or(0)))
 }
 
 /// Names that two imports in one place both bring in. `use a::{B, C}` and `use a::B` each make sense
@@ -312,27 +429,6 @@ fn imported<'a>(w: &Walked<'_, 'a>) -> Vec<(Option<usize>, &'a [u8])> {
     // What C# imports are the names in a namespace, not its own.
     w.imports().iter().copied().filter(|node| node.kind() != "using_directive").for_each(&mut within);
     found
-}
-
-fn imports<'t>(p: &'t Parsed) -> Vec<Node<'t>> {
-    let mut found = vec![];
-    let mut cursor = p.tree.root_node().walk();
-    let mut depth = 0;
-    loop {
-        let node = cursor.node();
-        if p.role(node) == Role::Import {
-            found.push(node);
-        } else if depth < MAX_DEPTH && cursor.goto_first_child() {
-            depth += 1;
-            continue;
-        }
-        while !cursor.goto_next_sibling() {
-            if !cursor.goto_parent() {
-                return found;
-            }
-            depth -= 1;
-        }
-    }
 }
 
 fn is_word(text: &[u8]) -> bool {
@@ -472,8 +568,8 @@ impl<'r> Side<'r> {
 }
 
 impl<'a> Merger<'a> {
-    /// Merges a node that both sides changed. The ranges are what of the text belongs to it.
-    fn node(&self, nodes: [Node; 3], ranges: [Range<usize>; 3], free: bool, depth: usize) -> Option<Vec<u8>> {
+    /// Merges a node that both sides changed into `out`. The ranges are what of the text belongs to it.
+    fn node(&self, nodes: [Node; 3], ranges: [Range<usize>; 3], free: bool, depth: usize, out: &mut Vec<u8>) -> Option<()> {
         if depth > MAX_DEPTH || nodes.iter().any(|n| n.kind_id() != nodes[0].kind_id()) || nodes.iter().any(|n| n.child_count() == 0 || n.is_error()) {
             return None;
         }
@@ -495,7 +591,7 @@ impl<'a> Merger<'a> {
             self.disagree.set(true);
             return None;
         }
-        self.write(&rows, &order, depth)
+        self.write(&rows, &order, depth, out)
     }
 
     /// Which units the result has, and in which order.
@@ -640,15 +736,38 @@ impl<'a> Merger<'a> {
 
     /// Whether both wrote the same in different places, so that it would be there twice.
     fn says_twice(&self, rows: &[Row; 3], order: &[Place]) -> bool {
-        let mut count: HashMap<&[u8], [usize; 4]> = HashMap::new();
-        let mut see = |side: usize, unit: &Unit, column: usize| if unit.node.is_named() { count.entry(self.p[side].text(&unit.range)).or_default()[column] += 1 };
-        (0..3).for_each(|side| rows[side].units.iter().for_each(|unit| see(side, unit, side)));
-        for from in order {
-            let [y, t] = [1, 2].map(|side| from.0[side].map(|n| &rows[side].units[n]));
-            y.into_iter().for_each(|unit| see(1, unit, 3));
-            t.filter(|t| y.is_none_or(|y| self.p[1].text(&y.range) != self.p[2].text(&t.range))).into_iter().for_each(|unit| see(2, unit, 3));
+        if order.len() < 2 {
+            return false;
         }
-        count.values().any(|[b, y, t, out]| y > b && t > b && out > y.max(t))
+        // Only texts that appear at least twice in `order` can satisfy `out > y.max(t)` with `y > b && t > b`.
+        let mut out_count: HashMap<&[u8], usize> = HashMap::new();
+        for from in order {
+            let [y, t] = [1, 2].map(|side| from.0[side].map(|n| &rows[side].units[n]).filter(|u| u.node.is_named()));
+            if let Some(unit) = y {
+                *out_count.entry(self.p[1].text(&unit.range)).or_default() += 1;
+            }
+            if let Some(unit) = t
+                && y.is_none_or(|y| self.p[1].text(&y.range) != self.p[2].text(&unit.range))
+            {
+                *out_count.entry(self.p[2].text(&unit.range)).or_default() += 1;
+            }
+        }
+        out_count.retain(|_, c| *c > 1);
+        if out_count.is_empty() {
+            return false;
+        }
+        let mut count: HashMap<&[u8], [usize; 3]> = out_count.keys().map(|&k| (k, [0; 3])).collect();
+        for side in 0..3 {
+            for unit in &rows[side].units {
+                if unit.node.is_named() && let Some(slots) = count.get_mut(self.p[side].text(&unit.range)) {
+                    slots[side] += 1;
+                }
+            }
+        }
+        out_count.into_iter().any(|(text, out)| {
+            let [b, y, t] = count[text];
+            y > b && t > b && out > y.max(t)
+        })
     }
 
     /// Whether something that both changed has given its name away: one side has a new thing that has
@@ -673,6 +792,9 @@ impl<'a> Merger<'a> {
                         owners.push(n);
                     }
                 }
+            }
+            if owners.is_empty() {
+                return false;
             }
             order.iter().filter(both_changed).any(|from| {
                 let (Some(b), Some(n)) = (from.0[0], from.0[side]) else { return false };
@@ -707,8 +829,7 @@ impl<'a> Merger<'a> {
         }
     }
 
-    fn write(&self, rows: &[Row; 3], order: &[Place], depth: usize) -> Option<Vec<u8>> {
-        let mut out = vec![];
+    fn write(&self, rows: &[Row; 3], order: &[Place], depth: usize, out: &mut Vec<u8>) -> Option<()> {
         // The style of the separators, and whether the last element has one.
         let comma = rows.iter().zip(self.p).flat_map(|(row, p)| row.units.iter().map(move |u| p.text(&u.separator))).find(|s| !s.is_empty()).map(|s| s[s.len() - 1]);
         let last_has = |side: usize| rows[side].units.iter().rfind(|u| u.is_element()).is_some_and(|u| !u.separator.is_empty());
@@ -727,8 +848,8 @@ impl<'a> Merger<'a> {
             }
             // It was the first in its version, and isn't any more.
             let is_second = lead.is_empty() && element(from) && order[..i].last().is_some_and(element) && from.stands_first(rows);
-            out.extend_from_slice(if is_second { b" " } else { &lead });
-            out.extend(self.unit(rows, from, depth)?);
+            out.extend_from_slice(if is_second { b" " } else { lead });
+            self.write_unit(rows, from, depth, out)?;
             // Only what was the last in its version can lack a separator that it needs now. All others
             // know better: macros in C stand where the grammar would like to see one.
             let own = self.pick(rows, from, |u| u.separator.clone()).unwrap_or_default();
@@ -749,7 +870,7 @@ impl<'a> Merger<'a> {
         }
         let tail = |side: usize| self.p[side].text(&rows[side].tail);
         out.extend_from_slice(pick([0, 1, 2].map(tail)).unwrap_or(tail(1)));
-        Some(out)
+        Some(())
     }
 
     /// The version of a part of a unit that counts: the changed one.
@@ -763,10 +884,10 @@ impl<'a> Merger<'a> {
 
     /// The space in front of a unit. Where a file or a block begins there is none, so if something
     /// comes to stand there or goes from there, it takes the space of its neighbour.
-    fn lead(&self, rows: &[Row; 3], from: &Place, i: usize) -> Option<Vec<u8>> {
+    fn lead(&self, rows: &[Row; 3], from: &Place, i: usize) -> Option<&'a [u8]> {
         let first = |side: usize| rows[side].units.first().map(|u| self.p[side].text(&u.lead));
         if i == 0 {
-            return first(1).map(Vec::from);
+            return first(1);
         }
         let of = |side: usize| {
             let units = &rows[side].units;
@@ -779,27 +900,40 @@ impl<'a> Merger<'a> {
             [Some(b), Some(y), Some(t)] => pick([b, y, t]).or(Some(y)),
             [_, y, t] => y.or(t),
         };
-        Some(lead.unwrap_or(b"\n").to_vec())
+        Some(lead.unwrap_or(b"\n"))
     }
 
-    /// One unit with its comments, without its separator.
-    fn unit(&self, rows: &[Row; 3], from: &Place, depth: usize) -> Option<Vec<u8>> {
+    /// Appends one unit with its comments, without its separator, to `out`.
+    fn write_unit(&self, rows: &[Row; 3], from: &Place, depth: usize, out: &mut Vec<u8>) -> Option<()> {
         if let Some(text) = self.pick(rows, from, |u| u.range.clone()) {
-            return Some(text.to_vec());
+            out.extend_from_slice(text);
+            return Some(());
         }
         let unit = |side: usize| from.0[side].map(|n| &rows[side].units[n]);
         let units = [unit(0)?, unit(1)?, unit(2)?];
         // The comments are one part, the thing itself is the other.
         let comments = [0, 1, 2].map(|side| self.p[side].text(&(units[side].range.start..units[side].node.start_byte())));
-        let mut out = pick(comments).map(Vec::from).or_else(|| by_lines(comments))?;
+        match pick(comments) {
+            Some(text) => out.extend_from_slice(text),
+            None => out.extend_from_slice(&by_lines(comments)?),
+        }
         let ranges = [0, 1, 2].map(|side| self.p[side].range(units[side].node));
         let texts = [0, 1, 2].map(|side| self.p[side].text(&ranges[side]));
         let opens = units[0].opens;
-        out.extend(match pick(texts) {
-            Some(text) => text.to_vec(),
-            None => self.node(units.map(|unit| unit.node), ranges, opens, depth + 1).or_else(|| if opens || self.disagree.get() { None } else { by_lines(texts) })?,
-        });
-        Some(out)
+        match pick(texts) {
+            Some(text) => out.extend_from_slice(text),
+            None => {
+                let saved = out.len();
+                if self.node(units.map(|unit| unit.node), ranges, opens, depth + 1, out).is_none() {
+                    out.truncate(saved);
+                    if opens || self.disagree.get() {
+                        return None;
+                    }
+                    out.extend_from_slice(&by_lines(texts)?);
+                }
+            }
+        }
+        Some(())
     }
 
     /// The last check, which doesn't rely on anything above: every line that someone wrote is there.
@@ -836,6 +970,9 @@ fn missed_what_all_got(versions: [&Parsed; 3], rows: &[Row; 3], order: &[Place])
     let named = |side: usize| rows[side].units.iter().filter(|unit| unit.node.is_named());
     let text = |side: usize, unit: &Unit| &versions[side].text[unit.range.clone()];
     [(1, 2), (2, 1)].into_iter().any(|(all, one): (usize, usize)| {
+        if !order.iter().filter_map(|from| from.only(one)).any(|n| rows[one].units[n].node.is_named()) {
+            return false;
+        }
         let now: HashSet<&[u8]> = named(all).map(|unit| text(all, unit)).collect();
         let kinds: HashSet<u16> = named(all).map(kind).collect();
         // How many there were of each kind, or none if one of them is as before.
@@ -1010,7 +1147,7 @@ fn opens(p: &Parsed, node: Node) -> bool {
     match p.role(node) {
         Role::Space | Role::Members | Role::List | Role::Wrap | Role::Item(Kind::Section) => true,
         Role::Import => import_list(p, node) == Some(node),
-        _ => node.child_count() > 0 && children(node).into_iter().any(|kid| p.role(kid) == Role::Case),
+        _ => node.child_count() > 0 && node.children(&mut node.walk()).any(|kid| p.role(kid) == Role::Case),
     }
 }
 
@@ -1045,32 +1182,105 @@ fn key(p: &Parsed, node: Node, in_list: bool) -> Option<String> {
             Some(format!("{:?} {of}{name}", p.kind(node, kind)))
         }
         Role::Wrap => {
-            let inside: Vec<String> = children(node).into_iter().filter(|kid| matches!(p.role(*kid), Role::Item(_) | Role::Wrap)).filter_map(|kid| key(p, kid, false)).collect();
-            (!inside.is_empty()).then(|| inside.join(" "))
+            let mut out = String::new();
+            let mut cursor = node.walk();
+            for kid in node.children(&mut cursor) {
+                if matches!(p.role(kid), Role::Item(_) | Role::Wrap)
+                    && let Some(k) = key(p, kid, false)
+                {
+                    if !out.is_empty() {
+                        out.push(' ');
+                    }
+                    out.push_str(&k);
+                }
+            }
+            (!out.is_empty()).then_some(out)
         }
-        Role::Space => Some(format!("space {}", p.str(node.byte_range()).lines().next().unwrap_or_default().trim())),
+        Role::Space => {
+            let bytes = &p.text[node.byte_range()];
+            let end = bytes.iter().position(|&b| b == b'\n').unwrap_or(bytes.len());
+            Some(format!("space {}", String::from_utf8_lossy(&bytes[..end]).trim()))
+        }
         Role::Case => {
-            let pattern = p.flat(children(node).into_iter().find(|kid| kid.is_named())?.byte_range());
+            let first = node.children(&mut node.walk()).find(|kid| kid.is_named())?;
+            let pattern = p.flat(first.byte_range());
             // A pattern that can match what another one means has to stay where it is.
             let precise = pattern.contains(|c: char| c.is_uppercase() || c.is_ascii_digit() || matches!(c, '"' | '\'' | ':' | '.')) && !pattern.contains(" if ") && !pattern.contains("..");
-            let guarded = children(node).iter().any(|kid| kid.kind().contains("guard") || kid.kind().contains("where") || kid.kind().contains("if_clause"));
+            let guarded = precise && node.children(&mut node.walk()).any(|kid| kid.kind().contains("guard") || kid.kind().contains("where") || kid.kind().contains("if_clause"));
             (precise && !guarded).then(|| format!("case {pattern}"))
         }
         _ if in_list => {
-            let kids = children(node);
-            let named = kids.get(1).is_some_and(|k| matches!(&p.text[k.byte_range()], b":" | b"=>" | b"="));
-            Some(if named { format!("key {}", p.flat(kids[0].byte_range())) } else { format!("text {}", p.flat(p.range(node))) })
+            let named = node.child(1).is_some_and(|k| matches!(&p.text[k.byte_range()], b":" | b"=>" | b"="));
+            Some(if named {
+                let first = node.child(0).map_or(0..0, |k| k.byte_range());
+                format!("key {}", p.flat(first))
+            } else {
+                flat_text_key(p, p.range(node))
+            })
         }
         _ => None,
     }
 }
 
+/// Key for an unnamed list element. Short elements keep their normalized text verbatim; longer
+/// ones stream into a deterministic 128-bit hash so nested containers never copy O(depth * N).
+fn flat_text_key(p: &Parsed, range: Range<usize>) -> String {
+    const MAX_LITERAL: usize = 128;
+    let mut small = String::from("text ");
+    let mut hashing = false;
+    let mut hashed: Option<Hash> = None;
+    let mut buf = [0u8; 4096];
+    let mut buf_len = 0usize;
+    let feed = |hashed: &mut Option<Hash>, buf: &mut [u8; 4096], buf_len: &mut usize, mut data: &[u8]| {
+        while !data.is_empty() {
+            let take = (buf.len() - *buf_len).min(data.len());
+            buf[*buf_len..*buf_len + take].copy_from_slice(&data[..take]);
+            *buf_len += take;
+            data = &data[take..];
+            if *buf_len == buf.len() {
+                *hashed = Some(match *hashed {
+                    None => Hash::of_parts(&[b"\x00", &buf[..]]),
+                    Some(prev) => Hash::of_parts(&[b"\x00", &prev.0, &buf[..]]),
+                });
+                *buf_len = 0;
+            }
+        }
+    };
+    for_each_flat_piece(&p.text[range], |piece| {
+        if !hashing {
+            let used = small.len() - 5;
+            if used + piece.len() <= MAX_LITERAL {
+                small.push_str(piece);
+                return true;
+            }
+            hashing = true;
+            feed(&mut hashed, &mut buf, &mut buf_len, &small.as_bytes()[5..]);
+        }
+        feed(&mut hashed, &mut buf, &mut buf_len, piece.as_bytes());
+        true
+    });
+    if !hashing {
+        return small;
+    }
+    let hash = match hashed {
+        None => Hash::of_parts(&[b"\x01", &buf[..buf_len]]),
+        Some(prev) => Hash::of_parts(&[b"\x01", &prev.0, &buf[..buf_len]]),
+    };
+    format!("text #{}", knujia_core::hash::hex(&hash.0[..16]))
+}
+
 /// The names that an import takes from one place. In Python they stand in the import itself.
 fn import_list<'t>(p: &Parsed, node: Node<'t>) -> Option<Node<'t>> {
     fn find<'t>(p: &Parsed, node: Node<'t>, depth: usize) -> Option<Node<'t>> {
-        let kids = children(node);
-        let list = kids.iter().find(|kid| p.role(**kid) == Role::List).copied();
-        list.or_else(|| kids.into_iter().filter(|_| depth < 4).find_map(|kid| find(p, kid, depth + 1)))
+        let mut cursor = node.walk();
+        if let Some(list) = node.children(&mut cursor).find(|kid| p.role(*kid) == Role::List) {
+            return Some(list);
+        }
+        if depth >= 4 {
+            return None;
+        }
+        let mut cursor = node.walk();
+        node.children(&mut cursor).find_map(|kid| find(p, kid, depth + 1))
     }
     if node.kind() == "import_from_statement" { Some(node) } else { find(p, node, 0) }
 }
@@ -1079,15 +1289,31 @@ fn import_list<'t>(p: &Parsed, node: Node<'t>) -> Option<Node<'t>> {
 /// there are as many everywhere: then the second is the second.
 fn tell_apart(versions: [&Parsed; 3], rows: &mut [Row; 3]) {
     for last in [false, true] {
-        let mut places: HashMap<String, [Vec<usize>; 3]> = HashMap::new();
-        for (side, row) in rows.iter().enumerate() {
-            for (n, unit) in row.units.iter().enumerate() {
-                if let Some(key) = &unit.key {
-                    places.entry(key.clone()).or_default()[side].push(n);
+        let mut dups: HashSet<String> = HashSet::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        for row in rows.iter() {
+            seen.clear();
+            for key in row.units.iter().filter_map(|u| u.key.as_deref()) {
+                if !seen.insert(key) && !dups.contains(key) {
+                    dups.insert(key.to_string());
                 }
             }
         }
-        for (key, places) in places.iter().filter(|(_, places)| places.iter().any(|p| p.len() > 1)) {
+        if dups.is_empty() {
+            return;
+        }
+        let mut places: HashMap<String, [Vec<usize>; 3]> = dups.into_iter().map(|key| (key, Default::default())).collect();
+        for (side, row) in rows.iter().enumerate() {
+            for (n, unit) in row.units.iter().enumerate() {
+                if let Some(key) = unit.key.as_deref()
+                    && let Some(slots) = places.get_mut(key)
+                {
+                    slots[side].push(n);
+                }
+            }
+        }
+        let mut renamed = false;
+        for (key, places) in &places {
             // Nothing tells equal elements of a list apart but their places.
             if key.starts_with("text ") {
                 for (row, places) in rows.iter_mut().zip(places) {
@@ -1101,14 +1327,21 @@ fn tell_apart(versions: [&Parsed; 3], rows: &mut [Row; 3]) {
                     let unit = &mut row.units[*n];
                     unit.key = match unit.free {
                         false => None,
-                        true if count => Some(format!("{key} #{nth}")),
+                        true if count => {
+                            renamed = true;
+                            Some(format!("{key} #{nth}"))
+                        }
                         true => {
+                            renamed = true;
                             let end = p.body(unit.node).map_or(unit.node.end_byte(), |body| body.start_byte());
                             Some(format!("{key} {}", p.flat(unit.node.start_byte()..end)))
                         }
                     };
                 }
             }
+        }
+        if !renamed {
+            return;
         }
     }
 }

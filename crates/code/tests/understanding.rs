@@ -272,3 +272,43 @@ fn changes_matches_linear_pairing_on_random_outlines_and_stays_fast() {
     assert_eq!(diff.len(), 15_000);
     assert!((worked() - before).as_secs() < 5);
 }
+
+#[test]
+fn large_section_and_value_outlines_truncate_cleanly_and_keep_visibility() {
+    // Large TOML table: line 1 only in signature.
+    let mut toml = String::from("[dependencies]\n");
+    for i in 0..500 {
+        toml.push_str(&format!("dep_{i:04} = \"1.0.{i}\"\n"));
+    }
+    let syms = outline("Cargo.toml", toml.as_bytes());
+    assert_eq!(syms[0].name, "dependencies");
+    assert_eq!(syms[0].signature, "[dependencies]");
+    assert_eq!(syms.len(), 501);
+
+    // Large Rust const value: signature truncated to 240 chars, public preserved.
+    let mut rs = String::from("pub const DATA: &[u32] = &[\n");
+    for i in 0..200 {
+        rs.push_str(&format!("    {i},\n"));
+    }
+    rs.push_str("];\n");
+    let file = knujia_code::read("a.rs", rs.as_bytes());
+    assert_eq!(file.outline.len(), 1);
+    assert_eq!(file.outline[0].name, "DATA");
+    assert!(file.outline[0].public);
+    assert_eq!(file.outline[0].signature.chars().count(), 240);
+    assert!(file.outline[0].signature.ends_with('…'));
+
+    // Value shorter than 240 chars after stripping many trailing delimiters is not truncated.
+    let yaml_short = format!("key: val{}\n", ";".repeat(500));
+    let syms = outline("a.yaml", yaml_short.as_bytes());
+    assert_eq!(syms.len(), 1);
+    assert_eq!(syms[0].signature, "key: val");
+
+    // Trailing delimiters followed by a non-delimiter at the end are NOT stripped.
+    let yaml_kept = format!("key: {}end_token\n", ";".repeat(300));
+    let syms = outline("a.yaml", yaml_kept.as_bytes());
+    assert_eq!(syms.len(), 1);
+    assert_eq!(syms[0].signature.chars().count(), 240);
+    assert!(syms[0].signature.starts_with("key: ;;;;;"));
+    assert!(syms[0].signature.ends_with('…'));
+}

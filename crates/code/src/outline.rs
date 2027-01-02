@@ -1,7 +1,7 @@
 //! What is in a file, and what changed in it.
 
 use crate::languages::{Public, Role};
-use crate::tree::{MAX_DEPTH, Parsed, parse};
+use crate::tree::{MAX_DEPTH, Parsed, contains_word, find_subslice, flat_bytes, lossy_capped, parse};
 use crate::{Change, Kind, Symbol, SymbolChange, last};
 use knujia_core::reply::short;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -21,11 +21,241 @@ pub struct Item<'t> {
     body: Option<Node<'t>>,
 }
 
+/// The parts of an outline item that `meaning` uses, without signatures, docstrings or line numbers.
+pub struct MinimalItem<'t> {
+    pub name: String,
+    pub kind: Kind,
+    pub node: Node<'t>,
+    pub body: Option<Node<'t>>,
+}
+
 pub fn walk<'t>(parsed: &'t Parsed) -> Vec<Item<'t>> {
     let root = parsed.tree.root_node();
     let mut walk = Walk { parsed, exported: exported(parsed, root), out: vec![] };
     walk.inside(root, Place { prefix: "", level: 1, depth: 0, public: true, says: true }, None);
     walk.out
+}
+
+/// Collects minimal outline items and all import nodes in a single pass.
+pub fn walk_minimal<'t>(parsed: &'t Parsed) -> (Vec<MinimalItem<'t>>, Vec<Node<'t>>) {
+    let root = parsed.tree.root_node();
+    if parsed.role(root) == Role::Import {
+        return (vec![], vec![root]);
+    }
+    let mut walk = MinimalWalk { parsed, import_scan: import_scan(parsed), items: vec![], imports: vec![] };
+    walk.inside(root, Place { prefix: "", level: 1, depth: 0, public: true, says: true }, None, 0);
+    (walk.items, walk.imports)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImportScan {
+    None,
+    Word(&'static [u8]),
+    All,
+}
+
+fn import_scan(p: &Parsed) -> ImportScan {
+    let g = &p.language.grammar;
+    if p.language.preprocessed {
+        return ImportScan::Word(b"include");
+    }
+    if g.id_for_node_kind("use_declaration", true) != 0 {
+        return ImportScan::Word(b"use");
+    }
+    if g.id_for_node_kind("using_directive", true) != 0 {
+        return ImportScan::Word(b"using");
+    }
+    if g.id_for_node_kind("singleton_method", true) != 0
+        || g.id_for_node_kind("namespace_use_declaration", true) != 0
+        || g.id_for_node_kind("rule_set", true) != 0
+    {
+        return ImportScan::All;
+    }
+    if g.id_for_node_kind("import_from_statement", true) != 0
+        || g.id_for_node_kind("import_statement", true) != 0
+        || g.id_for_node_kind("import_declaration", true) != 0
+        || g.id_for_node_kind("import", true) != 0
+    {
+        return ImportScan::Word(b"import");
+    }
+    ImportScan::None
+}
+
+struct MinimalWalk<'t, 'a> {
+    parsed: &'t Parsed<'a>,
+    import_scan: ImportScan,
+    items: Vec<MinimalItem<'t>>,
+    imports: Vec<Node<'t>>,
+}
+
+impl<'t> MinimalWalk<'t, '_> {
+    fn inside(&mut self, node: Node<'t>, place: Place<'_>, outer_head: Option<usize>, ast_depth: usize) {
+        if place.depth > MAX_DEPTH || node.child_count() == 0 {
+            return;
+        }
+        let mut outer_head = outer_head;
+        let deeper = Place { depth: place.depth + 1, ..place };
+        let kid_depth = ast_depth + 1;
+        let mut cursor = node.walk();
+        for kid in node.children(&mut cursor) {
+            match self.parsed.role(kid) {
+                Role::Comment | Role::Attribute => {
+                    if self.parsed.role(kid) == Role::Attribute && kid.child_count() > 0 {
+                        self.scan_imports(kid, kid_depth, None);
+                    }
+                    continue;
+                }
+                Role::Import => {
+                    if kid_depth <= MAX_DEPTH {
+                        self.imports.push(kid);
+                    }
+                }
+                Role::Wrap => self.inside(kid, deeper, Some(outer_head.unwrap_or(kid.start_byte())), kid_depth),
+                Role::Space | Role::Members => self.inside(kid, deeper, None, kid_depth),
+                Role::Item(kind) => {
+                    let head = outer_head.unwrap_or(kid.start_byte());
+                    self.item(kid, kind, head, place, kid_depth);
+                }
+                _ if kid.is_named() && kid.child_count() > 0 => self.scan_imports(kid, kid_depth, None),
+                _ => {}
+            }
+            if kid.is_named() {
+                outer_head = None;
+            }
+        }
+    }
+
+    fn item(&mut self, node: Node<'t>, kind: Kind, head: usize, place: Place<'_>, node_depth: usize) {
+        let p = self.parsed;
+        let kind = p.kind(node, kind);
+        if node.kind() == "assignment_expression" && kind != Kind::Function || node.kind() == "declaration" && place.level > p.language.depth {
+            self.scan_imports(node, node_depth, None);
+            return;
+        }
+        let of = node.child_by_field_name("type").filter(|_| node.kind() == "impl_item").map(|t| bare(&p.flat(t.byte_range())));
+        let Some(name) = of.or_else(|| p.name(node)).map(|name| name.replace('.', if kind == Kind::Section { "." } else { "::" })) else {
+            self.scan_imports(node, node_depth, None);
+            return;
+        };
+        let body = p.body(node).filter(|_| kind != Kind::Value);
+        let extends = node.kind() == "impl_item" || p.text[node.byte_range()].starts_with(b"extension ") || node.child(0).is_some_and(|c| c.kind() == "extension");
+        let full = if let Some(receiver) = node.child_by_field_name("receiver") {
+            let text = p.flat(receiver.byte_range());
+            let of = text.trim_matches(['(', ')']).rsplit([' ', '*']).next().map(bare).unwrap_or_default();
+            format!("{}{of}::{name}", place.prefix)
+        } else if place.prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{}{name}", place.prefix)
+        };
+        if node.kind() == "impl_item" && node.child_by_field_name("trait").is_none() {
+            let next_prefix = around(&full, place);
+            return self.members(node, body, Place { prefix: &next_prefix, ..place }, node_depth);
+        }
+        let shown = if extends {
+            let end = p.range(node).end;
+            let head = if p.text[head..node.start_byte()].contains(&b'(') && !p.text[head..node.start_byte()].starts_with(b"@") { node.start_byte() } else { head };
+            signature(p, node, body, head..end, kind, None)
+        } else {
+            full.clone()
+        };
+        self.items.push(MinimalItem { name: shown, kind, node, body });
+        if matches!(kind, Kind::Type | Kind::Section) && place.level < p.language.depth {
+            let next_prefix = around(&full, place);
+            self.members(node, body, Place { prefix: &next_prefix, level: place.level + 1, depth: place.depth, public: true, says: true }, node_depth);
+        } else {
+            self.scan_imports(node, node_depth, None);
+        }
+    }
+
+    fn members(&mut self, node: Node<'t>, body: Option<Node<'t>>, place: Place<'_>, node_depth: usize) {
+        let place = Place { depth: place.depth + 1, ..place };
+        let holder = body.or_else(|| node.child_by_field_name("value")).unwrap_or(node);
+        if holder.id() == node.id() {
+            self.inside(holder, place, None, node_depth);
+            return;
+        }
+        // Scan any sibling parts of `node` outside `holder`, then descend into `holder` once.
+        self.scan_imports(node, node_depth, Some(holder.id()));
+        let mut holder_depth = node_depth;
+        let mut cur = Some(holder);
+        while let Some(n) = cur && n.id() != node.id() {
+            holder_depth += 1;
+            cur = n.parent();
+        }
+        if self.parsed.role(holder) == Role::Import {
+            if holder_depth <= MAX_DEPTH {
+                self.imports.push(holder);
+            }
+        } else {
+            self.inside(holder, place, None, holder_depth);
+        }
+    }
+
+    fn scan_imports(&mut self, root: Node<'t>, start_depth: usize, skip_id: Option<usize>) {
+        if start_depth > MAX_DEPTH {
+            return;
+        }
+        match self.import_scan {
+            ImportScan::None => return,
+            ImportScan::Word(word) if !root.has_error() && !contains_word(&self.parsed.text[root.byte_range()], word) => return,
+            _ => {}
+        }
+        let mut cursor = root.walk();
+        let mut depth = start_depth;
+        loop {
+            let node = cursor.node();
+            let skipped = skip_id == Some(node.id());
+            if !skipped && self.parsed.role(node) == Role::Import {
+                self.imports.push(node);
+            } else if !skipped && depth < MAX_DEPTH && node.is_named() && cursor.goto_first_child() {
+                depth += 1;
+                continue;
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    return;
+                }
+                depth -= 1;
+            }
+        }
+    }
+}
+
+/// The usage hash of a single item (what one has to know to use it), skipping its body in O(1).
+pub fn usage_hash(parsed: &Parsed, node: Node, body: Option<Node>, name: &str) -> u64 {
+    let mut hash = NOTHING;
+    let bare_name = last(name).as_bytes();
+    let comment = |n: Node| parsed.role(n) == Role::Comment;
+    let mut cursor = node.walk();
+    let mut above: Vec<Node> = Vec::with_capacity(16);
+    loop {
+        let cur = cursor.node();
+        if body.is_some_and(|b| cur.start_byte() >= b.start_byte()) {
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    return hash;
+                }
+                above.pop();
+            }
+            continue;
+        }
+        if !parsed.language.is_whole(cur) && cursor.goto_first_child() {
+            above.push(cur);
+            continue;
+        }
+        let text = parsed.text[cur.byte_range()].trim_ascii();
+        let body_brace = matches!(text, b"{" | b"}") && body.is_some_and(|b| cur.start_byte() == b.start_byte() || cur.end_byte() == b.end_byte());
+        if !text.is_empty() && !matches!(text, b"," | b";") && !comment(cur) && !above.last().copied().is_some_and(comment) && text != bare_name && !body_brace {
+            add(&mut hash, text);
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return hash;
+            }
+            above.pop();
+        }
+    }
 }
 
 pub fn items<'t>(parsed: &'t Parsed) -> Vec<Item<'t>> {
@@ -39,7 +269,7 @@ pub(crate) fn read_parsed(parsed: &Parsed) -> (Vec<Symbol>, HashMap<String, Vec<
     let mut out = walk(parsed);
     let mut uses = HashMap::new();
     hash_all(parsed, &mut out, Some(&mut uses));
-    let symbols = out.into_iter().map(|item| Symbol { signature: short(&item.symbol.signature, MAX_SIGNATURE), ..item.symbol }).collect();
+    let symbols = out.into_iter().map(|item| item.symbol).collect();
     (symbols, uses)
 }
 
@@ -147,17 +377,25 @@ impl<'t> Walk<'t, '_> {
             format!("{}{name}", place.prefix)
         };
         let comment = head;
-        // In `type ( A int; B int )` what goes around is not about one of them.
-        let head = if p.text[head..node.start_byte()].contains(&b'(') && !p.text[head..node.start_byte()].starts_with(b"@") { node.start_byte() } else { head };
-        let signature = signature(p, node, body, head..end, kind);
         if node.kind() == "impl_item" && node.child_by_field_name("trait").is_none() {
             // A plain `impl Queue` says nothing that its functions don't say.
             let next_prefix = around(&full, place);
             return self.members(node, body, Place { prefix: &next_prefix, ..place });
         }
+        // In `type ( A int; B int )` what goes around is not about one of them.
+        let head = if p.text[head..node.start_byte()].contains(&b'(') && !p.text[head..node.start_byte()].starts_with(b"@") { node.start_byte() } else { head };
+        let cap = (!extends).then_some(MAX_SIGNATURE + 1);
+        let signature = signature(p, node, body, head..end, kind, cap);
         let shown = if extends { signature.clone() } else { full.clone() };
-        let about = about(&p.str(start..comment.max(start))).or_else(|| docstring(p, body)).unwrap_or_default();
-        let public = self.public(node, &signature, &name, place);
+        let about = if comment > start { about(&p.str(start..comment)) } else { None }.or_else(|| docstring(p, body)).unwrap_or_default();
+        let bare_name = last(&name);
+        let public = if cap.is_some() && signature.chars().nth(MAX_SIGNATURE).is_some() && !signature.contains(bare_name) {
+            let before = find_subslice(&p.text[head..end], bare_name.as_bytes()).map_or(end, |off| head + off);
+            self.public(node, &flat_bytes(&p.text[head..before], None), &name, place)
+        } else {
+            self.public(node, &signature, &name, place)
+        };
+        let signature = truncate_short(signature, MAX_SIGNATURE);
         self.out.push(Item {
             symbol: Symbol { name: shown, public, kind, lines: p.line(start)..=p.line(end), signature, about, usage: NOTHING, inside: NOTHING },
             node,
@@ -194,19 +432,124 @@ impl<'t> Walk<'t, '_> {
     }
 }
 
-fn signature(p: &Parsed, node: Node, body: Option<Node>, whole: Range<usize>, kind: Kind) -> String {
+fn is_ws_ascii(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\x0B' | b'\x0C' | b'\r')
+}
+
+fn trim_ws_start(mut bytes: &[u8]) -> &[u8] {
+    loop {
+        while let Some((&first, rest)) = bytes.split_first() {
+            if is_ws_ascii(first) {
+                bytes = rest;
+            } else {
+                break;
+            }
+        }
+        if bytes.first().is_none_or(|&b| b < 0x80) {
+            return bytes;
+        }
+        let end = bytes.len().min(4);
+        let trimmed = (1..=end).find_map(|len| {
+            let c = std::str::from_utf8(&bytes[..len]).ok()?.chars().next()?;
+            (c.len_utf8() == len && c.is_whitespace()).then_some(&bytes[len..])
+        });
+        match trimmed {
+            Some(rest) => bytes = rest,
+            None => return bytes,
+        }
+    }
+}
+
+fn trim_ws_end(mut bytes: &[u8]) -> &[u8] {
+    loop {
+        while let Some((&last, rest)) = bytes.split_last() {
+            if is_ws_ascii(last) {
+                bytes = rest;
+            } else {
+                break;
+            }
+        }
+        if bytes.last().is_none_or(|&b| b < 0x80) {
+            return bytes;
+        }
+        let start = bytes.len().saturating_sub(4);
+        let trimmed = (start..bytes.len()).find_map(|i| {
+            let c = std::str::from_utf8(&bytes[i..]).ok()?.chars().next()?;
+            (c.len_utf8() == bytes.len() - i && c.is_whitespace()).then_some(&bytes[..i])
+        });
+        match trimmed {
+            Some(rest) => bytes = rest,
+            None => return bytes,
+        }
+    }
+}
+
+/// Strips trailing delimiters from `bytes` in O(N) without copying. When `flat` is true, any run
+/// of whitespace before `end` counts as the single space in `" end"`.
+fn strip_signature_suffixes(bytes: &[u8], flat: bool) -> &[u8] {
+    let mut bytes = trim_ws_end(trim_ws_start(bytes));
+    while let Some(&last) = bytes.last() {
+        let rest = match last {
+            b'{' | b'=' | b':' | b';' | b',' => Some(&bytes[..bytes.len() - 1]),
+            b'>' => bytes.strip_suffix(b"=>").or_else(|| bytes.strip_suffix(b"->")),
+            b'd' => bytes.strip_suffix(b"end").and_then(|before_end| {
+                if flat {
+                    let trimmed = trim_ws_end(before_end);
+                    (trimmed.len() < before_end.len() && !trimmed.is_empty()).then_some(trimmed)
+                } else {
+                    before_end.strip_suffix(b" ").map(trim_ws_end).filter(|trimmed| !trimmed.is_empty())
+                }
+            }),
+            _ => None,
+        };
+        match rest {
+            Some(rest) => bytes = trim_ws_end(rest),
+            None => break,
+        }
+    }
+    bytes
+}
+
+/// Same result as [`short`], truncating in place to avoid cloning short signatures.
+fn truncate_short(mut text: String, max: usize) -> String {
+    if let Some((at, _)) = text.char_indices().nth(max) {
+        let keep = text.char_indices().nth(max.saturating_sub(1)).map_or(at, |(i, _)| i);
+        text.truncate(keep);
+        text.push('…');
+    }
+    text
+}
+
+fn signature(p: &Parsed, node: Node, body: Option<Node>, whole: Range<usize>, kind: Kind, cap: Option<usize>) -> String {
     let start = whole.start;
     let mut text = match body {
-        _ if node.kind() == "table_array_element" => p.name(node).unwrap_or_default(),
+        _ if node.kind() == "table_array_element" => {
+            let mut text = p.name(node).unwrap_or_default();
+            let mut trimmed = text.as_str();
+            while let Some(rest) = ["=>", "{", "=", ":", ";", ",", "->", " end"].iter().find_map(|end| trimmed.strip_suffix(end)) {
+                trimmed = rest.trim_end();
+            }
+            let len = trimmed.len();
+            text.truncate(len);
+            text
+        }
         // `type Run interface {`: the word belongs to what comes before.
-        Some(body) => p.flat(start..body.child(0).filter(|c| !c.is_named() && p.text[c.start_byte()].is_ascii_alphabetic()).map_or(body.start_byte(), |c| c.end_byte()).max(start)),
-        None if kind == Kind::Section => p.str(whole).lines().next().unwrap_or_default().trim().to_string(),
-        None if kind == Kind::Function => p.str(whole).split('{').next().unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" "),
-        None => p.flat(whole),
+        Some(body) => {
+            let end = body.child(0).filter(|c| !c.is_named() && p.text[c.start_byte()].is_ascii_alphabetic()).map_or(body.start_byte(), |c| c.end_byte()).max(start);
+            flat_bytes(strip_signature_suffixes(&p.text[start..end], true), cap)
+        }
+        None if kind == Kind::Section => {
+            let bytes = &p.text[whole];
+            let end = bytes.iter().position(|&b| b == b'\n').unwrap_or(bytes.len());
+            lossy_capped(strip_signature_suffixes(&bytes[..end], false), cap)
+        }
+        None if kind == Kind::Function => {
+            let bytes = &p.text[whole];
+            let end = bytes.iter().position(|&b| b == b'{').unwrap_or(bytes.len());
+            flat_bytes(strip_signature_suffixes(&bytes[..end], true), cap)
+        }
+        None => flat_bytes(strip_signature_suffixes(&p.text[whole], true), cap),
     };
-    while let Some(rest) = ["=>", "{", "=", ":", ";", ",", "->", " end"].iter().find_map(|end| text.strip_suffix(end)) {
-        text = rest.trim_end().to_string();
-    }
     if node.kind() == "type_definition" && body.is_some() {
         text += " ";
         text += &p.name(node).unwrap_or_default();
@@ -258,7 +601,7 @@ pub fn outline(path: &str, text: &[u8]) -> Vec<Symbol> {
         return headings(text);
     }
     let Some(parsed) = parse(path, text) else { return vec![] };
-    items(&parsed).into_iter().map(|item| Symbol { signature: short(&item.symbol.signature, MAX_SIGNATURE), ..item.symbol }).collect()
+    items(&parsed).into_iter().map(|item| item.symbol).collect()
 }
 
 pub(crate) fn is_markdown(path: &str) -> bool {
@@ -408,4 +751,67 @@ pub fn changes(old: &[Symbol], new: &[Symbol]) -> Vec<SymbolChange> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn full_imports(p: &Parsed) -> Vec<usize> {
+        let mut found = vec![];
+        let mut cursor = p.tree.root_node().walk();
+        let mut depth = 0;
+        loop {
+            let node = cursor.node();
+            if p.role(node) == Role::Import {
+                found.push(node.id());
+            } else if depth < MAX_DEPTH && cursor.goto_first_child() {
+                depth += 1;
+                continue;
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    return found;
+                }
+                depth -= 1;
+            }
+        }
+    }
+
+    #[test]
+    fn walk_minimal_and_usage_hash_match_full_walk_for_every_language() {
+        let dir = format!("{}/tests/samples", env!("CARGO_MANIFEST_DIR"));
+        let mut cases: Vec<(String, Vec<u8>)> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("queue.") && n != "queue.md"))
+            .map(|p| (p.file_name().unwrap().to_str().unwrap().to_string(), std::fs::read(&p).unwrap()))
+            .collect();
+        // Extra cases covering nested imports inside functions, blocks, impls, modules, and case-insensitive grammars.
+        cases.extend([
+            ("nested.rs".into(), b"use a::A;\nmod m {\n    use b::B;\n    pub fn f() {\n        use c::C;\n        let user = 1;\n    }\n}\nimpl X {\n    fn g() { use d::D; }\n}\n".to_vec()),
+            ("nested.py".into(), b"import os\ndef f():\n    import sys\n    if True:\n        from pkg import x\n".to_vec()),
+            ("nested.rb".into(), b"require 'json'\nclass A\n  def f\n    require 'set'\n    helper()\n  end\nend\n".to_vec()),
+            ("nested.php".into(), b"<?php\nUSE Foo\\Bar;\nfunction f() { return 1; }\n".to_vec()),
+            ("nested.css".into(), b"@IMPORT 'a.css';\n.box { color: red; }\n".to_vec()),
+            ("nested.c".into(), b"#include <stdio.h>\n#ifdef X\n#include <stdlib.h>\n#endif\nint f(void) { return 0; }\n".to_vec()),
+            ("nested.cs".into(), b"using System;\nnamespace N { using System.IO; class C { void M() {} } }\n".to_vec()),
+        ]);
+
+        for (path, text) in cases {
+            let parsed = parse(&path, &text).expect(&path);
+            let full = items(&parsed);
+            let (minimal, min_imports) = walk_minimal(&parsed);
+            let full_summary: Vec<_> = full.iter().map(|i| (i.symbol.name.as_str(), i.symbol.kind, i.node.id(), i.body.map(|b| b.id()))).collect();
+            let min_summary: Vec<_> = minimal.iter().map(|i| (i.name.as_str(), i.kind, i.node.id(), i.body.map(|b| b.id()))).collect();
+            assert_eq!(min_summary, full_summary, "{path}: minimal items differ");
+
+            let min_import_ids: Vec<_> = min_imports.iter().map(|n| n.id()).collect();
+            assert_eq!(min_import_ids, full_imports(&parsed), "{path}: minimal imports differ");
+
+            for item in full.iter().filter(|i| i.symbol.kind == Kind::Function) {
+                assert_eq!(usage_hash(&parsed, item.node, item.body, &item.symbol.name), item.symbol.usage, "{path}: usage_hash for {}", item.symbol.name);
+            }
+        }
+    }
 }
