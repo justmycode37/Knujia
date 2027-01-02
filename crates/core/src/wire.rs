@@ -283,44 +283,14 @@ pub fn blob_offsets(reader: &mut impl IoRead, len: u64) -> Result<Vec<(Hash, u64
         owned = buf;
         &owned[..]
     };
-    // Parses 64 lowercase hex bytes directly into a `Hash` without allocating per blob entry.
-    struct FastHash(Hash);
-    impl<'de> Deserialize<'de> for FastHash {
-        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<FastHash, D::Error> {
-            struct Hex;
-            impl serde::de::Visitor<'_> for Hex {
-                type Value = FastHash;
-                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                    f.write_str("a 64-character lowercase hex hash")
-                }
-                fn visit_str<E: serde::de::Error>(self, text: &str) -> std::result::Result<FastHash, E> {
-                    let bytes: &[u8; 64] = text.as_bytes().try_into().map_err(|_| E::custom("not a hash"))?;
-                    let digit = |c: u8| match c {
-                        b'0'..=b'9' => Some(c - b'0'),
-                        b'a'..=b'f' => Some(c - b'a' + 10),
-                        _ => None,
-                    };
-                    let mut out = [0u8; 32];
-                    for (slot, &[hi, lo]) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
-                        let (Some(hi), Some(lo)) = (digit(hi), digit(lo)) else {
-                            return Err(E::custom("not a hash"));
-                        };
-                        *slot = hi << 4 | lo;
-                    }
-                    Ok(FastHash(Hash(out)))
-                }
-            }
-            d.deserialize_str(Hex)
-        }
-    }
     #[derive(Deserialize)]
     struct Head {
-        blobs: Vec<(FastHash, usize)>,
+        blobs: Vec<(Hash, usize)>,
     }
     let head: Head = read(json)?;
     let mut at = body_start;
     let mut spans = Vec::with_capacity(head.blobs.len());
-    for (FastHash(hash), size) in head.blobs {
+    for (hash, size) in head.blobs {
         let end = at.checked_add(size as u64).ok_or_else(broken)?;
         if end > len {
             return Err(broken());

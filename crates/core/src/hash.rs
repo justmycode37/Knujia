@@ -1,10 +1,27 @@
-use crate::{Error, Result, fail};
+use crate::{Error, Result, err};
 use rusqlite::ToSql;
 use rusqlite::types::{Assign, FromSql, FromSqlError, FromSqlResult, ValueRef};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use std::fmt;
 use std::str::FromStr;
+
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+const HEX_VAL: [u8; 256] = {
+    let mut table = [0xFFu8; 256];
+    let mut i = 0u8;
+    while i < 10 {
+        table[(b'0' + i) as usize] = i;
+        i += 1;
+    }
+    let mut i = 0u8;
+    while i < 6 {
+        table[(b'a' + i) as usize] = 10 + i;
+        i += 1;
+    }
+    table
+};
 
 /// The SHA-256 of something. Whatever has the same hash is the same thing.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -22,58 +39,113 @@ impl Hash {
         Hash(sha.finalize().into())
     }
 
+    /// Encodes the hash as 64 lowercase ASCII hex bytes on the stack.
+    pub fn to_hex(&self) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        for (slot, &byte) in out.as_chunks_mut::<2>().0.iter_mut().zip(&self.0) {
+            slot[0] = HEX[(byte >> 4) as usize];
+            slot[1] = HEX[(byte & 15) as usize];
+        }
+        out
+    }
+
+    fn short_hex(&self) -> [u8; 12] {
+        let mut out = [0u8; 12];
+        for (slot, &byte) in out.as_chunks_mut::<2>().0.iter_mut().zip(&self.0[..6]) {
+            slot[0] = HEX[(byte >> 4) as usize];
+            slot[1] = HEX[(byte & 15) as usize];
+        }
+        out
+    }
+
     /// Enough of it to tell things apart in a log.
     pub fn short(&self) -> String {
-        self.to_string()[..12].to_string()
+        let buf = self.short_hex();
+        std::str::from_utf8(&buf).expect("ascii hex").to_owned()
     }
 }
 
 pub fn hex(bytes: &[u8]) -> String {
-    bytes.iter().flat_map(|byte| [byte >> 4, byte & 15]).map(|digit| b"0123456789abcdef"[digit as usize] as char).collect()
+    let mut out = vec![0u8; bytes.len().checked_mul(2).expect("hex output fits in memory")];
+    for (slot, &byte) in out.as_chunks_mut::<2>().0.iter_mut().zip(bytes) {
+        slot[0] = HEX[(byte >> 4) as usize];
+        slot[1] = HEX[(byte & 15) as usize];
+    }
+    String::from_utf8(out).expect("ascii hex")
 }
 
 /// Reads what [`hex`] wrote, and nothing else: two texts never mean the same.
 pub fn unhex(text: &[u8]) -> Option<Vec<u8>> {
-    let digit = |c: u8| match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        _ => None,
-    };
     let (pairs, rest) = text.as_chunks::<2>();
-    pairs.iter().map(|[high, low]| Some(digit(*high)? << 4 | digit(*low)?)).collect::<Option<_>>().filter(|_| rest.is_empty())
+    if !rest.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(pairs.len());
+    for &[high, low] in pairs {
+        let hi = HEX_VAL[high as usize];
+        let lo = HEX_VAL[low as usize];
+        if (hi | lo) >= 16 {
+            return None;
+        }
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+fn parse_bytes(text: &[u8]) -> Option<Hash> {
+    let bytes: &[u8; 64] = text.try_into().ok()?;
+    let mut out = [0u8; 32];
+    let mut bad = 0u8;
+    for (slot, &[high, low]) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
+        let hi = HEX_VAL[high as usize];
+        let lo = HEX_VAL[low as usize];
+        bad |= hi | lo;
+        *slot = (hi << 4) | lo;
+    }
+    (bad < 16).then_some(Hash(out))
 }
 
 impl fmt::Display for Hash {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str(&hex(&self.0))
+        let buf = self.to_hex();
+        f.write_str(std::str::from_utf8(&buf).expect("ascii hex"))
     }
 }
 
 impl fmt::Debug for Hash {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str(&self.short())
+        let buf = self.short_hex();
+        f.write_str(std::str::from_utf8(&buf).expect("ascii hex"))
     }
 }
 
 impl FromStr for Hash {
     type Err = Error;
     fn from_str(text: &str) -> Result<Hash> {
-        match unhex(text.as_bytes()).and_then(|bytes| bytes.try_into().ok()) {
-            Some(bytes) => Ok(Hash(bytes)),
-            None => fail!("bad_input", "That is not a hash."),
-        }
+        parse_bytes(text.as_bytes()).ok_or_else(|| err!("bad_input", "That is not a hash."))
     }
 }
 
 impl Serialize for Hash {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_str(self)
+        let buf = self.to_hex();
+        s.serialize_str(std::str::from_utf8(&buf).expect("ascii hex"))
     }
 }
 
 impl<'de> Deserialize<'de> for Hash {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Hash, D::Error> {
-        std::borrow::Cow::<str>::deserialize(d)?.parse().map_err(serde::de::Error::custom)
+        struct Hex;
+        impl serde::de::Visitor<'_> for Hex {
+            type Value = Hash;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a 64-character lowercase hex hash")
+            }
+            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Hash, E> {
+                parse_bytes(text.as_bytes()).ok_or_else(|| E::custom("That is not a hash."))
+            }
+        }
+        d.deserialize_str(Hex)
     }
 }
 
