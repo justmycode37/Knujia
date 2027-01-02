@@ -9,6 +9,7 @@ use parking_lot::Mutex;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
+use zstd::bulk::{Compressor, Decompressor};
 
 /// Directories that were used lately. Comparing two snapshots reads the same ones over and over.
 #[derive(Default)]
@@ -55,17 +56,88 @@ impl Packed {
     }
 }
 
+/// Fast zstd level for stored objects.
+const LEVEL: i32 = 1;
+/// Cap on idle zstd contexts kept in each pool across worker threads.
+const POOL_MAX: usize = 16;
+/// Don't keep a context that grew for a multi-megabyte object parked in the pool.
+const POOL_BODY_MAX: usize = 1 << 20;
+/// Size of each compressibility probe taken from large files.
+const SAMPLE: usize = 64 << 10;
+
+static COMPRESSORS: Mutex<Vec<Compressor<'static>>> = Mutex::new(Vec::new());
+static DECOMPRESSORS: Mutex<Vec<Decompressor<'static>>> = Mutex::new(Vec::new());
+
+/// Borrows at most one pooled compressor and reuses one probe scratch buffer across calls.
+struct CompressWorker {
+    compressor: Option<Compressor<'static>>,
+    probe: Vec<u8>,
+    reusable: bool,
+}
+
+impl CompressWorker {
+    fn new() -> Self {
+        Self { compressor: None, probe: Vec::new(), reusable: true }
+    }
+
+    fn compress(&mut self, data: &[u8]) -> Result<Vec<u8>> {
+        if data.len() < SMALL {
+            return Ok(data.into());
+        }
+        let compressor = match &mut self.compressor {
+            Some(c) => c,
+            None => {
+                let c = match COMPRESSORS.lock().pop() {
+                    Some(c) => c,
+                    None => Compressor::new(LEVEL)?,
+                };
+                self.compressor.insert(c)
+            }
+        };
+        let prev = self.reusable;
+        self.reusable = false;
+        let out = compress_with(compressor, &mut self.probe, data)?;
+        self.reusable = prev && data.len() <= POOL_BODY_MAX;
+        Ok(out)
+    }
+}
+
+impl Drop for CompressWorker {
+    fn drop(&mut self) {
+        if self.reusable
+            && let Some(compressor) = self.compressor.take()
+        {
+            let mut pool = COMPRESSORS.lock();
+            if pool.len() < POOL_MAX {
+                pool.push(compressor);
+            }
+        }
+    }
+}
+
 /// Small things and those that hardly get smaller stay as they are. Of a film, two samples say so.
-fn compress(data: &[u8]) -> Result<Vec<u8>> {
-    const SAMPLE: usize = 64 << 10;
-    let gets_smaller = |data: &[u8]| Ok::<_, std::io::Error>(Some(zstd::bulk::compress(data, 1)?).filter(|small| small.len() < data.len() / 10 * 9));
+fn compress_with(compressor: &mut Compressor<'static>, probe: &mut Vec<u8>, data: &[u8]) -> Result<Vec<u8>> {
     if data.len() < SMALL {
         return Ok(data.into());
     }
-    if data.len() > 8 * SAMPLE && gets_smaller(&data[..SAMPLE])?.is_none() && gets_smaller(&data[data.len() / 2..][..SAMPLE])?.is_none() {
+    let probe_smaller = |compressor: &mut Compressor<'static>, probe: &mut Vec<u8>, sample: &[u8]| -> std::io::Result<bool> {
+        probe.clear();
+        probe.reserve(zstd::compress_bound(sample.len()));
+        let len = compressor.compress_to_buffer(sample, probe)?;
+        Ok(len < sample.len() / 10 * 9)
+    };
+    if data.len() > 8 * SAMPLE
+        && !probe_smaller(compressor, probe, &data[..SAMPLE])?
+        && !probe_smaller(compressor, probe, &data[data.len() / 2..][..SAMPLE])?
+    {
         return Ok(data.into());
     }
-    Ok(gets_smaller(data)?.unwrap_or_else(|| data.into()))
+    let small = compressor.compress(data)?;
+    Ok(if small.len() < data.len() / 10 * 9 { small } else { data.into() })
+}
+
+fn compress(data: &[u8]) -> Result<Vec<u8>> {
+    CompressWorker::new().compress(data)
 }
 
 /// Begins what is stored for a content that the Git repository of the project's past has. Nothing
@@ -134,10 +206,25 @@ impl View<'_> {
     }
 }
 
+fn decompress_pooled(data: &[u8], size: usize) -> std::io::Result<Vec<u8>> {
+    let mut decompressor = match DECOMPRESSORS.lock().pop() {
+        Some(d) => d,
+        None => Decompressor::new()?,
+    };
+    let unpacked = decompressor.decompress(data, size);
+    if unpacked.is_ok() && size <= POOL_BODY_MAX {
+        let mut pool = DECOMPRESSORS.lock();
+        if pool.len() < POOL_MAX {
+            pool.push(decompressor);
+        }
+    }
+    unpacked
+}
+
 fn unpacked(hash: Hash, is_tree: bool, size: i64, data: Vec<u8>) -> Result<Vec<u8>> {
     let size = usize::try_from(size)?;
     // What didn't get smaller was stored as it is.
-    let data = if data.len() == size { Ok(data) } else { zstd::bulk::decompress(&data, size) };
+    let data = if data.len() == size { Ok(data) } else { decompress_pooled(&data, size) };
     let is_right = |data: &Vec<u8>| hash == if is_tree { Hash::of_parts(&[b"tree\0", data]) } else { Hash::of(data) };
     data.ok().filter(is_right).ok_or_else(|| err!("damaged", "The stored object {} is damaged.", hash.short()).status(500).next("The disk may be failing. knujia restore <project> brings back the last good copy."))
 }
@@ -628,6 +715,60 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn worker_reuses_probe_buffer_and_drops_oversized_contexts() {
+        let mut worker = CompressWorker::new();
+        // Below SMALL: never touches compressor or probe buffer.
+        assert_eq!(worker.compress(b"tiny").unwrap(), b"tiny");
+        assert!(worker.compressor.is_none());
+        assert_eq!(worker.probe.capacity(), 0);
+        assert!(worker.reusable);
+
+        // Normal 4 KB blob: acquires compressor, still never allocates probe buffer.
+        let src = realistic_rust_source(1234, 4096);
+        let packed = worker.compress(&src).unwrap();
+        assert_eq!(packed, reference_compress(&src));
+        assert!(worker.compressor.is_some());
+        assert_eq!(worker.probe.capacity(), 0);
+        assert!(worker.reusable);
+
+        // > 8 * SAMPLE incompressible blob (<= POOL_BODY_MAX): allocates probe once and reuses it.
+        let incomp = pseudorandom_bytes(8 * SAMPLE + 1024, 0x7777);
+        assert_eq!(worker.compress(&incomp).unwrap(), incomp);
+        let cap_after_first = worker.probe.capacity();
+        assert!(cap_after_first >= zstd::compress_bound(SAMPLE));
+        assert!(worker.reusable);
+
+        // Second probe reuses the exact same allocation without growing.
+        let incomp2 = pseudorandom_bytes(8 * SAMPLE + 2048, 0x8888);
+        assert_eq!(worker.compress(&incomp2).unwrap(), incomp2);
+        assert_eq!(worker.probe.capacity(), cap_after_first);
+        assert!(worker.reusable);
+
+        // > POOL_BODY_MAX (1 MiB) marks the worker non-reusable so its expanded CCtx is dropped.
+        let large = realistic_rust_source(5678, POOL_BODY_MAX + 4096);
+        let packed_large = worker.compress(&large).unwrap();
+        assert_eq!(packed_large, reference_compress(&large));
+        assert!(!worker.reusable);
+
+        // Subsequent small object on the same worker must not re-enable pooling.
+        assert_eq!(worker.compress(&src).unwrap(), packed);
+        assert!(!worker.reusable);
+        drop(worker);
+
+        // Pools never exceed POOL_MAX even if more than POOL_MAX workers drop simultaneously.
+        let workers: Vec<CompressWorker> = (0..POOL_MAX * 2)
+            .map(|_| {
+                let mut w = CompressWorker::new();
+                w.compress(&src).unwrap();
+                w
+            })
+            .collect();
+        drop(workers);
+        assert!(COMPRESSORS.lock().len() <= POOL_MAX);
+        assert!(DECOMPRESSORS.lock().len() <= POOL_MAX);
     }
 
     /// Reproducible `--release` benchmark for hub store zstd hot paths (median of 5 runs):
