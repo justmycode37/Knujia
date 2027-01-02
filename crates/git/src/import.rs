@@ -3,12 +3,12 @@
 use crate::objects::{AT_ONCE, RawChange, Reader, Trees, Until, main_line, too_large};
 use crate::write::quote;
 use crate::{Commit, Origin};
-use knujia_core::objects::{Draft, EMPTY_TREE, Edits, FileRef, NewObjects, SMALL, Source, files, find};
+use knujia_core::objects::{Draft, EMPTY_TREE, Edits, FileRef, NewObjects, SMALL, Source, Tree, files, find};
 use knujia_core::paths::path_problem;
 use knujia_core::reply::short;
 use knujia_core::{Error, Hash, Result, err};
 use serde::{Deserialize, Serialize};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::sync_channel;
@@ -239,12 +239,15 @@ impl Contents {
         };
         let mut unseen = BTreeMap::new();
         if track_unseen {
+            let cached = CachedSource { source: draft, trees: RefCell::new(HashMap::new()) };
             for c in changes {
                 // Whatever Git has and the snapshot hasn't, before a deletion and after anything else.
-                let at = if c.mode.is_none() { tree } else { after };
                 let seen = match usable(&c.path) {
-                    Some(path) => find(draft, at, path)?.is_some(),
                     None => false,
+                    Some(path) if c.mode.is_none() => tree != *EMPTY_TREE && find(&cached, tree, path)?.is_some(),
+                    // Surviving `Some` entries in `edits` were placed into `after` without colliding.
+                    Some(path) if c.kind().is_some() && edits.get(path).is_some_and(Option::is_some) => true,
+                    Some(path) => find(&cached, after, path)?.is_some(),
                 };
                 if !seen {
                     unseen.insert(quote(&c.path), c.mode.clone().map(|mode| (mode, c.object.clone())));
@@ -252,6 +255,31 @@ impl Contents {
             }
         }
         Ok(Step { tree: after, unseen })
+    }
+}
+
+/// Caches trees fetched from a [`Source`] during one `apply` so deep deletions read each ancestor once.
+struct CachedSource<'a> {
+    source: &'a dyn Source,
+    trees: RefCell<HashMap<Hash, Arc<Tree>>>,
+}
+
+impl Source for CachedSource<'_> {
+    fn tree(&self, hash: Hash) -> Result<Arc<Tree>> {
+        if let Some(tree) = self.trees.borrow().get(&hash) {
+            return Ok(tree.clone());
+        }
+        let tree = self.source.tree(hash)?;
+        self.trees.borrow_mut().insert(hash, tree.clone());
+        Ok(tree)
+    }
+
+    fn blob(&self, hash: Hash) -> Result<Arc<[u8]>> {
+        self.source.blob(hash)
+    }
+
+    fn size(&self, hash: Hash) -> Result<u64> {
+        self.source.size(hash)
     }
 }
 
@@ -307,7 +335,7 @@ fn is_noise(line: &str) -> bool {
 mod tests {
     use super::*;
     use crate::Mirror;
-    use knujia_core::objects::{Kind, MemoryStore, Tree};
+    use knujia_core::objects::{Kind, MemoryStore};
     use std::io::{BufWriter, Write};
     use std::process::{Command, Stdio};
     use std::sync::atomic::AtomicBool;
