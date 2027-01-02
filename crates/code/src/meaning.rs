@@ -25,7 +25,8 @@ pub fn merge(path: &str, base: &[u8], yours: &[u8], trunk: &[u8]) -> Option<Vec<
     let (y, t) = (parse(path, yours)?, parse(path, trunk)?);
     let merger = Merger { p: [&b, &y, &t], inline: RefCell::default(), disagree: Cell::default() };
     let root = |p: &'_ Parsed| 0..p.text.len();
-    let out = merger.node([b.tree.root_node(), y.tree.root_node(), t.tree.root_node()], [root(&b), root(&y), root(&t)], true, 0)?;
+    let mut out = Vec::with_capacity(yours.len().max(trunk.len()));
+    merger.node([b.tree.root_node(), y.tree.root_node(), t.tree.root_node()], [root(&b), root(&y), root(&t)], true, 0, &mut out)?;
     // Some grammars can't read everything that is right, above all in C with its macros. So it's enough
     // that nothing got worse.
     let result = parse_once(path, &out)?;
@@ -567,8 +568,8 @@ impl<'r> Side<'r> {
 }
 
 impl<'a> Merger<'a> {
-    /// Merges a node that both sides changed. The ranges are what of the text belongs to it.
-    fn node(&self, nodes: [Node; 3], ranges: [Range<usize>; 3], free: bool, depth: usize) -> Option<Vec<u8>> {
+    /// Merges a node that both sides changed into `out`. The ranges are what of the text belongs to it.
+    fn node(&self, nodes: [Node; 3], ranges: [Range<usize>; 3], free: bool, depth: usize, out: &mut Vec<u8>) -> Option<()> {
         if depth > MAX_DEPTH || nodes.iter().any(|n| n.kind_id() != nodes[0].kind_id()) || nodes.iter().any(|n| n.child_count() == 0 || n.is_error()) {
             return None;
         }
@@ -590,7 +591,7 @@ impl<'a> Merger<'a> {
             self.disagree.set(true);
             return None;
         }
-        self.write(&rows, &order, depth)
+        self.write(&rows, &order, depth, out)
     }
 
     /// Which units the result has, and in which order.
@@ -735,15 +736,38 @@ impl<'a> Merger<'a> {
 
     /// Whether both wrote the same in different places, so that it would be there twice.
     fn says_twice(&self, rows: &[Row; 3], order: &[Place]) -> bool {
-        let mut count: HashMap<&[u8], [usize; 4]> = HashMap::new();
-        let mut see = |side: usize, unit: &Unit, column: usize| if unit.node.is_named() { count.entry(self.p[side].text(&unit.range)).or_default()[column] += 1 };
-        (0..3).for_each(|side| rows[side].units.iter().for_each(|unit| see(side, unit, side)));
-        for from in order {
-            let [y, t] = [1, 2].map(|side| from.0[side].map(|n| &rows[side].units[n]));
-            y.into_iter().for_each(|unit| see(1, unit, 3));
-            t.filter(|t| y.is_none_or(|y| self.p[1].text(&y.range) != self.p[2].text(&t.range))).into_iter().for_each(|unit| see(2, unit, 3));
+        if order.len() < 2 {
+            return false;
         }
-        count.values().any(|[b, y, t, out]| y > b && t > b && out > y.max(t))
+        // Only texts that appear at least twice in `order` can satisfy `out > y.max(t)` with `y > b && t > b`.
+        let mut out_count: HashMap<&[u8], usize> = HashMap::new();
+        for from in order {
+            let [y, t] = [1, 2].map(|side| from.0[side].map(|n| &rows[side].units[n]).filter(|u| u.node.is_named()));
+            if let Some(unit) = y {
+                *out_count.entry(self.p[1].text(&unit.range)).or_default() += 1;
+            }
+            if let Some(unit) = t
+                && y.is_none_or(|y| self.p[1].text(&y.range) != self.p[2].text(&unit.range))
+            {
+                *out_count.entry(self.p[2].text(&unit.range)).or_default() += 1;
+            }
+        }
+        out_count.retain(|_, c| *c > 1);
+        if out_count.is_empty() {
+            return false;
+        }
+        let mut count: HashMap<&[u8], [usize; 3]> = out_count.keys().map(|&k| (k, [0; 3])).collect();
+        for side in 0..3 {
+            for unit in &rows[side].units {
+                if unit.node.is_named() && let Some(slots) = count.get_mut(self.p[side].text(&unit.range)) {
+                    slots[side] += 1;
+                }
+            }
+        }
+        out_count.into_iter().any(|(text, out)| {
+            let [b, y, t] = count[text];
+            y > b && t > b && out > y.max(t)
+        })
     }
 
     /// Whether something that both changed has given its name away: one side has a new thing that has
@@ -768,6 +792,9 @@ impl<'a> Merger<'a> {
                         owners.push(n);
                     }
                 }
+            }
+            if owners.is_empty() {
+                return false;
             }
             order.iter().filter(both_changed).any(|from| {
                 let (Some(b), Some(n)) = (from.0[0], from.0[side]) else { return false };
@@ -802,8 +829,7 @@ impl<'a> Merger<'a> {
         }
     }
 
-    fn write(&self, rows: &[Row; 3], order: &[Place], depth: usize) -> Option<Vec<u8>> {
-        let mut out = vec![];
+    fn write(&self, rows: &[Row; 3], order: &[Place], depth: usize, out: &mut Vec<u8>) -> Option<()> {
         // The style of the separators, and whether the last element has one.
         let comma = rows.iter().zip(self.p).flat_map(|(row, p)| row.units.iter().map(move |u| p.text(&u.separator))).find(|s| !s.is_empty()).map(|s| s[s.len() - 1]);
         let last_has = |side: usize| rows[side].units.iter().rfind(|u| u.is_element()).is_some_and(|u| !u.separator.is_empty());
@@ -822,8 +848,8 @@ impl<'a> Merger<'a> {
             }
             // It was the first in its version, and isn't any more.
             let is_second = lead.is_empty() && element(from) && order[..i].last().is_some_and(element) && from.stands_first(rows);
-            out.extend_from_slice(if is_second { b" " } else { &lead });
-            out.extend(self.unit(rows, from, depth)?);
+            out.extend_from_slice(if is_second { b" " } else { lead });
+            self.write_unit(rows, from, depth, out)?;
             // Only what was the last in its version can lack a separator that it needs now. All others
             // know better: macros in C stand where the grammar would like to see one.
             let own = self.pick(rows, from, |u| u.separator.clone()).unwrap_or_default();
@@ -844,7 +870,7 @@ impl<'a> Merger<'a> {
         }
         let tail = |side: usize| self.p[side].text(&rows[side].tail);
         out.extend_from_slice(pick([0, 1, 2].map(tail)).unwrap_or(tail(1)));
-        Some(out)
+        Some(())
     }
 
     /// The version of a part of a unit that counts: the changed one.
@@ -858,10 +884,10 @@ impl<'a> Merger<'a> {
 
     /// The space in front of a unit. Where a file or a block begins there is none, so if something
     /// comes to stand there or goes from there, it takes the space of its neighbour.
-    fn lead(&self, rows: &[Row; 3], from: &Place, i: usize) -> Option<Vec<u8>> {
+    fn lead(&self, rows: &[Row; 3], from: &Place, i: usize) -> Option<&'a [u8]> {
         let first = |side: usize| rows[side].units.first().map(|u| self.p[side].text(&u.lead));
         if i == 0 {
-            return first(1).map(Vec::from);
+            return first(1);
         }
         let of = |side: usize| {
             let units = &rows[side].units;
@@ -874,27 +900,40 @@ impl<'a> Merger<'a> {
             [Some(b), Some(y), Some(t)] => pick([b, y, t]).or(Some(y)),
             [_, y, t] => y.or(t),
         };
-        Some(lead.unwrap_or(b"\n").to_vec())
+        Some(lead.unwrap_or(b"\n"))
     }
 
-    /// One unit with its comments, without its separator.
-    fn unit(&self, rows: &[Row; 3], from: &Place, depth: usize) -> Option<Vec<u8>> {
+    /// Appends one unit with its comments, without its separator, to `out`.
+    fn write_unit(&self, rows: &[Row; 3], from: &Place, depth: usize, out: &mut Vec<u8>) -> Option<()> {
         if let Some(text) = self.pick(rows, from, |u| u.range.clone()) {
-            return Some(text.to_vec());
+            out.extend_from_slice(text);
+            return Some(());
         }
         let unit = |side: usize| from.0[side].map(|n| &rows[side].units[n]);
         let units = [unit(0)?, unit(1)?, unit(2)?];
         // The comments are one part, the thing itself is the other.
         let comments = [0, 1, 2].map(|side| self.p[side].text(&(units[side].range.start..units[side].node.start_byte())));
-        let mut out = pick(comments).map(Vec::from).or_else(|| by_lines(comments))?;
+        match pick(comments) {
+            Some(text) => out.extend_from_slice(text),
+            None => out.extend_from_slice(&by_lines(comments)?),
+        }
         let ranges = [0, 1, 2].map(|side| self.p[side].range(units[side].node));
         let texts = [0, 1, 2].map(|side| self.p[side].text(&ranges[side]));
         let opens = units[0].opens;
-        out.extend(match pick(texts) {
-            Some(text) => text.to_vec(),
-            None => self.node(units.map(|unit| unit.node), ranges, opens, depth + 1).or_else(|| if opens || self.disagree.get() { None } else { by_lines(texts) })?,
-        });
-        Some(out)
+        match pick(texts) {
+            Some(text) => out.extend_from_slice(text),
+            None => {
+                let saved = out.len();
+                if self.node(units.map(|unit| unit.node), ranges, opens, depth + 1, out).is_none() {
+                    out.truncate(saved);
+                    if opens || self.disagree.get() {
+                        return None;
+                    }
+                    out.extend_from_slice(&by_lines(texts)?);
+                }
+            }
+        }
+        Some(())
     }
 
     /// The last check, which doesn't rely on anything above: every line that someone wrote is there.
@@ -931,6 +970,9 @@ fn missed_what_all_got(versions: [&Parsed; 3], rows: &[Row; 3], order: &[Place])
     let named = |side: usize| rows[side].units.iter().filter(|unit| unit.node.is_named());
     let text = |side: usize, unit: &Unit| &versions[side].text[unit.range.clone()];
     [(1, 2), (2, 1)].into_iter().any(|(all, one): (usize, usize)| {
+        if !order.iter().filter_map(|from| from.only(one)).any(|n| rows[one].units[n].node.is_named()) {
+            return false;
+        }
         let now: HashSet<&[u8]> = named(all).map(|unit| text(all, unit)).collect();
         let kinds: HashSet<u16> = named(all).map(kind).collect();
         // How many there were of each kind, or none if one of them is as before.

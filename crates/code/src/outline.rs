@@ -387,7 +387,7 @@ impl<'t> Walk<'t, '_> {
         let cap = (!extends).then_some(MAX_SIGNATURE + 1);
         let signature = signature(p, node, body, head..end, kind, cap);
         let shown = if extends { signature.clone() } else { full.clone() };
-        let about = about(&p.str(start..comment.max(start))).or_else(|| docstring(p, body)).unwrap_or_default();
+        let about = if comment > start { about(&p.str(start..comment)) } else { None }.or_else(|| docstring(p, body)).unwrap_or_default();
         let bare_name = last(&name);
         let public = if cap.is_some() && signature.chars().nth(MAX_SIGNATURE).is_some() && !signature.contains(bare_name) {
             let before = find_subslice(&p.text[head..end], bare_name.as_bytes()).map_or(end, |off| head + off);
@@ -445,6 +445,9 @@ fn trim_ws_start(mut bytes: &[u8]) -> &[u8] {
                 break;
             }
         }
+        if bytes.first().is_none_or(|&b| b < 0x80) {
+            return bytes;
+        }
         let end = bytes.len().min(4);
         let trimmed = (1..=end).find_map(|len| {
             let c = std::str::from_utf8(&bytes[..len]).ok()?.chars().next()?;
@@ -466,6 +469,9 @@ fn trim_ws_end(mut bytes: &[u8]) -> &[u8] {
                 break;
             }
         }
+        if bytes.last().is_none_or(|&b| b < 0x80) {
+            return bytes;
+        }
         let start = bytes.len().saturating_sub(4);
         let trimmed = (start..bytes.len()).find_map(|i| {
             let c = std::str::from_utf8(&bytes[i..]).ok()?.chars().next()?;
@@ -482,27 +488,24 @@ fn trim_ws_end(mut bytes: &[u8]) -> &[u8] {
 /// of whitespace before `end` counts as the single space in `" end"`.
 fn strip_signature_suffixes(bytes: &[u8], flat: bool) -> &[u8] {
     let mut bytes = trim_ws_end(trim_ws_start(bytes));
-    loop {
-        if let Some(rest) = [b"=>".as_slice(), b"{", b"=", b":", b";", b",", b"->"].iter().find_map(|end| bytes.strip_suffix(*end)) {
-            bytes = trim_ws_end(rest);
-            continue;
-        }
-        if let Some(before_end) = bytes.strip_suffix(b"end") {
-            if flat {
-                let trimmed = trim_ws_end(before_end);
-                if trimmed.len() < before_end.len() && !trimmed.is_empty() {
-                    bytes = trimmed;
-                    continue;
+    while let Some(&last) = bytes.last() {
+        let rest = match last {
+            b'{' | b'=' | b':' | b';' | b',' => Some(&bytes[..bytes.len() - 1]),
+            b'>' => bytes.strip_suffix(b"=>").or_else(|| bytes.strip_suffix(b"->")),
+            b'd' => bytes.strip_suffix(b"end").and_then(|before_end| {
+                if flat {
+                    let trimmed = trim_ws_end(before_end);
+                    (trimmed.len() < before_end.len() && !trimmed.is_empty()).then_some(trimmed)
+                } else {
+                    before_end.strip_suffix(b" ").map(trim_ws_end).filter(|trimmed| !trimmed.is_empty())
                 }
-            } else if let Some(rest) = before_end.strip_suffix(b" ") {
-                let trimmed = trim_ws_end(rest);
-                if !trimmed.is_empty() {
-                    bytes = trimmed;
-                    continue;
-                }
-            }
+            }),
+            _ => None,
+        };
+        match rest {
+            Some(rest) => bytes = trim_ws_end(rest),
+            None => break,
         }
-        break;
     }
     bytes
 }
