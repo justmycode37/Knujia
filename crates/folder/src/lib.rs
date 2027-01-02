@@ -38,6 +38,8 @@ use watch::{Dirty, Watch};
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{FlockOperation, OFlags};
 use rustix::io::Errno;
+use std::cell::RefCell;
+use std::collections::hash_map::Entry as MapEntry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -158,11 +160,19 @@ impl Folder {
             index
         });
         let root = disk::open_root(&self.root).map_err(|e| no_directory(&self.root, e))?;
-        let mut locked = Locked { folder: self, waits: waits(&self.state, &own)?, taken: vec![], own: own.clone(), index, root, contents: BTreeMap::new(), unfit: BTreeSet::new(), sent: BTreeMap::new(), unsealed: BTreeSet::new(), opened: Blobs::new(), shut: BTreeSet::new(), kept: None, _lock: lock };
+        let mut locked = Locked { folder: self, waits: waits(&self.state, &own)?, taken: vec![], own: own.clone(), index, root, contents: BTreeMap::new(), read_cache: RefCell::default(), unfit: BTreeSet::new(), sent: BTreeMap::new(), unsealed: BTreeSet::new(), opened: Blobs::new(), shut: BTreeSet::new(), kept: None, _lock: lock };
         locked.index.refresh(own).map_err(|e| disk_error(&self.state, e))?;
         locked.repair()?;
         Ok(locked)
     }
+}
+
+/// Lazily built edit lookup and open parent directories for [`Locked::read`].
+#[derive(Default)]
+struct ReadCache {
+    /// Keyed by `index.place` so mutations through any method invalidate stale entries.
+    by_hash: Option<(Place, HashMap<Hash, ((Kind, Box<str>), Vec<(Kind, Box<str>)>)>)>,
+    way: disk::WayCache,
 }
 
 /// A folder that nobody else moves right now. People and agents still edit the files in it.
@@ -173,6 +183,7 @@ pub struct Locked<'a> {
     root: OwnedFd,
     /// What the last scan has read.
     contents: BTreeMap<Hash, Arc<[u8]>>,
+    read_cache: RefCell<ReadCache>,
     /// What it has left out.
     unfit: BTreeSet<String>,
     /// The files that it has sealed, and what they are now.
@@ -305,9 +316,16 @@ impl Locked<'_> {
         self.unsealed.contains(path)
     }
 
+    fn invalidate_read_cache(&mut self) {
+        let cache = self.read_cache.get_mut();
+        cache.by_hash = None;
+        cache.way.forget();
+    }
+
     /// For a hub that says it has heard something later from here.
     pub fn later(&mut self) {
         self.index.turn(&Dir::default());
+        self.invalidate_read_cache();
     }
 
     /// Finds the edits since the snapshot. When `touched` is given, drains whatever events have
@@ -374,6 +392,7 @@ impl Locked<'_> {
         self.index.ignored.append(&mut found.links);
         self.look_at_waits(&mut found, &private)?;
         self.index.learn(&found.change);
+        self.invalidate_read_cache();
         self.contents = found.contents.into_iter().collect();
         self.index.dirty = Dirty::default();
         // What can't be stored is looked at every time, so that it isn't forgotten.
@@ -487,7 +506,10 @@ impl Locked<'_> {
             self.write_sealed(&list)?;
         }
         edits.retain(|path, _| !self.unsealed.contains(path));
-        self.index.learn(&forget);
+        if !forget.is_empty() {
+            self.index.learn(&forget);
+            self.invalidate_read_cache();
+        }
         Ok(edits)
     }
 
@@ -579,6 +601,7 @@ impl Locked<'_> {
             self.write_sealed(&list)?;
         }
         self.index.learn(&forget);
+        self.invalidate_read_cache();
         Ok((to, have))
     }
 
@@ -588,14 +611,45 @@ impl Locked<'_> {
         if let Some(data) = self.contents.get(&hash) {
             return Ok(data.clone());
         }
-        let edits = self.index.edits();
-        let mut way = disk::Way::new(self.root.as_fd());
-        for (path, _) in edits.iter().filter(|(_, file)| file.is_some_and(|f| f.hash == hash)) {
-            if let Ok(Some((dir, name))) = way.to(path)
-                && let Ok(Some((file, data))) = disk::read(dir, name)
-                && file.hash == hash
-            {
-                return Ok(data.into());
+        let mut cache = self.read_cache.borrow_mut();
+        let ReadCache { by_hash, way } = &mut *cache;
+        let place = self.index.place;
+        let map = match by_hash {
+            Some((cached_place, map)) if *cached_place == place => &*map,
+            slot => {
+                way.forget();
+                let edits = self.index.edits();
+                let mut map: HashMap<Hash, ((Kind, Box<str>), Vec<(Kind, Box<str>)>)> = HashMap::with_capacity(edits.len());
+                for (path, file) in edits {
+                    if let Some(file) = file {
+                        let item = (file.kind, path.as_str().into());
+                        match map.entry(file.hash) {
+                            MapEntry::Vacant(entry) => { entry.insert((item, Vec::new())); }
+                            MapEntry::Occupied(mut entry) => entry.get_mut().1.push(item),
+                        }
+                    }
+                }
+                &slot.insert((place, map)).1
+            }
+        };
+        if let Some((first, rest)) = map.get(&hash) {
+            let root = self.root.as_fd();
+            for (kind, path) in std::iter::once(first).chain(rest) {
+                let reused = way.shares(path);
+                if let Ok(Some((dir, name))) = way.to(root, path)
+                    && let Ok(Some(data)) = disk::read_blob(dir, name, *kind, hash)
+                {
+                    return Ok(data.into());
+                }
+                // A cached parent directory may have been replaced; retry once from root.
+                if reused {
+                    way.forget();
+                    if let Ok(Some((dir, name))) = way.to(root, path)
+                        && let Ok(Some(data)) = disk::read_blob(dir, name, *kind, hash)
+                    {
+                        return Ok(data.into());
+                    }
+                }
             }
         }
         fail!("changed", "A file has changed since the last scan.")
@@ -603,14 +657,41 @@ impl Locked<'_> {
 
     /// Gives as many of these contents as are in here, one after the other, and takes them off the list.
     pub fn give(&self, wanted: &mut HashSet<Hash>, take: &mut dyn FnMut(Hash, Arc<[u8]>) -> Result<()>) -> Result<()> {
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        if !self.contents.is_empty() {
+            let cached: Vec<Hash> = if wanted.len() <= self.contents.len() {
+                wanted.iter().copied().filter(|hash| self.contents.contains_key(hash)).collect()
+            } else {
+                self.contents.keys().copied().filter(|hash| wanted.contains(hash)).collect()
+            };
+            for hash in cached {
+                if let Some(data) = self.contents.get(&hash) && wanted.remove(&hash) {
+                    take(hash, data.clone())?;
+                }
+            }
+            if wanted.is_empty() {
+                return Ok(());
+            }
+        }
         let mut paths = vec![];
         self.index.files().walk(&mut |path, entry| {
-            if entry.now.map(|now| now.file).is_some_and(|file| wanted.contains(&file.hash)) {
-                paths.push(path.to_string());
+            if let Some(file) = entry.now.map(|now| now.file) && wanted.contains(&file.hash) {
+                paths.push((path.to_string(), file.hash));
             }
         });
+        if paths.is_empty() {
+            return Ok(());
+        }
         let mut way = disk::Way::new(self.root.as_fd());
-        for path in paths {
+        for (path, expected) in paths {
+            if wanted.is_empty() {
+                break;
+            }
+            if !wanted.contains(&expected) {
+                continue;
+            }
             if let Ok(Some((dir, name))) = way.to(&path)
                 && let Ok(Some((file, data))) = disk::read(dir, name)
                 && wanted.remove(&file.hash)
@@ -625,6 +706,7 @@ impl Locked<'_> {
     /// list of what is needed, in order, and gives as much as it likes, but at least the first of
     /// it. The hub hasn't heard of the edits in `untold`, so they stay edits.
     pub fn put(&mut self, to: &Move, untold: &[String], content: &mut dyn FnMut(&[Hash]) -> Result<Blobs>) -> Result<Put> {
+        self.invalidate_read_cache();
         // A hub could be anybody's, and it must not write outside of the directory.
         to.files.keys().chain(to.left_out.keys()).try_for_each(|path| check_path(path))?;
         let unsealed = std::mem::take(&mut self.unsealed);
@@ -656,6 +738,7 @@ impl Locked<'_> {
             }
             private::add(&self.own, &unread.iter().map(|step| step.path.clone()).collect::<Vec<_>>()).map_err(|e| disk_error(&self.folder.state, e.into()))?;
             self.index.learn(&change);
+            self.invalidate_read_cache();
             left_out.extend(unread);
         }
         // Nobody has looked yet at what is there instead.
@@ -687,6 +770,7 @@ impl Locked<'_> {
             let Scan { edits, left_out } = self.scan(None)?;
             if !left_out.is_empty() {
                 // It would count as unchanged. Nobody needs it here, so it goes.
+                self.invalidate_read_cache();
                 left_out.iter().for_each(|(path, _)| force_away(&self.root, path));
                 continue;
             }
@@ -748,10 +832,12 @@ impl Locked<'_> {
         let untold: BTreeSet<&str> = untold.iter().chain(&self.unsealed).chain(self.waits.keys()).map(String::as_str).collect();
         self.index.files().walk(&mut |path, entry| change.set(path, Entry { base: entry.base.filter(|_| entry.is_hiding() || untold.contains(path) || stays(path)), ..*entry }));
         let place = Place::new(*objects::EMPTY_TREE, self.workspace());
+        self.invalidate_read_cache();
         self.index.commit(place, None, &change).map_err(|e| disk_error(&self.folder.state, e))
     }
 
     fn go(&mut self, place: Place, steps: Vec<Step>, left_out: &[Step], content: &mut dyn FnMut(&[Hash]) -> Result<Blobs>) -> Result<Put> {
+        self.invalidate_read_cache();
         let is_there = (place.tree, place.workspace) == (self.index.place.tree, self.index.place.workspace);
         if steps.is_empty() && left_out.is_empty() && is_there && self.index.edits().is_empty() {
             return Ok(Put::Done { kept: self.kept.take() });
@@ -764,10 +850,13 @@ impl Locked<'_> {
     }
 
     fn moving<T>(&mut self, run: impl FnOnce(&mut Mover) -> Result<T>) -> Result<T> {
+        self.invalidate_read_cache();
         let Folder { root: root_path, state, other, is_persons, sealing, .. } = self.folder;
-        put::open(&self.own).and_then(|(waiting, new)| run(&mut Mover {
+        let result = put::open(&self.own).and_then(|(waiting, new)| run(&mut Mover {
             index: &mut self.index, root: self.root.as_fd(), state, own: &self.own, other: other.as_deref(), is_persons: *is_persons, waits: &self.waits, seals: sealing.is_some(), shut: &self.shut, kept: &mut self.kept, waiting: waiting.as_fd(), new: new.as_fd(), made: vec![], hides: false, whole: None,
-        })).map_err(|e| disk_error(root_path, e))
+        })).map_err(|e| disk_error(root_path, e));
+        self.invalidate_read_cache();
+        result
     }
 }
 

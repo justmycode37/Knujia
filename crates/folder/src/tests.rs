@@ -2022,18 +2022,25 @@ fn locked_read_handles_duplicate_hashes_and_invalidation() {
     let unique = "unique content\n";
     let shared_hash = Hash::of(shared.as_bytes());
     let unique_hash = Hash::of(unique.as_bytes());
+    let empty_hash = Hash::of(b"");
+    let link_target = "../target";
+    let link_hash = Hash::of(link_target.as_bytes());
     w.write("a/sub/first.txt", shared);
     w.write("b/sub/second.txt", shared);
     w.write("a/sub/unique.txt", unique);
+    w.write("a/sub/empty.txt", "");
+    symlink(link_target, w.at("a/sub/link")).unwrap();
 
     let folder = w.folder();
     let mut locked = folder.lock(Duration::ZERO).unwrap();
-    assert_eq!(locked.scan(None).unwrap().edits.len(), 3);
+    assert_eq!(locked.scan(None).unwrap().edits.len(), 5);
     locked.contents.clear();
 
-    // Reading both hashes works from disk fallback.
+    // Reading regular files, empty files, and symlinks works from disk fallback.
     assert_eq!(&*locked.read(shared_hash).unwrap(), shared.as_bytes());
     assert_eq!(&*locked.read(unique_hash).unwrap(), unique.as_bytes());
+    assert_eq!(&*locked.read(empty_hash).unwrap(), b"");
+    assert_eq!(&*locked.read(link_hash).unwrap(), link_target.as_bytes());
 
     // Changing the first duplicate still finds the hash in the second file.
     w.write("a/sub/first.txt", "modified first\n");

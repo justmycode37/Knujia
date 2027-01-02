@@ -268,6 +268,68 @@ pub fn read(at: BorrowedFd, name: &str) -> Io<Option<(FileRef, Vec<u8>)>> {
     Ok(Some((FileRef { kind, hash: Hash::of(&data) }, data)))
 }
 
+/// Reads a file or link only if its content matches `expected`, skipping `stat` and extra EOF reads.
+pub fn read_blob(at: BorrowedFd, name: &str, kind: Kind, expected: Hash) -> Io<Option<Vec<u8>>> {
+    if kind == Kind::Link {
+        match rustix::fs::readlinkat(at, name, vec![]) {
+            Ok(target) => {
+                let data = target.into_bytes();
+                return Ok((Hash::of(&data) == expected).then_some(data));
+            }
+            Err(Errno::NOENT) => return Ok(None),
+            Err(Errno::INVAL) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    // Without NONBLOCK this would wait forever if a pipe had taken the file's place.
+    let file = match rustix::fs::openat(at, name, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()) {
+        Err(Errno::NOENT) => return Ok(None),
+        Err(Errno::LOOP) => {
+            return match rustix::fs::readlinkat(at, name, vec![]) {
+                Ok(target) => {
+                    let data = target.into_bytes();
+                    Ok((Hash::of(&data) == expected).then_some(data))
+                }
+                Err(Errno::NOENT | Errno::INVAL) => Ok(None),
+                Err(e) => Err(e),
+            };
+        }
+        file => file?,
+    };
+    let meta = rustix::fs::fstat(&file)?;
+    if FileType::from_raw_mode(meta.st_mode as _) != FileType::RegularFile {
+        return Ok(None);
+    }
+    let Ok(size) = u64::try_from(meta.st_size) else { return Ok(None) };
+    if size > MAX_FILE {
+        return Err(Errno::FBIG);
+    }
+    let mut data = vec![0u8; size as usize];
+    let mut file = File::from(file);
+    let mut read = 0;
+    while read < data.len() {
+        match file.read(&mut data[read..]) {
+            Ok(0) => {
+                data.truncate(read);
+                return Ok((Hash::of(&data) == expected).then_some(data));
+            }
+            Ok(n) => read += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(Errno::from_io_error(&e).unwrap_or(Errno::IO)),
+        }
+    }
+    if Hash::of(&data) == expected {
+        return Ok(Some(data));
+    }
+    // The file may have grown since `fstat`; read the rest up to `MAX_FILE`.
+    let mut rest = file.take(MAX_FILE + 1 - read as u64);
+    rest.read_to_end(&mut data).map_err(|e| Errno::from_io_error(&e).unwrap_or(Errno::IO))?;
+    if data.len() as u64 > MAX_FILE {
+        return Err(Errno::FBIG);
+    }
+    Ok((Hash::of(&data) == expected).then_some(data))
+}
+
 /// Makes a new file. Its time of change is one that no other write can have, not even in the same
 /// moment, so an edit right after this never goes unnoticed. Says how the file looks now, but not
 /// for links.
@@ -452,20 +514,7 @@ impl<'a> Way<'a> {
     /// The directory that a path lies in, and its name there. `None` if there is no such directory.
     /// No path leads up again, whoever it is from.
     pub fn to<'p>(&mut self, path: &'p str) -> Io<Option<(BorrowedFd<'_>, &'p str)>> {
-        if path.split('/').any(|part| matches!(part, "." | "..")) {
-            return Ok(None);
-        }
-        let (above, name) = path.rsplit_once('/').unwrap_or(("", path));
-        let parts = || above.split('/').filter(|part| !part.is_empty());
-        let same = self.open.iter().zip(parts()).take_while(|((open, _), part)| open == part).count();
-        self.open.truncate(same);
-        for part in parts().skip(same) {
-            // Asking first, because "src" would open "Src" on a Mac.
-            let Some((What::Dir, _)) = stat(self.last(), part)? else { return Ok(None) };
-            let Some(dir) = open_dir(self.last(), part)? else { return Ok(None) };
-            self.open.push((part.to_string(), dir));
-        }
-        Ok(Some((self.last(), name)))
+        way_to(self.root, &mut self.open, path)
     }
 
     /// Makes the directories that a path lies in.
@@ -480,12 +529,47 @@ impl<'a> Way<'a> {
         Ok(())
     }
 
-    fn last(&self) -> BorrowedFd<'_> {
-        self.open.last().map_or(self.root, |(_, dir)| dir.as_fd())
-    }
-
     /// Something on the way was moved.
     pub fn forget(&mut self) {
         self.open.clear();
     }
+}
+
+/// Open directories kept across calls without holding a reference to the root.
+#[derive(Default)]
+pub struct WayCache {
+    open: Vec<(String, OwnedFd)>,
+}
+
+impl WayCache {
+    pub fn to<'a, 'p>(&'a mut self, root: BorrowedFd<'a>, path: &'p str) -> Io<Option<(BorrowedFd<'a>, &'p str)>> {
+        way_to(root, &mut self.open, path)
+    }
+
+    /// Whether `path` shares at least the first cached directory.
+    pub fn shares(&self, path: &str) -> bool {
+        self.open.first().is_some_and(|(first, _)| path.strip_prefix(first.as_str()).is_some_and(|rest| rest.starts_with('/')))
+    }
+
+    pub fn forget(&mut self) {
+        self.open.clear();
+    }
+}
+
+fn way_to<'a, 'p>(root: BorrowedFd<'a>, open: &'a mut Vec<(String, OwnedFd)>, path: &'p str) -> Io<Option<(BorrowedFd<'a>, &'p str)>> {
+    if path.split('/').any(|part| matches!(part, "." | "..")) {
+        return Ok(None);
+    }
+    let (above, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let parts = || above.split('/').filter(|part| !part.is_empty());
+    let same = open.iter().zip(parts()).take_while(|((open, _), part)| open == part).count();
+    open.truncate(same);
+    for part in parts().skip(same) {
+        let last = open.last().map_or(root, |(_, dir)| dir.as_fd());
+        // Asking first, because "src" would open "Src" on a Mac.
+        let Some((What::Dir, _)) = stat(last, part)? else { return Ok(None) };
+        let Some(dir) = open_dir(last, part)? else { return Ok(None) };
+        open.push((part.to_string(), dir));
+    }
+    Ok(Some((open.last().map_or(root, |(_, dir)| dir.as_fd()), name)))
 }
