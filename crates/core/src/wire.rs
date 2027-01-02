@@ -6,8 +6,8 @@
 use crate::ids::{ChangeId, WorkspaceId};
 use crate::objects::{EMPTY_TREE, Edits, FileRef, MAX_FILE};
 use crate::{Error, Hash, Result, err, fail};
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::de::{DeserializeOwned, DeserializeSeed, EnumAccess, IgnoredAny, MapAccess, VariantAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read as IoRead;
@@ -188,22 +188,82 @@ pub struct Version {
     pub of: String,
 }
 
-pub fn pack(head: &impl Serialize, blobs: &[(Hash, Arc<[u8]>)]) -> Result<Vec<u8>> {
-    #[derive(Serialize)]
-    struct Head<'a, T> {
-        #[serde(flatten)]
-        head: &'a T,
-        #[serde(skip_serializing_if = "Vec::is_empty")]
-        blobs: Vec<(Hash, usize)>,
+fn decimal_len(mut n: usize) -> usize {
+    let mut len = 1;
+    while n >= 10 {
+        n /= 10;
+        len += 1;
     }
-    let json = serde_json::to_vec(&Head { head, blobs: blobs.iter().map(|(hash, data)| (*hash, data.len())).collect() })?;
+    len
+}
+
+fn format_usize(mut n: usize, buf: &mut [u8; 20]) -> &[u8] {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    &buf[i..]
+}
+
+pub fn pack(head: &impl Serialize, blobs: &[(Hash, Arc<[u8]>)]) -> Result<Vec<u8>> {
     if blobs.is_empty() {
+        let json = serde_json::to_vec(head)?;
+        if json.first() != Some(&b'{') || json.last() != Some(&b'}') {
+            fail!("bad_input", "A message head must be a JSON object.");
+        }
         return Ok(json);
     }
-    let mut out = Vec::with_capacity(4 + json.len() + blobs.iter().map(|(_, data)| data.len()).sum::<usize>());
-    out.extend_from_slice(&u32::try_from(json.len())?.to_be_bytes());
-    out.extend_from_slice(&json);
-    blobs.iter().for_each(|(_, data)| out.extend_from_slice(data));
+    let mut body_bytes = 0usize;
+    let mut blobs_json_bytes = 12usize;
+    for (_, data) in blobs {
+        body_bytes = body_bytes.checked_add(data.len()).ok_or_else(|| err!("too_large", "The message is too large."))?;
+        blobs_json_bytes = blobs_json_bytes.saturating_add(70 + decimal_len(data.len()));
+    }
+    let mut out = Vec::with_capacity(
+        body_bytes
+            .saturating_add(blobs_json_bytes)
+            .saturating_add(blobs.len().saturating_mul(128))
+            .saturating_add(260),
+    );
+    out.extend_from_slice(&[0u8; 4]);
+    serde_json::to_writer(&mut out, head)?;
+    if out.get(4) != Some(&b'{') || out.last() != Some(&b'}') {
+        fail!("bad_input", "A message head must be a JSON object.");
+    }
+    out.pop();
+    out.reserve_exact(blobs_json_bytes.saturating_add(body_bytes));
+    if out.len() > 5 {
+        out.extend_from_slice(br#","blobs":["#);
+    } else {
+        out.extend_from_slice(br#""blobs":["#);
+    }
+    let mut entry = [0u8; 90];
+    entry[0] = b',';
+    entry[1] = b'[';
+    entry[2] = b'"';
+    entry[67] = b'"';
+    entry[68] = b',';
+    let mut digits = [0u8; 20];
+    for (i, (hash, data)) in blobs.iter().enumerate() {
+        entry[3..67].copy_from_slice(&hash.to_hex());
+        let len_bytes = format_usize(data.len(), &mut digits);
+        let end = 69 + len_bytes.len();
+        entry[69..end].copy_from_slice(len_bytes);
+        entry[end] = b']';
+        let start = usize::from(i == 0);
+        out.extend_from_slice(&entry[start..=end]);
+    }
+    out.extend_from_slice(b"]}");
+    let json_len = out.len() - 4;
+    out[..4].copy_from_slice(&u32::try_from(json_len)?.to_be_bytes());
+    for (_, data) in blobs {
+        out.extend_from_slice(data);
+    }
     Ok(out)
 }
 
@@ -216,6 +276,244 @@ fn invalid(error: serde_json::Error) -> Error {
     err!("bad_input", "The input is not valid: {error}.")
 }
 
+type SliceDeserializer<'de> = serde_json::Deserializer<serde_json::de::SliceRead<'de>>;
+
+/// Top-level JSON key borrowed from the slice when unescaped so stripping `"blobs"` never allocates.
+enum Key<'de> {
+    Borrowed(&'de str),
+    Owned(String),
+}
+
+impl Key<'_> {
+    fn as_str(&self) -> &str {
+        match self {
+            Key::Borrowed(s) => s,
+            Key::Owned(s) => s,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Key<'de> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct KeyVisitor;
+        impl<'de> Visitor<'de> for KeyVisitor {
+            type Value = Key<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a field name")
+            }
+            fn visit_borrowed_str<E: serde::de::Error>(self, v: &'de str) -> std::result::Result<Key<'de>, E> {
+                Ok(Key::Borrowed(v))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Key<'de>, E> {
+                Ok(Key::Owned(v.to_owned()))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> std::result::Result<Key<'de>, E> {
+                Ok(Key::Owned(v))
+            }
+        }
+        d.deserialize_str(KeyVisitor)
+    }
+}
+
+struct StripBlobsMap<'a, A> {
+    map: A,
+    blobs: &'a mut Option<Vec<(Hash, usize)>>,
+}
+
+impl<'de, A: MapAccess<'de>> MapAccess<'de> for StripBlobsMap<'_, A> {
+    type Error = A::Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> std::result::Result<Option<K::Value>, Self::Error> {
+        loop {
+            let Some(key) = self.map.next_key::<Key<'de>>()? else {
+                return Ok(None);
+            };
+            if key.as_str() == "blobs" {
+                *self.blobs = Some(self.map.next_value()?);
+                continue;
+            }
+            return match key {
+                Key::Borrowed(s) => seed.deserialize(serde::de::value::BorrowedStrDeserializer::new(s)).map(Some),
+                Key::Owned(s) => seed.deserialize(serde::de::value::StringDeserializer::new(s)).map(Some),
+            };
+        }
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> std::result::Result<V::Value, Self::Error> {
+        self.map.next_value_seed(seed)
+    }
+}
+
+struct StripBlobsVisitor<'a, V> {
+    visitor: V,
+    blobs: &'a mut Option<Vec<(Hash, usize)>>,
+}
+
+impl<'de, V: Visitor<'de>> Visitor<'de> for StripBlobsVisitor<'_, V> {
+    type Value = V::Value;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        self.visitor.expecting(f)
+    }
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<V::Value, A::Error> {
+        self.visitor.visit_map(StripBlobsMap { map, blobs: self.blobs })
+    }
+}
+
+struct IgnoreHeadVisitor<'a> {
+    blobs: &'a mut Option<Vec<(Hash, usize)>>,
+}
+
+impl<'de> Visitor<'de> for IgnoreHeadVisitor<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a JSON object")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<(), A::Error> {
+        let mut map = StripBlobsMap { map, blobs: self.blobs };
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(())
+    }
+}
+
+struct EnumHeadVisitor<'a, V> {
+    visitor: V,
+    blobs: &'a mut Option<Vec<(Hash, usize)>>,
+}
+
+impl<'de, V: Visitor<'de>> Visitor<'de> for EnumHeadVisitor<'_, V> {
+    type Value = V::Value;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        self.visitor.expecting(f)
+    }
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<V::Value, A::Error> {
+        self.visitor.visit_enum(HeadEnumAccess { map: StripBlobsMap { map, blobs: self.blobs } })
+    }
+}
+
+struct HeadEnumAccess<'a, A> {
+    map: StripBlobsMap<'a, A>,
+}
+
+impl<'de, 'a, A: MapAccess<'de>> EnumAccess<'de> for HeadEnumAccess<'a, A> {
+    type Error = A::Error;
+    type Variant = HeadVariantAccess<'a, A>;
+
+    fn variant_seed<V: DeserializeSeed<'de>>(mut self, seed: V) -> std::result::Result<(V::Value, Self::Variant), Self::Error> {
+        let Some(variant) = self.map.next_key_seed(seed)? else {
+            return Err(serde::de::Error::custom("expected enum variant"));
+        };
+        Ok((variant, HeadVariantAccess { map: self.map }))
+    }
+}
+
+struct HeadVariantAccess<'a, A> {
+    map: StripBlobsMap<'a, A>,
+}
+
+impl<'de, A: MapAccess<'de>> HeadVariantAccess<'_, A> {
+    fn drain(&mut self) -> std::result::Result<(), A::Error> {
+        if self.map.next_key::<IgnoredAny>()?.is_some() {
+            return Err(serde::de::Error::custom("expected a single enum variant"));
+        }
+        Ok(())
+    }
+}
+
+impl<'de, A: MapAccess<'de>> VariantAccess<'de> for HeadVariantAccess<'_, A> {
+    type Error = A::Error;
+
+    fn unit_variant(mut self) -> std::result::Result<(), Self::Error> {
+        let () = self.map.next_value()?;
+        self.drain()
+    }
+
+    fn newtype_variant_seed<T: DeserializeSeed<'de>>(mut self, seed: T) -> std::result::Result<T::Value, Self::Error> {
+        let value = self.map.next_value_seed(seed)?;
+        self.drain()?;
+        Ok(value)
+    }
+
+    fn tuple_variant<V: Visitor<'de>>(mut self, len: usize, visitor: V) -> std::result::Result<V::Value, Self::Error> {
+        struct Seed<V>(usize, V);
+        impl<'de, V: Visitor<'de>> DeserializeSeed<'de> for Seed<V> {
+            type Value = V::Value;
+            fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<V::Value, D::Error> {
+                d.deserialize_tuple(self.0, self.1)
+            }
+        }
+        let value = self.map.next_value_seed(Seed(len, visitor))?;
+        self.drain()?;
+        Ok(value)
+    }
+
+    fn struct_variant<V: Visitor<'de>>(mut self, fields: &'static [&'static str], visitor: V) -> std::result::Result<V::Value, Self::Error> {
+        struct Seed<V>(&'static [&'static str], V);
+        impl<'de, V: Visitor<'de>> DeserializeSeed<'de> for Seed<V> {
+            type Value = V::Value;
+            fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<V::Value, D::Error> {
+                d.deserialize_struct("", self.0, self.1)
+            }
+        }
+        let value = self.map.next_value_seed(Seed(fields, visitor))?;
+        self.drain()?;
+        Ok(value)
+    }
+}
+
+/// Streams a framed JSON header directly into `T` while extracting top-level `"blobs"` without a DOM.
+struct HeadDeserializer<'a, 'de> {
+    de: &'a mut SliceDeserializer<'de>,
+    blobs: &'a mut Option<Vec<(Hash, usize)>>,
+}
+
+impl<'de> Deserializer<'de> for HeadDeserializer<'_, 'de> {
+    type Error = serde_json::Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> std::result::Result<V::Value, Self::Error> {
+        self.de.deserialize_map(StripBlobsVisitor { visitor, blobs: self.blobs })
+    }
+
+    fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> std::result::Result<V::Value, Self::Error> {
+        self.deserialize_any(visitor)
+    }
+
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _fields: &'static [&'static str],
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        self.deserialize_any(visitor)
+    }
+
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> std::result::Result<V::Value, Self::Error> {
+        self.de.deserialize_map(IgnoreHeadVisitor { blobs: self.blobs })?;
+        visitor.visit_unit()
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> std::result::Result<V::Value, Self::Error> {
+        visitor.visit_some(self)
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(self, _name: &'static str, visitor: V) -> std::result::Result<V::Value, Self::Error> {
+        visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _variants: &'static [&'static str],
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        self.de.deserialize_map(EnumHeadVisitor { visitor, blobs: self.blobs })
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf unit unit_struct seq tuple tuple_struct identifier
+    }
+}
+
 /// Reads a message. Every content is checked against its hash.
 pub fn unpack<T: DeserializeOwned>(message: &[u8]) -> Result<(T, Blobs)> {
     let broken = || err!("bad_input", "The message arrived damaged.");
@@ -224,10 +522,18 @@ pub fn unpack<T: DeserializeOwned>(message: &[u8]) -> Result<(T, Blobs)> {
     }
     let (length, rest) = message.split_first_chunk::<4>().ok_or_else(broken)?;
     let (json, mut rest) = rest.split_at_checked(u32::from_be_bytes(*length) as usize).ok_or_else(broken)?;
-    let mut head: Value = read(json)?;
-    let list = head.as_object_mut().and_then(|map| map.remove("blobs")).unwrap_or_default();
-    let mut blobs = Blobs::new();
-    for (hash, size) in serde_json::from_value::<Vec<(Hash, usize)>>(list).map_err(invalid)? {
+    if json.is_empty() {
+        fail!("bad_input", "The input is not valid: missing blobs.");
+    }
+    let mut de = serde_json::Deserializer::from_slice(json);
+    let mut list: Option<Vec<(Hash, usize)>> = None;
+    let head = T::deserialize(HeadDeserializer { de: &mut de, blobs: &mut list }).map_err(invalid)?;
+    de.end().map_err(invalid)?;
+    let Some(list) = list else {
+        fail!("bad_input", "The input is not valid: missing blobs.");
+    };
+    let mut blobs = Blobs::with_capacity(list.len());
+    for (hash, size) in list {
         let (data, after) = rest.split_at_checked(size).ok_or_else(broken)?;
         if Hash::of(data) != hash {
             fail!("damaged", "A file arrived damaged.");
@@ -235,7 +541,7 @@ pub fn unpack<T: DeserializeOwned>(message: &[u8]) -> Result<(T, Blobs)> {
         blobs.insert(hash, data.into());
         rest = after;
     }
-    Ok((serde_json::from_value(head).map_err(invalid)?, blobs))
+    Ok((head, blobs))
 }
 
 /// Where each content lies inside a packed message, as `(hash, offset, size)`, without reading the
@@ -600,6 +906,13 @@ mod tests {
         assert_eq!(unpack::<External>(&packed_ext2).unwrap().0, ext2);
         let blobs_first_ext = frame(format!(r#"{{"blobs":[["{h2}",3]],"Two":"hello"}}"#).as_bytes(), &d2);
         assert_eq!(unpack::<External>(&blobs_first_ext).unwrap().0, ext2);
+        // Non-object target types fail cleanly on valid framed messages.
+        assert!(unpack::<u64>(&empty_framed).unwrap_err().is("bad_input"));
+        assert!(unpack::<Vec<i32>>(&empty_framed).unwrap_err().is("bad_input"));
+        assert!(unpack::<()>(&empty_framed).unwrap_err().is("bad_input"));
+        // Externally-tagged enum with two non-blobs keys fails cleanly.
+        let two_variants = frame(format!(r#"{{"Two":"a","One":{{"x":1}},"blobs":[["{h2}",3]]}}"#).as_bytes(), &d2);
+        assert!(unpack::<External>(&two_variants).unwrap_err().is("bad_input"));
 
         // `blob_offsets` parity with `unpack` on duplicate hash entries and large headers.
         let dup_blobs = vec![(h1, d1.clone()), (h2, d2.clone()), (h1, d1.clone())];
