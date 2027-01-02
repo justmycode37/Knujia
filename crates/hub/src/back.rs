@@ -5,6 +5,7 @@
 
 use crate::landing::{self, Words};
 use crate::hub::Answer;
+use crate::open::Memory;
 use crate::people::Place;
 use crate::project::{Project, Tx, View};
 use crate::rows::*;
@@ -19,6 +20,7 @@ use knujia_core::time::Millis;
 use knujia_core::wire::{Blobs, Desk, On, pack, unpack};
 use knujia_core::{Error, Hash, Result, err, fail};
 use parking_lot::Mutex;
+use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -26,8 +28,8 @@ use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, LazyLock, Weak};
 
 /// What travels with one answer, and how many changes. Of a larger one the largest contents stay here, and whoever
 /// brings it back finds them in their directories.
@@ -61,6 +63,16 @@ struct Note {
 
 /// Maximum number of hub directories kept in the stat-validated seal key cache.
 const KEY_CACHE_CAP: usize = 64;
+/// Maximum number of project schema SQL entries kept in memory.
+const ROW_SQL_CACHE_CAP: usize = 64;
+/// Maximum number of sealed full receipts kept in memory.
+const RECEIPT_CACHE_CAP: usize = 64;
+/// Maximum total sealed bytes held across all cached receipts.
+const RECEIPT_CACHE_MAX_BYTES: usize = 16 << 20;
+/// Single receipts larger than this bypass the cache so one huge commit doesn't evict everything.
+const RECEIPT_CACHE_MAX_ENTRY_BYTES: usize = 4 << 20;
+
+const RECEIPT_TABLES: [&str; 4] = ["changes", "submissions", "workspaces", "tasks"];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct SealStamp {
@@ -225,11 +237,12 @@ pub fn tree_with(view: &View, on: &Change, taken: &[i64]) -> Result<Hash> {
     Ok(last.flatten().unwrap_or(on.tree))
 }
 
-/// The newest of these that is on trunk.
-fn newest(view: &View, of: &[On]) -> Result<Option<On>> {
+/// The newest of these that is on trunk, together with its snapshot tree.
+fn newest_with_tree(view: &View, of: &[On]) -> Result<Option<(On, Hash)>> {
+    let trunk_tree = |on: On| view.value::<Hash>("SELECT tree FROM changes WHERE id = ?1 AND hash = ?2", (on.0, on.1));
     match of {
         [] => return Ok(None),
-        [one] => return Ok(is_on_trunk(view, *one)?.then_some(*one)),
+        [one] => return Ok(trunk_tree(*one)?.map(|tree| (*one, tree))),
         _ => {}
     }
     if of.windows(2).all(|pair| pair[0] >= pair[1]) {
@@ -239,8 +252,8 @@ fn newest(view: &View, of: &[On]) -> Result<Option<On>> {
                 continue;
             }
             prev = Some(on);
-            if is_on_trunk(view, on)? {
-                return Ok(Some(on));
+            if let Some(tree) = trunk_tree(on)? {
+                return Ok(Some((on, tree)));
             }
         }
         return Ok(None);
@@ -249,59 +262,481 @@ fn newest(view: &View, of: &[On]) -> Result<Option<On>> {
     sorted.sort_unstable_by(|a, b| b.cmp(a));
     sorted.dedup();
     for on in sorted {
-        if is_on_trunk(view, on)? {
-            return Ok(Some(on));
+        if let Some(tree) = trunk_tree(on)? {
+            return Ok(Some((on, tree)));
         }
     }
     Ok(None)
+}
+
+/// The newest of these that is on trunk.
+#[cfg(test)]
+fn newest(view: &View, of: &[On]) -> Result<Option<On>> {
+    Ok(newest_with_tree(view, of)?.map(|(on, _)| on))
+}
+
+struct RowSqlEntry {
+    /// Pins the `Memory` allocation address until evicted or pruned, preventing ABA pointer reuse.
+    guard: Weak<Memory>,
+    sql: Arc<str>,
+    tick: u64,
+}
+
+#[derive(Default)]
+struct RowSqlCache {
+    tick: u64,
+    entries: HashMap<(usize, i64), RowSqlEntry>,
+}
+
+static ROW_SQL_CACHE: LazyLock<Mutex<RowSqlCache>> = LazyLock::new(|| Mutex::new(RowSqlCache::default()));
+
+struct CachedReceipt {
+    blobs_total_bytes: u64,
+    sealed: Arc<[u8]>,
+    sealed_hash: Option<Hash>,
+    tick: u64,
+}
+
+#[derive(Default)]
+struct ReceiptCache {
+    tick: u64,
+    total_bytes: usize,
+    entries: HashMap<Hash, CachedReceipt>,
+}
+
+static RECEIPT_CACHE: LazyLock<Mutex<ReceiptCache>> = LazyLock::new(|| Mutex::new(ReceiptCache::default()));
+
+fn receipt_cache_get(key: Hash, size: u64, room: u64, need_hash: bool) -> Option<(u64, Arc<[u8]>, Hash)> {
+    let (blobs_total_bytes, sealed, cached_hash) = {
+        let mut cache = RECEIPT_CACHE.lock();
+        let tick = cache.tick.wrapping_add(1);
+        let entry = cache.entries.get_mut(&key)?;
+        if size.checked_add(entry.blobs_total_bytes).is_none_or(|next| next > room) {
+            return None;
+        }
+        entry.tick = tick;
+        let out = (entry.blobs_total_bytes, entry.sealed.clone(), entry.sealed_hash);
+        cache.tick = tick;
+        out
+    };
+    let hash = match (need_hash, cached_hash) {
+        (_, Some(h)) => h,
+        (false, None) => Hash([0; 32]),
+        (true, None) => {
+            let h = Hash::of(&sealed);
+            if let Some(entry) = RECEIPT_CACHE.lock().entries.get_mut(&key) {
+                entry.sealed_hash = Some(h);
+            }
+            h
+        }
+    };
+    Some((blobs_total_bytes, sealed, hash))
+}
+
+fn receipt_cache_put(key: Hash, blobs_total_bytes: u64, sealed: Arc<[u8]>, sealed_hash: Option<Hash>) {
+    let bytes = sealed.len();
+    if bytes > RECEIPT_CACHE_MAX_ENTRY_BYTES {
+        return;
+    }
+    let mut cache = RECEIPT_CACHE.lock();
+    if let Some(old) = cache.entries.remove(&key) {
+        cache.total_bytes = cache.total_bytes.saturating_sub(old.sealed.len());
+    }
+    while cache.entries.len() >= RECEIPT_CACHE_CAP || cache.total_bytes.saturating_add(bytes) > RECEIPT_CACHE_MAX_BYTES {
+        let Some(oldest) = cache.entries.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| *k) else { break };
+        if let Some(removed) = cache.entries.remove(&oldest) {
+            cache.total_bytes = cache.total_bytes.saturating_sub(removed.sealed.len());
+        }
+    }
+    cache.tick = cache.tick.wrapping_add(1);
+    let tick = cache.tick;
+    cache.total_bytes += bytes;
+    cache.entries.insert(key, CachedReceipt { blobs_total_bytes, sealed, sealed_hash, tick });
+}
+
+fn table_json_expr(view: &View, table: &str, alias: &str) -> Result<String> {
+    let all: Vec<String> = columns(view, table)?
+        .into_iter()
+        .map(|(name, is_blob)| {
+            if is_blob {
+                format!("'{name}', hex({alias}.\"{name}\")")
+            } else {
+                format!("'{name}', {alias}.\"{name}\"")
+            }
+        })
+        .collect();
+    Ok(format!("json_object({})", all.join(", ")))
+}
+
+/// Returns the cached 4-table `json_object` join SQL for this project's current SQLite schema version.
+fn receipt_rows_sql(view: &View) -> Result<Arc<str>> {
+    let schema_version: i64 = view.value("PRAGMA schema_version", ())?.unwrap_or(0);
+    let key = (Arc::as_ptr(&view.project.memory) as usize, schema_version);
+    {
+        let mut cache = ROW_SQL_CACHE.lock();
+        let tick = cache.tick.wrapping_add(1);
+        if let Some(entry) = cache.entries.get_mut(&key) {
+            entry.tick = tick;
+            let sql = entry.sql.clone();
+            cache.tick = tick;
+            return Ok(sql);
+        }
+    }
+    let c_json = table_json_expr(view, "changes", "c")?;
+    let s_json = table_json_expr(view, "submissions", "s")?;
+    let w_json = table_json_expr(view, "workspaces", "w")?;
+    let t_json = table_json_expr(view, "tasks", "t")?;
+    let sql: Arc<str> = format!(
+        "SELECT c.id, s.id, s.undoes, {c_json}, \
+         CASE WHEN s.id IS NOT NULL THEN {s_json} END, \
+         CASE WHEN w.id IS NOT NULL THEN {w_json} END, \
+         CASE WHEN t.id IS NOT NULL THEN {t_json} END \
+         FROM changes c \
+         LEFT JOIN submissions s ON s.id = c.submission \
+         LEFT JOIN workspaces w ON w.id = s.workspace \
+         LEFT JOIN tasks t ON t.id = c.task \
+         WHERE c.id BETWEEN ?1 AND ?2 \
+         ORDER BY c.id DESC"
+    )
+    .into();
+    let mut cache = ROW_SQL_CACHE.lock();
+    cache.entries.retain(|_, entry| entry.guard.strong_count() > 0);
+    if !cache.entries.contains_key(&key)
+        && cache.entries.len() >= ROW_SQL_CACHE_CAP
+        && let Some(oldest) = cache.entries.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| *k)
+    {
+        cache.entries.remove(&oldest);
+    }
+    cache.tick = cache.tick.wrapping_add(1);
+    let tick = cache.tick;
+    cache.entries.insert(key, RowSqlEntry { guard: Arc::downgrade(&view.project.memory), sql: sql.clone(), tick });
+    Ok(sql)
+}
+
+struct ChangeMeta {
+    id: ChangeId,
+    hash: Hash,
+    tree: Hash,
+    at: Millis,
+    submission: Option<SubmissionId>,
+}
+
+impl TryFrom<&rusqlite::Row<'_>> for ChangeMeta {
+    type Error = rusqlite::Error;
+    fn try_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self { id: row.get(0)?, hash: row.get(1)?, tree: row.get(2)?, at: row.get(3)?, submission: row.get(4)? })
+    }
+}
+
+struct JoinedRows {
+    change_id: ChangeId,
+    sub_id: Option<SubmissionId>,
+    undoes: Option<ChangeId>,
+    raw: [Option<String>; 4],
+}
+
+impl TryFrom<&rusqlite::Row<'_>> for JoinedRows {
+    type Error = rusqlite::Error;
+    fn try_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            change_id: row.get(0)?,
+            sub_id: row.get(1)?,
+            undoes: row.get(2)?,
+            raw: [row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?],
+        })
+    }
+}
+
+struct ReceiptPlan {
+    on: On,
+    tree: Hash,
+    before: On,
+    before_tree: Hash,
+    sub_id: SubmissionId,
+}
+
+struct ForgottenState {
+    last: Millis,
+    sig: Hash,
+    hashes: HashSet<Hash>,
+}
+
+/// Reads the `forgotten` table once to get `last`, the exact set of forgotten hashes, and a content
+/// fingerprint so any change (including same-timestamp forks or older replays) invalidates cached receipts.
+fn forgotten_state(view: &View) -> Result<ForgottenState> {
+    let rows: Vec<(Hash, String, String, Millis)> =
+        view.rows("SELECT hash, path, by, at FROM forgotten ORDER BY hash, path", ())?;
+    if rows.is_empty() {
+        return Ok(ForgottenState { last: 0, sig: Hash([0; 32]), hashes: HashSet::new() });
+    }
+    let mut last = i64::MIN;
+    let mut hashes = HashSet::with_capacity(rows.len());
+    let mut sha = Context::new(&SHA256);
+    sha.update(&(rows.len() as u64).to_le_bytes());
+    for (hash, path, by, at) in &rows {
+        last = last.max(*at);
+        hashes.insert(*hash);
+        sha.update(&hash.0);
+        sha.update(&(path.len() as u64).to_le_bytes());
+        sha.update(path.as_bytes());
+        sha.update(&(by.len() as u64).to_le_bytes());
+        sha.update(by.as_bytes());
+        sha.update(&at.to_le_bytes());
+    }
+    let digest = sha.finish();
+    let mut sig = [0u8; 32];
+    sig.copy_from_slice(digest.as_ref());
+    Ok(ForgottenState { last, sig: Hash(sig), hashes })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn receipt_cache_key(
+    seal_key: &[u8; 32],
+    project_hash: Hash,
+    on: On,
+    tree: Hash,
+    before: On,
+    before_tree: Hash,
+    forgotten_sig: Hash,
+    undoes: Option<On>,
+    raw_rows: &[Option<String>; 4],
+) -> Hash {
+    let mut sha = Context::new(&SHA256);
+    sha.update(seal_key);
+    sha.update(&project_hash.0);
+    sha.update(&on.0.0.to_le_bytes());
+    sha.update(&on.1.0);
+    sha.update(&tree.0);
+    sha.update(&before.0.0.to_le_bytes());
+    sha.update(&before.1.0);
+    sha.update(&before_tree.0);
+    sha.update(&forgotten_sig.0);
+    match undoes {
+        None => sha.update(&[0]),
+        Some((uid, uhash)) => {
+            sha.update(&[1]);
+            sha.update(&uid.0.to_le_bytes());
+            sha.update(&uhash.0);
+        }
+    }
+    for slot in raw_rows {
+        match slot {
+            None => sha.update(&[0]),
+            Some(s) => {
+                sha.update(&[1]);
+                sha.update(&(s.len() as u64).to_le_bytes());
+                sha.update(s.as_bytes());
+            }
+        }
+    }
+    let digest = sha.finish();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    Hash(out)
+}
+
+#[cfg(test)]
+fn clear_caches() {
+    KEY_CACHE.lock().entries.clear();
+    ROW_SQL_CACHE.lock().entries.clear();
+    let mut receipts = RECEIPT_CACHE.lock();
+    receipts.entries.clear();
+    receipts.total_bytes = 0;
+}
+
+fn head_meta(view: &View) -> Result<ChangeMeta> {
+    view.row("SELECT id, hash, tree, at, submission FROM changes ORDER BY id DESC LIMIT 1", ())?
+        .ok_or_else(|| err!("damaged", "This project has no beginning.").status(500))
+}
+
+fn project_hash(view: &View) -> Result<Hash> {
+    if let Some(&hash) = view.project.memory.first.get() {
+        return Ok(hash);
+    }
+    let hash: Hash = view
+        .value("SELECT hash FROM changes WHERE id = 1", ())?
+        .ok_or_else(|| err!("not_found", "There is no {} in this project.", ChangeId(1)).status(404))?;
+    Ok(*view.project.memory.first.get_or_init(|| hash))
 }
 
 /// Receipts of what a computer doesn't have yet, oldest first, with as many bytes of contents as there is `room` for.
 /// If it has to throw its own away, because something was `forgotten`, it gets as many as possible in their place.
 pub fn receipts(project: &Project, knows: &[On], forgotten: Option<Millis>, room: u64) -> Result<Vec<(On, Arc<[u8]>)>> {
     project.read(|view| {
-        let head = view.head()?;
-        let last = forget::last(view)?;
-        let is_behind = !knows.is_empty() && forgotten.is_some_and(|at| at < last);
-        let known = if is_behind { 0 } else { newest(view, knows)?.map_or(0, |on| on.0.0) };
-        let (mut all, mut size) = (vec![], 0);
-        let mut seal_key: Option<[u8; 32]> = None;
-        for id in (known.max(head.id.0 - MOST) + 1..=head.id.0).rev() {
-            let change = view.get_change(ChangeId(id))?;
-            if known == 0 && !is_behind && change.at < head.at - HOUR {
+        let head = head_meta(view)?;
+        let out = receipts_in(view, head, knows, None, forgotten, room, false)?;
+        Ok(out.into_iter().map(|(on, _, bytes)| (on, bytes)).collect())
+    })
+}
+
+fn receipts_in(
+    view: &View,
+    head: ChangeMeta,
+    knows: &[On],
+    precomputed_newest: Option<Option<(On, Hash)>>,
+    forgotten: Option<Millis>,
+    room: u64,
+    need_hash: bool,
+) -> Result<Vec<(On, Hash, Arc<[u8]>)>> {
+    let forgotten_state = forgotten_state(view)?;
+    let is_behind = !knows.is_empty() && forgotten.is_some_and(|at| at < forgotten_state.last);
+    let best_known = if is_behind {
+        None
+    } else {
+        match precomputed_newest {
+            Some(best) => best,
+            None => newest_with_tree(view, knows)?,
+        }
+    };
+    let known = best_known.map_or(0, |(on, _)| on.0.0);
+    let first_id = known.max(head.id.0.saturating_sub(MOST)).saturating_add(1);
+    let Some(head_sub) = head.submission else {
+        return Ok(vec![]);
+    };
+    if first_id > head.id.0 {
+        return Ok(vec![]);
+    }
+
+    let head_id = head.id.0;
+    let head_at = head.at;
+    let plan: Vec<ReceiptPlan> = if first_id == head_id
+        && let Some((before_on, before_tree)) = best_known
+        && before_on.0.0 == head_id - 1
+    {
+        vec![ReceiptPlan {
+            on: (head.id, head.hash),
+            tree: head.tree,
+            before: before_on,
+            before_tree,
+            sub_id: head_sub,
+        }]
+    } else {
+        let mut metas = Vec::with_capacity((head_id - first_id + 2) as usize);
+        metas.push(head);
+        if head_id > 1 {
+            let older: Vec<ChangeMeta> = view.rows(
+                "SELECT id, hash, tree, at, submission FROM changes WHERE id BETWEEN ?1 AND ?2 ORDER BY id DESC",
+                (first_id - 1, head_id - 1),
+            )?;
+            metas.extend(older);
+        }
+
+        let mut plan = Vec::with_capacity((head_id - first_id + 1) as usize);
+        let mut idx = 0usize;
+        for id in (first_id..=head_id).rev() {
+            let change = metas
+                .get(idx)
+                .filter(|m| m.id == ChangeId(id))
+                .ok_or_else(|| err!("not_found", "There is no {} in this project.", ChangeId(id)).status(404))?;
+            if known == 0 && !is_behind && change.at < head_at - HOUR {
                 break;
             }
-            let Some(submission) = change.submission.map(|id| view.submission(id)).transpose()? else { break };
-            let before = view.get_change(ChangeId(id - 1))?;
-            let edits: Edits = diff_trees(view, before.tree, change.tree)?.into_iter().map(|d| (d.path, d.after)).collect();
-            let mut blobs = vec![];
-            let of = |hash: Hash| Ok((view.size(hash)?, hash));
-            for (bytes, hash) in edits.values().flatten().map(|file| of(file.hash)).collect::<Result<BTreeSet<_>>>()? {
-                // What is left out counts for nothing, or the changes before it would stay behind too, and nobody could use this one.
-                if size + bytes > room {
-                    break;
-                }
-                size += bytes;
-                if !forget::is_gone(view, hash)? {
-                    blobs.push((hash, view.blob(hash)?));
-                }
-            }
-            let mut rows = vec![];
-            for (table, id) in [("changes", Some(id)), ("submissions", Some(submission.id.0)), ("workspaces", Some(submission.workspace.0)), ("tasks", change.task.map(|id| id.0))] {
-                rows.extend(id.map(|id| row(view, table, id)).transpose()?.flatten().map(|row| (table.to_string(), row)));
-            }
-            let on = (change.id, change.hash);
-            let undoes = submission.undoes.map(|id| Ok::<_, Error>((id, view.get_change(id)?.hash))).transpose()?;
-            let receipt = pack(&Receipt { project: view.get_change(ChangeId(1))?.hash, on, before: (before.id, before.hash), rows, edits, undoes }, &blobs)?;
-            let seal_key = match seal_key {
-                Some(k) => k,
-                None => *seal_key.insert(key(&project.dir)?),
-            };
-            all.push((on, seal_with(&seal_key, &receipt)));
+            let Some(sub_id) = change.submission else { break };
+            idx += 1;
+            let before = metas
+                .get(idx)
+                .filter(|m| m.id == ChangeId(id - 1))
+                .ok_or_else(|| err!("not_found", "There is no {} in this project.", ChangeId(id - 1)).status(404))?;
+            plan.push(ReceiptPlan {
+                on: (change.id, change.hash),
+                tree: change.tree,
+                before: (before.id, before.hash),
+                before_tree: before.tree,
+                sub_id,
+            });
         }
-        all.reverse();
-        Ok(all)
-    })
+        plan
+    };
+    if plan.is_empty() {
+        return Ok(vec![]);
+    }
+
+    let seal_key = key(&view.project.dir)?;
+    let project_hash = project_hash(view)?;
+    let rows_sql = receipt_rows_sql(view)?;
+    let lo_id = plan[plan.len() - 1].on.0.0;
+    let joined_rows: Vec<JoinedRows> = view.rows(&rows_sql, (lo_id, head_id))?;
+    if joined_rows.len() != plan.len() {
+        return Err(err!("damaged", "Missing receipt rows for changes {lo_id}..={head_id}.").status(500));
+    }
+
+    let mut all = Vec::with_capacity(plan.len());
+    let mut size: u64 = 0;
+    for (item, joined) in plan.iter().zip(joined_rows) {
+        if joined.change_id != item.on.0 {
+            return Err(err!("not_found", "There is no {} in this project.", item.on.0).status(404));
+        }
+        if joined.sub_id.is_none() {
+            return Err(err!("not_found", "There is no {} in this project.", item.sub_id).status(404));
+        }
+        let undoes = joined
+            .undoes
+            .map(|uid| {
+                let hash = view
+                    .value::<Hash>("SELECT hash FROM changes WHERE id = ?1", (uid,))?
+                    .ok_or_else(|| err!("not_found", "There is no {uid} in this project.").status(404))?;
+                Ok::<_, Error>((uid, hash))
+            })
+            .transpose()?;
+
+        let cache_key = receipt_cache_key(
+            &seal_key,
+            project_hash,
+            item.on,
+            item.tree,
+            item.before,
+            item.before_tree,
+            forgotten_state.sig,
+            undoes,
+            &joined.raw,
+        );
+
+        if let Some((blobs_total_bytes, sealed_bytes, sealed_hash)) = receipt_cache_get(cache_key, size, room, need_hash) {
+            size += blobs_total_bytes;
+            all.push((item.on, sealed_hash, sealed_bytes));
+            continue;
+        }
+
+        let edits: Edits = diff_trees(view, item.before_tree, item.tree)?.into_iter().map(|d| (d.path, d.after)).collect();
+        let mut unique_hashes: Vec<Hash> = edits.values().flatten().map(|file| file.hash).collect();
+        unique_hashes.sort_unstable();
+        unique_hashes.dedup();
+        let mut sized: Vec<(u64, Hash)> = Vec::with_capacity(unique_hashes.len());
+        for hash in unique_hashes {
+            sized.push((view.size(hash)?, hash));
+        }
+        sized.sort_unstable();
+
+        let size_before = size;
+        let mut blobs = vec![];
+        let mut all_blobs_fit = true;
+        for (bytes, hash) in sized {
+            // What is left out counts for nothing, or the changes before it would stay behind too, and nobody could use this one.
+            let Some(next) = size.checked_add(bytes).filter(|&next| next <= room) else {
+                all_blobs_fit = false;
+                break;
+            };
+            size = next;
+            if !forgotten_state.hashes.contains(&hash) {
+                blobs.push((hash, view.blob(hash)?));
+            }
+        }
+        let mut rows = Vec::with_capacity(RECEIPT_TABLES.len());
+        for (table, raw) in RECEIPT_TABLES.into_iter().zip(joined.raw) {
+            if let Some(json_str) = raw {
+                rows.push((table.to_string(), serde_json::from_str::<Map<String, Value>>(&json_str)?));
+            }
+        }
+        let receipt = pack(&Receipt { project: project_hash, on: item.on, before: item.before, rows, edits, undoes }, &blobs)?;
+        let sealed_bytes = seal_with(&seal_key, &receipt);
+        let sealed_hash = need_hash.then(|| Hash::of(&sealed_bytes));
+        if all_blobs_fit {
+            receipt_cache_put(cache_key, size - size_before, sealed_bytes.clone(), sealed_hash);
+        }
+        all.push((item.on, sealed_hash.unwrap_or(Hash([0; 32])), sealed_bytes));
+    }
+    all.reverse();
+    Ok(all)
 }
 
 fn seal_with(seal_key: &[u8; 32], receipt: &[u8]) -> Arc<[u8]> {
@@ -317,9 +752,12 @@ fn sealed(project: &Project, receipt: &[u8]) -> Result<Arc<[u8]>> {
 
 /// For a computer that has last heard of something forgotten at this time, if there is more by now.
 pub fn note(project: &Project, forgotten: Option<Millis>) -> Result<Option<Arc<[u8]>>> {
+    if forgotten.is_none() {
+        return Ok(None);
+    }
     let note = project.read(|view| {
-        let is_behind = forgotten < Some(forget::last(view)?) && forgotten.is_some();
-        is_behind.then(|| Ok(Note { project: view.get_change(ChangeId(1))?.hash, gone: forget::all(view)? })).transpose()
+        let is_behind = forgotten < Some(forget::last(view)?);
+        is_behind.then(|| Ok(Note { project: project_hash(view)?, gone: forget::all(view)? })).transpose()
     })?;
     note.map(|note| sealed(project, &pack(&note, &[])?)).transpose()
 }
@@ -328,23 +766,49 @@ pub fn note(project: &Project, forgotten: Option<Millis>) -> Result<Option<Arc<[
 /// directories of a computer, so it doesn't travel again for each. If the computer hasn't got it after all, it asks.
 pub fn along(project: &Project, knows: &[On], forgotten: Option<Millis>, desk: Option<&Desk>, answer: &mut Answer) -> Result<Vec<(On, Hash)>> {
     let Some(to) = &answer.desk else { return Ok(vec![]) };
-    if let (Some(knows), Some(was), Some(is)) = (project.read(|view| newest(view, knows))?, desk.and_then(|desk| desk.on.first()), to.on)
-        && knows.0 >= was.0
-        && !answer.blobs.is_empty()
-    {
-        let landed: HashSet<Hash> = project.read(|view| {
-            if !is_on_trunk(view, *was)? {
-                return Ok(HashSet::new());
+    let was = desk.and_then(|desk| desk.on.first()).copied();
+    let is = to.on;
+    let may_dedup = was.is_some() && is.is_some() && !answer.blobs.is_empty();
+    let (landed, new) = project.read(|view| {
+        let head = head_meta(view)?;
+        let precomputed_newest = if may_dedup { Some(newest_with_tree(view, knows)?) } else { None };
+        let landed = if let (Some(Some((known, known_tree))), Some(was), Some(is)) = (precomputed_newest, was, is)
+            && known.0 >= was.0
+            && let Some(was_tree) = if was == known {
+                Some(known_tree)
+            } else {
+                view.value::<Hash>("SELECT tree FROM changes WHERE id = ?1 AND hash = ?2", (was.0, was.1))?
             }
-            Ok(diff_trees(view, view.get_change(was.0)?.tree, view.get_change(is.0)?.tree)?.into_iter().filter_map(|d| Some(d.after?.hash)).collect())
-        })?;
+        {
+            let is_tree = if is.0 == was.0 {
+                was_tree
+            } else if is.0 == head.id {
+                head.tree
+            } else {
+                view.value::<Hash>("SELECT tree FROM changes WHERE id = ?1", (is.0,))?
+                    .ok_or_else(|| err!("not_found", "There is no {} in this project.", is.0).status(404))?
+            };
+            if was_tree == is_tree {
+                None
+            } else {
+                Some(diff_trees(view, was_tree, is_tree)?.into_iter().filter_map(|d| Some(d.after?.hash)).collect::<HashSet<Hash>>())
+            }
+        } else {
+            None
+        };
+        let new = receipts_in(view, head, knows, precomputed_newest, forgotten, SENT_ALONG, true)?;
+        Ok((landed, new))
+    })?;
+    if let Some(landed) = landed {
         answer.blobs.retain(|(hash, _)| !landed.contains(hash));
     }
-    let new: Vec<_> = receipts(project, knows, forgotten, SENT_ALONG)?.into_iter().map(|(on, receipt)| (on, Hash::of(&receipt), receipt)).collect();
-    Ok(new.into_iter().map(|(on, hash, receipt)| {
+    answer.blobs.reserve(new.len());
+    let mut out = Vec::with_capacity(new.len());
+    for (on, hash, receipt) in new {
         answer.blobs.push((hash, receipt));
-        (on, hash)
-    }).collect())
+        out.push((on, hash));
+    }
+    Ok(out)
 }
 
 /// A note or a receipt, and `None` if this hub hasn't made it.
@@ -634,11 +1098,6 @@ fn is_whole(view: &View, table: &str, row: &Map<String, Value>) -> Result<bool> 
 
 fn columns(view: &View, table: &str) -> Result<Vec<(String, bool)>> {
     view.rows("SELECT name, type = 'BLOB' FROM pragma_table_info(?1)", (table,))
-}
-
-fn row(view: &View, table: &str, id: i64) -> Result<Option<Map<String, Value>>> {
-    let all: Vec<String> = columns(view, table)?.into_iter().map(|(name, is_blob)| if is_blob { format!("'{name}', hex({name})") } else { format!("'{name}', {name}") }).collect();
-    Ok(view.value::<Json<Map<String, Value>>>(&format!("SELECT json_object({}) FROM {table} WHERE id = ?1", all.join(", ")), (id,))?.map(|row| row.0))
 }
 
 fn set_row(tx: &Tx, table: &str, row: &Map<String, Value>) -> Result<()> {
@@ -1345,6 +1804,41 @@ mod tests {
     }
 
     #[test]
+    fn receipt_and_sql_caches_stay_strictly_bounded() {
+        // Entry cap enforcement (> 64 entries).
+        for i in 0..(RECEIPT_CACHE_CAP + 40) {
+            let k = Hash::of_parts(&[b"cap-entry-", &(i as u64).to_le_bytes()]);
+            let payload: Arc<[u8]> = vec![(i & 0xff) as u8; 1024].into();
+            receipt_cache_put(k, 1024, payload, None);
+            let cache = RECEIPT_CACHE.lock();
+            assert!(cache.entries.len() <= RECEIPT_CACHE_CAP);
+            assert!(cache.total_bytes <= RECEIPT_CACHE_MAX_BYTES);
+        }
+        // Byte cap enforcement (> 16 MiB total using 3 MiB entries).
+        for i in 0..10u64 {
+            let k = Hash::of_parts(&[b"cap-big-", &i.to_le_bytes()]);
+            let payload: Arc<[u8]> = vec![0x55; 3 << 20].into();
+            receipt_cache_put(k, 3 << 20, payload, None);
+            let cache = RECEIPT_CACHE.lock();
+            assert!(cache.entries.len() <= RECEIPT_CACHE_CAP);
+            assert!(cache.total_bytes <= RECEIPT_CACHE_MAX_BYTES);
+        }
+        // Single entry > 4 MiB must bypass the cache completely.
+        let huge_key = Hash::of(b"oversized-receipt-entry-unique");
+        let huge_payload: Arc<[u8]> = vec![0xAA; RECEIPT_CACHE_MAX_ENTRY_BYTES + 1].into();
+        receipt_cache_put(huge_key, huge_payload.len() as u64, huge_payload, None);
+        assert!(receipt_cache_get(huge_key, 0, SENT_ALONG, false).is_none());
+        assert!(RECEIPT_CACHE.lock().total_bytes <= RECEIPT_CACHE_MAX_BYTES);
+
+        // ROW_SQL_CACHE stays bounded and prunes dropped projects.
+        for _ in 0..8 {
+            let fx = Fixture::new();
+            fx.project.read(receipt_rows_sql).unwrap();
+            assert!(ROW_SQL_CACHE.lock().entries.len() <= ROW_SQL_CACHE_CAP);
+        }
+    }
+
+    #[test]
     fn receipts_invalidate_when_table_schema_changes() {
         let mut fx = Fixture::new();
         fx.start("Schema change");
@@ -1383,7 +1877,7 @@ mod tests {
         // 1. receipts_50_changes_cold (50 changes, cold cache, knows = []).
         let cold_50_us = median_us(
             5,
-            || {},
+            clear_caches,
             || {
                 let res = receipts(&fx.project, &[], None, SENT_ALONG).unwrap();
                 assert_eq!(res.len(), 50);
