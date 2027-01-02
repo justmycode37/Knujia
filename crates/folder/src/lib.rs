@@ -221,13 +221,32 @@ pub trait Origin {
     fn contents(&self, wanted: &[Hash]) -> Result<Blobs>;
 }
 
+/// Maximum bytes read in a single local `Source` batch.
+const ORIGIN_BATCH_BYTES: usize = 32 << 20;
+
 impl<S: Source> Origin for S {
     fn between(&self, from: Hash, to: Hash) -> Result<(Edits, Blobs)> {
         Ok((objects::diff_trees(self, from, to)?.into_iter().map(|d| (d.path, d.after)).collect(), Blobs::new()))
     }
 
     fn contents(&self, wanted: &[Hash]) -> Result<Blobs> {
-        Ok([(wanted[0], self.blob(wanted[0])?)].into())
+        let Some(&first) = wanted.first() else { return Ok(Blobs::new()) };
+        let data = self.blob(first)?;
+        let mut size = data.len();
+        let mut blobs = Blobs::with_capacity(wanted.len().min(put::FETCH_WINDOW));
+        blobs.insert(first, data);
+        for &hash in wanted[1..].iter().take(put::FETCH_WINDOW - 1) {
+            if size >= ORIGIN_BATCH_BYTES {
+                break;
+            }
+            if blobs.contains_key(&hash) {
+                continue;
+            }
+            let Ok(data) = self.blob(hash) else { break };
+            size += data.len();
+            blobs.insert(hash, data);
+        }
+        Ok(blobs)
     }
 }
 
@@ -550,12 +569,14 @@ impl Locked<'_> {
                 to.files.entry(path).or_insert(Some(FileRef { kind: Kind::Sealed, hash }));
             }
         }
-        let wanted: Vec<Hash> = to.files.values().chain(to.left_out.values()).filter(|file| is_sealed(file)).flatten().map(|file| file.hash).filter(|hash| !self.contents.contains_key(hash)).collect();
-        for (i, hash) in wanted.iter().enumerate() {
-            if !have.contains_key(hash) {
-                have.extend(content(&wanted[i..])?);
+        let mut wanted = Vec::new();
+        let mut seen = HashSet::new();
+        for file in to.files.values().chain(to.left_out.values()).flatten() {
+            if file.kind == Kind::Sealed && !self.contents.contains_key(&file.hash) && seen.insert(file.hash) {
+                wanted.push(file.hash);
             }
         }
+        fetch_all(&wanted, &mut have, content)?;
         let (mut forget, mut way, is_lost) = (Dir::default(), disk::Way::new(self.root.as_fd()), self.tree() == *objects::EMPTY_TREE);
         let stays: BTreeSet<String> = to.left_out.keys().cloned().chain(untold.iter().map(|path| path.to_string())).collect();
         for (path, file) in to.files.iter_mut().chain(&mut to.left_out) {
@@ -743,14 +764,9 @@ impl Locked<'_> {
         }
         // Nobody has looked yet at what is there instead.
         left_out.iter().for_each(|step| self.index.dirty.add(&step.path, true));
-        let opened = self.opened.clone();
+        let opened = std::mem::take(&mut self.opened);
         self.go(Place::new(to.tree, to.workspace), steps, &left_out, &mut |wanted| {
-            if !have.contains_key(&wanted[0]) && !opened.contains_key(&wanted[0]) {
-                // Nobody hears of what was opened, not even by its hash.
-                have = content(&wanted.iter().copied().filter(|hash| !opened.contains_key(hash)).collect::<Vec<_>>())?;
-            }
-            have.extend(opened.clone());
-            Ok(std::mem::take(&mut have))
+            provide_content(wanted, &mut have, &opened, content)
         })
     }
 
@@ -789,12 +805,17 @@ impl Locked<'_> {
             };
             target.extend(new);
             // Whoever has no key gets what everybody can read.
+            let mut sealed_missing = Vec::new();
+            let mut seen_sealed = HashSet::new();
+            for file in target.values().flatten() {
+                if file.kind == Kind::Sealed && !have.contains_key(&file.hash) && seen_sealed.insert(file.hash) {
+                    sealed_missing.push(file.hash);
+                }
+            }
+            fetch_all(&sealed_missing, &mut have, &mut |wanted| origin.contents(wanted))?;
             let mut open = Blobs::new();
             for file in target.values_mut() {
                 let Some(sealed) = file.filter(|file| file.kind == Kind::Sealed) else { continue };
-                if !have.contains_key(&sealed.hash) {
-                    have.extend(origin.contents(&[sealed.hash])?);
-                }
                 let text = have.get(&sealed.hash).ok_or_else(|| objects::missing("File content", sealed.hash))?;
                 *file = in_the_open(text).map(|text| {
                     let hash = Hash::of(&text);
@@ -805,11 +826,7 @@ impl Locked<'_> {
             target.retain(|path, file| self.index.files().get(path).now.map(|now| now.file) != *file);
             let steps = target.into_iter().map(|(path, after)| Step { path, after }).collect();
             let done = self.go(Place::new(tree, None), steps, &[], &mut |next| {
-                if !have.contains_key(&next[0]) && !open.contains_key(&next[0]) {
-                    have = origin.contents(&next.iter().copied().filter(|hash| !open.contains_key(hash)).collect::<Vec<_>>())?;
-                }
-                have.extend(open.clone());
-                Ok(std::mem::take(&mut have))
+                provide_content(next, &mut have, &open, &mut |wanted| origin.contents(wanted))
             });
             match done {
                 Err(e) if e.is("missing_object") && is_known => is_known = false,
@@ -862,6 +879,63 @@ impl Locked<'_> {
 
 /// A text that says of nothing whether it was in the open.
 const UNKNOWN: &[u8] = b"sealed:";
+
+/// Fetches every hash in `wanted` not yet in `have`, batching up to `FETCH_WINDOW` hashes per call.
+fn fetch_all(wanted: &[Hash], have: &mut Blobs, fetch: &mut dyn FnMut(&[Hash]) -> Result<Blobs>) -> Result<()> {
+    let mut idx = 0;
+    while idx < wanted.len() {
+        if have.contains_key(&wanted[idx]) {
+            idx += 1;
+            continue;
+        }
+        let expected = wanted[idx];
+        let window = &wanted[idx..wanted.len().min(idx + put::FETCH_WINDOW)];
+        let fetched = if have.is_empty() {
+            fetch(window)?
+        } else {
+            let missing: Vec<Hash> = window.iter().copied().filter(|hash| !have.contains_key(hash)).collect();
+            fetch(&missing)?
+        };
+        if !fetched.contains_key(&expected) {
+            return Err(objects::missing("File content", expected));
+        }
+        have.extend(fetched);
+        idx += 1;
+    }
+    Ok(())
+}
+
+/// Serves `wanted` from pre-loaded `have` and decrypted `opened` blobs without cloning `opened`,
+/// discarding `have`, filtering unbounded tails, or passing any `opened` hash to `fetch`.
+fn provide_content(wanted: &[Hash], have: &mut Blobs, opened: &Blobs, fetch: &mut dyn FnMut(&[Hash]) -> Result<Blobs>) -> Result<Blobs> {
+    let Some(&first) = wanted.first() else { return Ok(Blobs::new()) };
+    if opened.contains_key(&first) {
+        let mut out = std::mem::take(have);
+        for &hash in wanted.iter().take(put::FETCH_WINDOW) {
+            if let Some(data) = opened.get(&hash) {
+                out.entry(hash).or_insert_with(|| data.clone());
+            } else if !out.contains_key(&hash) {
+                break;
+            }
+        }
+        return Ok(out);
+    }
+    if have.contains_key(&first) {
+        return Ok(std::mem::take(have));
+    }
+    if opened.is_empty() && have.is_empty() {
+        return fetch(&wanted[..wanted.len().min(put::FETCH_WINDOW)]);
+    }
+    // Nobody hears of what was opened, not even by its hash.
+    let mut seen = HashSet::new();
+    let missing: Vec<Hash> = wanted.iter().take(put::FETCH_WINDOW).copied().filter(|hash| !opened.contains_key(hash) && !have.contains_key(hash) && seen.insert(*hash)).collect();
+    let fetched = fetch(&missing)?;
+    if have.is_empty() {
+        return Ok(fetched);
+    }
+    have.extend(fetched);
+    Ok(std::mem::take(have))
+}
 
 const ANOTHER: &str = "stays as it is on this computer, and the project has another version of it; to share this one, delete its line in .knujia/desk/private";
 
@@ -918,3 +992,525 @@ fn step() -> Result<()> {
 }
 #[cfg(test)]
 use tests::step;
+
+#[cfg(test)]
+mod pipeline_tests {
+    use super::*;
+    use knujia_core::objects::{Draft, MemoryStore};
+    use knujia_core::sealed::Keys;
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, symlink};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingOrigin<'a> {
+        store: &'a MemoryStore,
+        calls: AtomicUsize,
+        returned: AtomicUsize,
+        asked: Mutex<Vec<Hash>>,
+    }
+
+    impl<'a> CountingOrigin<'a> {
+        fn new(store: &'a MemoryStore) -> Self {
+            Self { store, calls: AtomicUsize::new(0), returned: AtomicUsize::new(0), asked: Mutex::default() }
+        }
+    }
+
+    impl Origin for CountingOrigin<'_> {
+        fn between(&self, from: Hash, to: Hash) -> Result<(Edits, Blobs)> {
+            self.store.between(from, to)
+        }
+
+        fn contents(&self, wanted: &[Hash]) -> Result<Blobs> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.asked.lock().unwrap().extend_from_slice(wanted);
+            let blobs = self.store.contents(wanted)?;
+            self.returned.fetch_add(blobs.len(), Ordering::Relaxed);
+            Ok(blobs)
+        }
+    }
+
+    fn build_snapshot(store: &mut MemoryStore, entries: &[(String, Kind, Vec<u8>)]) -> Hash {
+        let mut draft = Draft::new(&*store);
+        let mut edits = Edits::new();
+        for (path, kind, data) in entries {
+            let hash = draft.put_blob(data.as_slice());
+            edits.insert(path.clone(), Some(FileRef { kind: *kind, hash }));
+        }
+        let applied = draft.apply(*objects::EMPTY_TREE, &edits).unwrap();
+        assert!(applied.collisions.is_empty(), "{:?}", applied.collisions);
+        let new = draft.new;
+        store.keep(new);
+        applied.tree
+    }
+
+    fn median_ms(times: &mut [f64]) -> f64 {
+        times.sort_by(f64::total_cmp);
+        times[times.len() / 2]
+    }
+
+    #[test]
+    fn sealed_opened_hashes_are_never_passed_to_content_in_put() {
+        let keys = Keys::new(&[[7; 32]]);
+        let key_name = keys.newest().unwrap().to_string();
+        let plain_a = b"PORT=3000\nAPI_KEY=secret_alpha_123456\n".to_vec();
+        let plain_b = b"PORT=4000\nDB_PASS=secret_beta_789012\n".to_vec();
+        let sealed_a = keys.seal(true, &plain_a, b"").unwrap();
+        let sealed_b = keys.seal(true, &plain_b, b"").unwrap();
+        let open_hash_a = Hash::of(&plain_a);
+        let open_hash_b = Hash::of(&plain_b);
+        let sealed_hash_a = Hash::of(&sealed_a);
+        let sealed_hash_b = Hash::of(&sealed_b);
+
+        let mut store = MemoryStore::default();
+        let mut entries = vec![
+            (".env".to_string(), Kind::Sealed, sealed_a.clone()),
+            ("m/mid.env".to_string(), Kind::Sealed, sealed_b.clone()),
+            // A non-sealed file whose plaintext hash collides with an opened secret stays local too.
+            ("z/same_as_open.txt".to_string(), Kind::File, plain_a.clone()),
+            ("z/tail.env".to_string(), Kind::Sealed, sealed_a.clone()),
+        ];
+        for i in 0..40 {
+            entries.push((format!("dir/{i:02}/file.txt"), Kind::File, format!("regular-{i}").into_bytes()));
+        }
+        let tree = build_snapshot(&mut store, &entries);
+        let store = Arc::new(store);
+        let files: Edits = objects::diff_trees(&*store, *objects::EMPTY_TREE, tree).unwrap().into_iter().map(|d| (d.path, d.after)).collect();
+        let to = Move { workspace: Some(WorkspaceId(1)), tree, on: None, files, left_out: Edits::new() };
+
+        let dir = tempfile::tempdir().unwrap();
+        let store_for_text = store.clone();
+        let key_name_clone = key_name.clone();
+        let folder = Folder::open(dir.path(), dir.path().join(".knujia")).unwrap().sealing(Sealing {
+            keys: Box::new(move |_| Ok(Keys::new(&[[7; 32]]).of(vec![key_name_clone.clone()]))),
+            known: Box::new(move || Ok(vec![key_name.clone()])),
+            text: Box::new(move |hash| store_for_text.blob(hash)),
+        });
+        let mut locked = folder.lock(Duration::ZERO).unwrap();
+
+        let mut asked = Vec::new();
+        let result = locked.put(&to, &[], &mut |wanted| {
+            asked.extend_from_slice(wanted);
+            let mut out = Blobs::new();
+            for &h in wanted.iter().take(4) {
+                out.insert(h, store.blob(h)?);
+            }
+            Ok(out)
+        }).unwrap();
+        assert_eq!(result, Put::Done { kept: None });
+        assert!(!asked.contains(&open_hash_a), "opened plaintext hash leaked to content callback");
+        assert!(!asked.contains(&open_hash_b), "opened plaintext hash leaked to content callback");
+        assert!(asked.contains(&sealed_hash_a));
+        assert!(asked.contains(&sealed_hash_b));
+        assert_eq!(fs::read(dir.path().join(".env")).unwrap(), plain_a);
+        assert_eq!(fs::metadata(dir.path().join(".env")).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::read(dir.path().join("m/mid.env")).unwrap(), plain_b);
+        assert_eq!(fs::read(dir.path().join("z/tail.env")).unwrap(), plain_a);
+        assert_eq!(fs::read(dir.path().join("z/same_as_open.txt")).unwrap(), plain_a);
+        assert_eq!(fs::read(dir.path().join("dir/39/file.txt")).unwrap(), b"regular-39");
+    }
+
+    #[test]
+    fn sealed_in_the_open_hashes_are_never_passed_to_origin_in_fill() {
+        let keys = Keys::new(&[[9; 32]]);
+        let sealed_public = keys.seal(true, b"VITE_PORT=8080\nSECRET=hunter_alpha_999\n", b"").unwrap();
+        let sealed_private_only = keys.seal(true, b"ONLY_SECRET=hunter_beta_888\n", b"").unwrap();
+        let open_public = in_the_open(&sealed_public).unwrap();
+        let open_public_hash = Hash::of(&open_public);
+
+        let mut store = MemoryStore::default();
+        let mut entries = vec![
+            (".env".to_string(), Kind::Sealed, sealed_public.clone()),
+            ("sub/dup.env".to_string(), Kind::Sealed, sealed_public.clone()),
+            ("sub/hidden.env".to_string(), Kind::Sealed, sealed_private_only),
+        ];
+        for i in 0..30 {
+            entries.push((format!("src/f{i:02}.txt"), Kind::File, format!("body-{i}").into_bytes()));
+        }
+        let tree = build_snapshot(&mut store, &entries);
+        let origin = CountingOrigin::new(&store);
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Folder::open(dir.path(), dir.path().join(".knujia")).unwrap();
+        folder.lock(Duration::ZERO).unwrap().fill(&origin, tree).unwrap();
+
+        let asked = origin.asked.lock().unwrap();
+        assert!(!asked.contains(&open_public_hash), "in-the-open hash leaked to origin.contents");
+        assert_eq!(fs::read(dir.path().join(".env")).unwrap(), b"VITE_PORT=8080\n");
+        assert_eq!(fs::read(dir.path().join("sub/dup.env")).unwrap(), b"VITE_PORT=8080\n");
+        assert!(!dir.path().join("sub/hidden.env").exists());
+        assert_eq!(fs::read(dir.path().join("src/f29.txt")).unwrap(), b"body-29");
+    }
+
+    #[test]
+    fn duplicate_hashes_across_files_and_small_batches_are_written_correctly() {
+        let mut store = MemoryStore::default();
+        let dup_a = b"shared-payload-alpha".to_vec();
+        let dup_b = b"shared-payload-beta".to_vec();
+        let mut entries = Vec::new();
+        for i in 0..120 {
+            let (kind, data) = match i % 5 {
+                0 => (Kind::File, dup_a.clone()),
+                2 => (Kind::Executable, dup_b.clone()),
+                _ => (Kind::File, format!("unique-{i}").into_bytes()),
+            };
+            entries.push((format!("d{}/f{i:03}.txt", i % 6), kind, data));
+        }
+        let tree = build_snapshot(&mut store, &entries);
+        let files: Edits = objects::diff_trees(&store, *objects::EMPTY_TREE, tree).unwrap().into_iter().map(|d| (d.path, d.after)).collect();
+        let to = Move { workspace: Some(WorkspaceId(2)), tree, on: None, files, left_out: Edits::new() };
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Folder::open(dir.path(), dir.path().join(".knujia")).unwrap();
+        let mut locked = folder.lock(Duration::ZERO).unwrap();
+        let mut call = 0usize;
+        let result = locked.put(&to, &[], &mut |wanted| {
+            call += 1;
+            let take = (call % 3) + 1;
+            let mut out = Blobs::new();
+            for &h in wanted.iter().take(take) {
+                out.insert(h, store.blob(h)?);
+            }
+            Ok(out)
+        }).unwrap();
+        assert_eq!(result, Put::Done { kept: None });
+        for (path, kind, data) in &entries {
+            let full = dir.path().join(path);
+            assert_eq!(fs::read(&full).unwrap(), *data, "{path}");
+            let is_exec = fs::metadata(&full).unwrap().mode() & 0o100 != 0;
+            assert_eq!(is_exec, *kind == Kind::Executable, "{path}");
+        }
+    }
+
+    #[test]
+    fn missing_first_blob_returns_missing_object_error() {
+        let mut store = MemoryStore::default();
+        let entries = vec![
+            ("a.txt".to_string(), Kind::File, b"first".to_vec()),
+            ("b.txt".to_string(), Kind::File, b"second".to_vec()),
+        ];
+        let tree = build_snapshot(&mut store, &entries);
+        let files: Edits = objects::diff_trees(&store, *objects::EMPTY_TREE, tree).unwrap().into_iter().map(|d| (d.path, d.after)).collect();
+        let hash_a = files["a.txt"].unwrap().hash;
+        let hash_b = files["b.txt"].unwrap().hash;
+        let to = Move { workspace: Some(WorkspaceId(3)), tree, on: None, files, left_out: Edits::new() };
+
+        // Empty map returned -> exact missing_object error for wanted[0].
+        let expected_err = objects::missing("File content", hash_a);
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Folder::open(dir.path(), dir.path().join(".knujia")).unwrap();
+        let err = folder.lock(Duration::ZERO).unwrap().put(&to, &[], &mut |_| Ok(Blobs::new())).unwrap_err();
+        assert!(err.is("missing_object"), "{err:?}");
+        assert_eq!(err.message, expected_err.message);
+
+        // Map containing only another hash (missing wanted[0]) -> exact same error.
+        let dir2 = tempfile::tempdir().unwrap();
+        let folder2 = Folder::open(dir2.path(), dir2.path().join(".knujia")).unwrap();
+        let blob_b = store.blob(hash_b).unwrap();
+        let err2 = folder2.lock(Duration::ZERO).unwrap().put(&to, &[], &mut |_| Ok([(hash_b, blob_b.clone())].into())).unwrap_err();
+        assert!(err2.is("missing_object"), "{err2:?}");
+        assert_eq!(err2.message, expected_err.message);
+
+        // Origin::contents on Source: missing wanted[0] errors; missing wanted[1] still returns wanted[0].
+        let unknown = Hash::of(b"never-stored-anywhere");
+        let err_origin = store.contents(&[unknown, hash_a]).unwrap_err();
+        assert!(err_origin.is("missing_object"), "{err_origin:?}");
+        let partial = store.contents(&[hash_a, unknown]).unwrap();
+        assert_eq!(partial.get(&hash_a).map(|b| &**b), Some(&b"first"[..]));
+    }
+
+    #[test]
+    fn place_handles_existing_dirs_missing_parents_and_blocking_entries() {
+        let mut store = MemoryStore::default();
+        // Step 1: create initial existing nested dirs and a .gitignore for untracked blockers.
+        let initial = vec![
+            (".gitignore".to_string(), Kind::File, b"blocked_file\nblocked_link\n".to_vec()),
+            ("a/b/c/d/seed.txt".to_string(), Kind::File, b"seed".to_vec()),
+        ];
+        let t1 = build_snapshot(&mut store, &initial);
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Folder::open(dir.path(), dir.path().join(".knujia")).unwrap();
+        {
+            let mut locked = folder.lock(Duration::ZERO).unwrap();
+            let files: Edits = objects::diff_trees(&store, *objects::EMPTY_TREE, t1).unwrap().into_iter().map(|d| (d.path, d.after)).collect();
+            let to = Move { workspace: Some(WorkspaceId(4)), tree: t1, on: None, files, left_out: Edits::new() };
+            assert_eq!(locked.put(&to, &[], &mut |w| store.contents(w)).unwrap(), Put::Done { kept: None });
+        }
+
+        // Put ignored regular file and ignored symlink where ancestor directories will need to be created.
+        fs::write(dir.path().join("blocked_file"), b"ignored-blocker").unwrap();
+        symlink("nowhere", dir.path().join("blocked_link")).unwrap();
+
+        // Step 2: add files into existing 4-level dir, brand-new nested dir, and behind both blockers.
+        let mut second = initial.clone();
+        second.extend([
+            ("a/b/c/d/f1.txt".to_string(), Kind::File, b"one".to_vec()),
+            ("a/b/c/d/f2.txt".to_string(), Kind::File, b"two".to_vec()),
+            ("a/b/c/d/f3.txt".to_string(), Kind::File, b"three".to_vec()),
+            ("x/y/z/new1.txt".to_string(), Kind::File, b"new1".to_vec()),
+            ("x/y/z/new2.txt".to_string(), Kind::File, b"new2".to_vec()),
+            ("blocked_file/sub/ok.txt".to_string(), Kind::File, b"past-file".to_vec()),
+            ("blocked_link/sub/ok.txt".to_string(), Kind::File, b"past-link".to_vec()),
+        ]);
+        let t2 = build_snapshot(&mut store, &second);
+        {
+            let mut locked = folder.lock(Duration::ZERO).unwrap();
+            locked.scan(None).unwrap();
+            let files: Edits = objects::diff_trees(&store, t1, t2).unwrap().into_iter().map(|d| (d.path, d.after)).collect();
+            let to = Move { workspace: Some(WorkspaceId(4)), tree: t2, on: None, files, left_out: Edits::new() };
+            let res = locked.put(&to, &[], &mut |w| store.contents(w)).unwrap();
+            assert!(matches!(res, Put::Done { kept: Some(_) }), "{res:?}");
+        }
+        assert_eq!(fs::read(dir.path().join("a/b/c/d/f3.txt")).unwrap(), b"three");
+        assert_eq!(fs::read(dir.path().join("x/y/z/new2.txt")).unwrap(), b"new2");
+        assert_eq!(fs::read(dir.path().join("blocked_file/sub/ok.txt")).unwrap(), b"past-file");
+        assert_eq!(fs::read(dir.path().join("blocked_link/sub/ok.txt")).unwrap(), b"past-link");
+
+        // Step 3: unignored edited file blocking an ancestor must return Put::Changed and keep the edit.
+        fs::write(dir.path().join("edited_blocker"), b"precious").unwrap();
+        let mut third = second;
+        third.push(("edited_blocker/sub/file.txt".to_string(), Kind::File, b"new".to_vec()));
+        let t3 = build_snapshot(&mut store, &third);
+        {
+            let mut locked = folder.lock(Duration::ZERO).unwrap();
+            let files: Edits = objects::diff_trees(&store, t2, t3).unwrap().into_iter().map(|d| (d.path, d.after)).collect();
+            let to = Move { workspace: Some(WorkspaceId(4)), tree: t3, on: None, files, left_out: Edits::new() };
+            assert_eq!(locked.put(&to, &[], &mut |w| store.contents(w)).unwrap(), Put::Changed);
+        }
+        assert_eq!(fs::read(dir.path().join("edited_blocker")).unwrap(), b"precious");
+    }
+
+    #[test]
+    fn origin_for_source_batches_blobs_and_stops_on_later_error() {
+        let mut store = MemoryStore::default();
+        let mut entries = Vec::new();
+        for i in 0..10 {
+            entries.push((format!("f{i}.txt"), Kind::File, format!("payload-{i}").into_bytes()));
+        }
+        let tree = build_snapshot(&mut store, &entries);
+        let hashes: Vec<Hash> = objects::diff_trees(&store, *objects::EMPTY_TREE, tree)
+            .unwrap()
+            .into_iter()
+            .filter_map(|d| Some(d.after?.hash))
+            .collect();
+
+        // Empty slice never panics.
+        assert!(store.contents(&[]).unwrap().is_empty());
+
+        // Normal batch returns all unique blobs in a single call.
+        let batch = store.contents(&hashes).unwrap();
+        assert_eq!(batch.len(), 10);
+
+        // Missing hash at index 3 stops early without erroring, returning indices 0..3.
+        let unknown = Hash::of(b"missing-mid-blob");
+        let mut with_gap = hashes[..3].to_vec();
+        with_gap.push(unknown);
+        with_gap.extend_from_slice(&hashes[3..]);
+        let partial = store.contents(&with_gap).unwrap();
+        assert_eq!(partial.len(), 3);
+        assert!(!partial.contains_key(&unknown));
+
+        // Missing hash at index 0 propagates missing_object immediately.
+        let err = store.contents(&[unknown, hashes[0]]).unwrap_err();
+        assert!(err.is("missing_object"), "{err:?}");
+    }
+
+    #[test]
+    fn fill_fetches_multiple_sealed_files_in_batches() {
+        let keys = Keys::new(&[[11; 32]]);
+        let mut store = MemoryStore::default();
+        let mut entries = Vec::new();
+        for i in 0..25 {
+            let sealed = keys.seal(true, format!("VITE_ID={i}\nSECRET=hunter_batch_{i:02}_xyz\n").as_bytes(), b"").unwrap();
+            entries.push((format!("s{i:02}.env"), Kind::Sealed, sealed));
+        }
+        for i in 0..20 {
+            entries.push((format!("r{i:02}.txt"), Kind::File, format!("plain-{i}").into_bytes()));
+        }
+        let tree = build_snapshot(&mut store, &entries);
+
+        // Full local origin: 1 batched call for all 25 sealed files + 1 batched call for all 20 regular files.
+        let origin = CountingOrigin::new(&store);
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Folder::open(dir.path(), dir.path().join(".knujia")).unwrap();
+        folder.lock(Duration::ZERO).unwrap().fill(&origin, tree).unwrap();
+        assert_eq!(origin.calls.load(Ordering::Relaxed), 2);
+        assert_eq!(fs::read(dir.path().join("s00.env")).unwrap(), b"VITE_ID=0\n");
+        assert_eq!(fs::read(dir.path().join("s24.env")).unwrap(), b"VITE_ID=24\n");
+
+        // Partial-batch origin (cap 7 blobs per call): ceil(25/7) = 4 sealed calls + ceil(20/7) = 3 regular calls = 7.
+        struct PartialOrigin<'a> {
+            store: &'a MemoryStore,
+            cap: usize,
+            calls: AtomicUsize,
+        }
+        impl Origin for PartialOrigin<'_> {
+            fn between(&self, from: Hash, to: Hash) -> Result<(Edits, Blobs)> {
+                self.store.between(from, to)
+            }
+            fn contents(&self, wanted: &[Hash]) -> Result<Blobs> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                let mut out = Blobs::new();
+                for &h in wanted.iter().take(self.cap) {
+                    out.insert(h, self.store.blob(h)?);
+                }
+                Ok(out)
+            }
+        }
+        let partial = PartialOrigin { store: &store, cap: 7, calls: AtomicUsize::new(0) };
+        let dir2 = tempfile::tempdir().unwrap();
+        let folder2 = Folder::open(dir2.path(), dir2.path().join(".knujia")).unwrap();
+        folder2.lock(Duration::ZERO).unwrap().fill(&partial, tree).unwrap();
+        assert_eq!(partial.calls.load(Ordering::Relaxed), 7);
+        assert_eq!(fs::read(dir2.path().join("s12.env")).unwrap(), b"VITE_ID=12\n");
+        assert_eq!(fs::read(dir2.path().join("r19.txt")).unwrap(), b"plain-19");
+    }
+
+    #[test]
+    fn mover_write_preserves_preloaded_have_across_misses_and_keeps_duplicates() {
+        let mut store = MemoryStore::default();
+        let shared = b"reused-across-entire-checkout".to_vec();
+        let mut entries = Vec::new();
+        for i in 0..300 {
+            let data = if i == 0 || i == 150 || i == 299 { shared.clone() } else { format!("body-{i:04}").into_bytes() };
+            entries.push((format!("d{}/f{i:04}.txt", i % 5), Kind::File, data));
+        }
+        let tree = build_snapshot(&mut store, &entries);
+        let files: Edits = objects::diff_trees(&store, *objects::EMPTY_TREE, tree).unwrap().into_iter().map(|d| (d.path, d.after)).collect();
+        let ordered_hashes: Vec<Hash> = files.values().flatten().map(|f| f.hash).collect();
+        let missing_a = ordered_hashes[50];
+        let missing_b = ordered_hashes[220];
+
+        // First call hands over every blob except two scattered misses; subsequent misses must ask
+        // ONLY for those two hashes and never re-request any already-loaded blob.
+        let mut preloaded: Blobs = ordered_hashes
+            .iter()
+            .copied()
+            .filter(|&h| h != missing_a && h != missing_b)
+            .map(|h| (h, store.blob(h).unwrap()))
+            .collect();
+        let mut calls = 0usize;
+        let mut asked_after_preload = Vec::new();
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Folder::open(dir.path(), dir.path().join(".knujia")).unwrap();
+        let to = Move { workspace: Some(WorkspaceId(9)), tree, on: None, files, left_out: Edits::new() };
+        let res = folder.lock(Duration::ZERO).unwrap().put(&to, &[], &mut |wanted| {
+            calls += 1;
+            if calls == 1 {
+                return Ok(std::mem::take(&mut preloaded));
+            }
+            asked_after_preload.extend_from_slice(wanted);
+            Ok([(wanted[0], store.blob(wanted[0])?)].into())
+        }).unwrap();
+        assert_eq!(res, Put::Done { kept: None });
+        // Call 1 delivered preloaded blobs; call 2 asked for [missing_a, missing_b] and got missing_a;
+        // call 3 asked only for [missing_b].
+        assert_eq!(calls, 3);
+        assert_eq!(asked_after_preload, vec![missing_a, missing_b, missing_b]);
+        for (path, _, data) in &entries {
+            assert_eq!(fs::read(dir.path().join(path)).unwrap(), *data, "{path}");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_fill_20k_local_origin() {
+        let keys = Keys::new(&[[3; 32]]);
+        let sealed_templates: Vec<Vec<u8>> = (0..20)
+            .map(|i| keys.seal(true, format!("VITE_PORT={}\nSECRET=hunter_bench_{i:04}_abcdef\n", 3000 + i).as_bytes(), b"").unwrap())
+            .collect();
+        let dup_templates: Vec<Vec<u8>> = (0..50)
+            .map(|i| format!("shared-duplicate-payload-{i:03}-{}", "x".repeat(96)).into_bytes())
+            .collect();
+
+        let mut store = MemoryStore::default();
+        let mut entries = Vec::with_capacity(20_000);
+        for idx in 0..20_000usize {
+            let l0 = idx / 4000;
+            let l1 = (idx / 1000) % 4;
+            let l2 = (idx / 200) % 5;
+            let l3 = (idx / 50) % 4;
+            let (path, kind, data) = if idx % 200 == 0 {
+                (format!("l0_{l0}/l1_{l1}/l2_{l2}/l3_{l3}/s_{idx:05}.env"), Kind::Sealed, sealed_templates[(idx / 200) % sealed_templates.len()].clone())
+            } else if idx % 5 == 1 {
+                (format!("l0_{l0}/l1_{l1}/l2_{l2}/l3_{l3}/f_{idx:05}.txt"), Kind::File, dup_templates[(idx / 5) % dup_templates.len()].clone())
+            } else {
+                (format!("l0_{l0}/l1_{l1}/l2_{l2}/l3_{l3}/f_{idx:05}.txt"), Kind::File, format!("unique-file-{idx:05}-{}", "a".repeat(96)).into_bytes())
+            };
+            entries.push((path, kind, data));
+        }
+        let tree = build_snapshot(&mut store, &entries);
+
+        let mut times = Vec::with_capacity(5);
+        for run in 0..5 {
+            let dir = tempfile::tempdir().unwrap();
+            let folder = Folder::open(dir.path(), dir.path().join(".knujia")).unwrap();
+            let origin = CountingOrigin::new(&store);
+            let start = Instant::now();
+            folder.lock(Duration::ZERO).unwrap().fill(&origin, tree).unwrap();
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            let calls = origin.calls.load(Ordering::Relaxed);
+            let returned = origin.returned.load(Ordering::Relaxed);
+            eprintln!("bench_fill_20k_local_origin run {}: {:.2} ms (origin.contents calls={}, blobs={})", run + 1, ms, calls, returned);
+            if run == 0 {
+                assert_eq!(fs::read(dir.path().join("l0_0/l1_0/l2_0/l3_0/s_00000.env")).unwrap(), b"VITE_PORT=3000\n");
+                assert_eq!(fs::read(dir.path().join("l0_0/l1_0/l2_0/l3_0/f_00001.txt")).unwrap(), dup_templates[0]);
+                assert!(dir.path().join("l0_4/l1_3/l2_4/l3_3/f_19999.txt").is_file());
+            }
+            times.push(ms);
+        }
+        eprintln!("bench_fill_20k_local_origin median: {:.2} ms", median_ms(&mut times));
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_put_nested_5k_existing_dirs() {
+        let mut store = MemoryStore::default();
+        let seed_entries: Vec<(String, Kind, Vec<u8>)> = (0..50)
+            .map(|d| (format!("a/b/c/d{d:02}/seed.txt"), Kind::File, format!("seed-{d}").into_bytes()))
+            .collect();
+        let t_seed = build_snapshot(&mut store, &seed_entries);
+        let seed_files: Edits = objects::diff_trees(&store, *objects::EMPTY_TREE, t_seed).unwrap().into_iter().map(|d| (d.path, d.after)).collect();
+        let to_seed = Move { workspace: Some(WorkspaceId(10)), tree: t_seed, on: None, files: seed_files, left_out: Edits::new() };
+
+        let mut full_entries = seed_entries;
+        for d in 0..50 {
+            for f in 0..100 {
+                let data = format!("nested-file-{d:02}-{f:03}-{}", "z".repeat(128)).into_bytes();
+                full_entries.push((format!("a/b/c/d{d:02}/f{f:03}.txt"), Kind::File, data));
+            }
+        }
+        let t_full = build_snapshot(&mut store, &full_entries);
+        let add_files: Edits = objects::diff_trees(&store, t_seed, t_full).unwrap().into_iter().map(|d| (d.path, d.after)).collect();
+        let all_blobs: Blobs = add_files.values().flatten().map(|f| (f.hash, store.blob(f.hash).unwrap())).collect();
+        let to_add = Move { workspace: Some(WorkspaceId(10)), tree: t_full, on: None, files: add_files, left_out: Edits::new() };
+
+        let mut times = Vec::with_capacity(5);
+        for run in 0..5 {
+            let dir = tempfile::tempdir().unwrap();
+            let folder = Folder::open(dir.path(), dir.path().join(".knujia")).unwrap();
+            let mut locked = folder.lock(Duration::ZERO).unwrap();
+            assert_eq!(locked.put(&to_seed, &[], &mut |w| store.contents(w)).unwrap(), Put::Done { kept: None });
+
+            let start = Instant::now();
+            let res = locked.put(&to_add, &[], &mut |wanted| {
+                let mut out = Blobs::new();
+                for &h in wanted.iter().take(1000) {
+                    if let Some(data) = all_blobs.get(&h) {
+                        out.insert(h, data.clone());
+                    }
+                }
+                Ok(out)
+            }).unwrap();
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(res, Put::Done { kept: None });
+            eprintln!("bench_put_nested_5k_existing_dirs run {}: {:.2} ms", run + 1, ms);
+            if run == 0 {
+                assert!(dir.path().join("a/b/c/d00/f000.txt").is_file());
+                assert!(dir.path().join("a/b/c/d49/f099.txt").is_file());
+            }
+            times.push(ms);
+        }
+        eprintln!("bench_put_nested_5k_existing_dirs median: {:.2} ms", median_ms(&mut times));
+    }
+}
