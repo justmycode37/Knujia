@@ -5,6 +5,7 @@
 use crate::paths::fold_name;
 use crate::{Error, Hash, Result, words};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, LazyLock};
 
@@ -61,7 +62,7 @@ pub enum Node {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
-    pub name: Box<str>,
+    pub name: Arc<str>,
     pub node: Node,
 }
 
@@ -92,14 +93,11 @@ impl Tree {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.entries.iter().map(|e| e.name.len() + 34).sum());
         for e in &self.entries {
-            let (letter, hash) = match e.node {
-                Node::Dir(hash) => (b'd', hash),
-                Node::File(file) => (file.kind.word().as_bytes()[0], file.hash),
-            };
+            let (letter, hash) = entry_parts(&e.node);
             out.push(letter);
             out.extend_from_slice(e.name.as_bytes());
             out.push(0);
-            out.extend_from_slice(&hash.0);
+            out.extend_from_slice(hash);
         }
         out
     }
@@ -126,8 +124,45 @@ impl Tree {
         Ok(Tree { entries })
     }
 
+    /// Hashes the stored form directly into SHA-256 through a stack buffer, without allocating `encode()`.
     pub fn hash(&self) -> Hash {
-        Hash::of_parts(&[b"tree\0", &self.encode()])
+        let mut sha = Sha256::new();
+        let mut buf = [0u8; 4096];
+        buf[..5].copy_from_slice(b"tree\0");
+        let mut pos = 5;
+        for e in &self.entries {
+            let (letter, hash) = entry_parts(&e.node);
+            let name = e.name.as_bytes();
+            let need = 1 + name.len() + 1 + 32;
+            if need > buf.len() - pos {
+                sha.update(&buf[..pos]);
+                pos = 0;
+                if need > buf.len() {
+                    sha.update([letter]);
+                    sha.update(name);
+                    sha.update([0]);
+                    sha.update(hash);
+                    continue;
+                }
+            }
+            buf[pos] = letter;
+            pos += 1;
+            buf[pos..pos + name.len()].copy_from_slice(name);
+            pos += name.len();
+            buf[pos] = 0;
+            pos += 1;
+            buf[pos..pos + 32].copy_from_slice(hash);
+            pos += 32;
+        }
+        sha.update(&buf[..pos]);
+        Hash(sha.finalize().into())
+    }
+}
+
+fn entry_parts(node: &Node) -> (u8, &[u8; 32]) {
+    match node {
+        Node::Dir(hash) => (b'd', &hash.0),
+        Node::File(file) => (file.kind.word().as_bytes()[0], &file.hash.0),
     }
 }
 
