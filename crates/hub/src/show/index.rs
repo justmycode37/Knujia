@@ -155,7 +155,13 @@ impl Index {
                 })?;
                 state.done = left[texts.len() - 1].path.clone();
                 left = &left[texts.len()..];
-                let rows: Vec<_> = texts.into_par_iter().filter_map(|(id, path, text)| Some((row(Kind::File, id?), text.map(|text| file_words(path, &text)).unwrap_or_default()))).collect();
+                let rows: Vec<_> = texts
+                    .into_par_iter()
+                    .map_init(words::Words::default, |bag, (id, path, text)| {
+                        Some((row(Kind::File, id?), text.map(|text| file_words_with(bag, path, &text)).unwrap_or_default()))
+                    })
+                    .flatten()
+                    .collect();
                 self.write(&rows, state)?;
             }
             state.tree = state.to;
@@ -168,13 +174,20 @@ impl Index {
     }
 
     fn texts(&self, project: &Project, state: &mut State, end: Instant) -> Result<()> {
+        let mut bag = words::Words::default();
         for (i, (kind, sql)) in TEXTS.into_iter().enumerate() {
             // At least once, however little time there is: what was just said has to be found.
             loop {
                 let found = project.read(|view| view.rows::<(i64, i64, String)>(sql, state.texts[i]))?;
                 let Some(last) = found.last() else { break };
                 state.texts[i] = (last.0, last.1);
-                let rows: Vec<_> = found.iter().map(|(_, id, text)| (row(kind, *id), distinct(words::of(text)))).collect();
+                let rows: Vec<_> = found
+                    .iter()
+                    .map(|(_, id, text)| {
+                        bag.push_text(text);
+                        (row(kind, *id), bag.finish(MOST_WORDS))
+                    })
+                    .collect();
                 self.write(&rows, state)?;
                 if Instant::now() > end {
                     break;
@@ -239,29 +252,36 @@ fn row(kind: Kind, id: i64) -> i64 {
     kind as i64 * IDS + id
 }
 
-/// Everything a file can be found by.
-fn file_words(path: &str, text: &[u8]) -> String {
-    let mut found = words::of(path);
-    found.extend(path.split('/').map(words::path_part));
-    found.extend(path.rsplit('/').next().and_then(|name| name.rsplit_once('.')).map(|(stem, _)| words::path_part(stem)));
-    found.extend(path.match_indices('/').map(|(at, _)| words::path(&path[..at])).chain([words::path(path)]));
+/// Everything a file can be found by, reusing `bag`'s buffers across files.
+fn file_words_with(bag: &mut words::Words, path: &str, text: &[u8]) -> String {
+    bag.push_text(path);
+    for part in path.split('/') {
+        bag.push_path_part(part);
+    }
+    if let Some((stem, _)) = path.rsplit('/').next().and_then(|name| name.rsplit_once('.')) {
+        bag.push_path_part(stem);
+    }
+    for (at, _) in path.match_indices('/') {
+        bag.push_path(&path[..at]);
+    }
+    bag.push_path(path);
     if is_text(text) {
-        found.extend(words::of(&readable(text)));
+        bag.push_text(&readable(text));
         for name in knujia_code::outline(path, text).iter().filter_map(|s| words::last_name(&s.name)) {
-            found.push(words::defines(name));
-            found.extend(words::of(name).iter().map(|word| words::in_name(word)));
+            bag.push_defines(name);
+            bag.push_in_name(name);
         }
     }
-    distinct(found)
+    bag.finish(MOST_WORDS)
+}
+
+#[cfg(test)]
+fn file_words(path: &str, text: &[u8]) -> String {
+    file_words_with(&mut words::Words::default(), path, text)
 }
 
 /// Data can have a different word in every line. Nobody looks for all of them.
 const MOST_WORDS: usize = 20_000;
-
-fn distinct(words: Vec<String>) -> String {
-    let words: BTreeSet<String> = words.into_iter().collect();
-    words.into_iter().take(MOST_WORDS).collect::<Vec<_>>().join(" ")
-}
 
 #[cfg(test)]
 mod tests {
@@ -520,9 +540,13 @@ mod tests {
         for i in (0..25_000).rev() {
             many.push_str(&format!("w{:05} ", i));
         }
-        assert_eq!(distinct(words::of(&many)), ref_distinct(ref_of(&many)));
+        assert_eq!(words::distinct_joined(&many, MOST_WORDS), ref_distinct(ref_of(&many)));
         assert_eq!(file_words("src/many.txt", many.as_bytes()), ref_file_words("src/many.txt", many.as_bytes()));
-        assert_eq!(distinct(words::of(&many)).split(' ').count(), MOST_WORDS);
+        assert_eq!(words::distinct_joined(&many, MOST_WORDS).split(' ').count(), MOST_WORDS);
+        let mut collected = BTreeSet::new();
+        words::collect_into(&many, &mut collected);
+        let collected_joined: String = collected.into_iter().take(MOST_WORDS).collect::<Vec<_>>().join(" ");
+        assert_eq!(collected_joined, ref_distinct(ref_of(&many)));
 
         // Hostile inputs: 100k underscores and 200k-byte single identifier must stay linear and not panic.
         let hostile = format!("{} {} valid_token", "_".repeat(100_000), "x".repeat(200_000));
@@ -556,10 +580,14 @@ mod tests {
                 "seed={seed:#x} case={case} text={text:?}"
             );
             assert_eq!(
-                distinct(words::of(&text)),
+                words::distinct_joined(&text, MOST_WORDS),
                 ref_distinct(ref_of(&text)),
                 "seed={seed:#x} case={case} text={text:?}"
             );
+            let mut set = BTreeSet::new();
+            words::collect_into(&text, &mut set);
+            let via_set = set.into_iter().take(MOST_WORDS).collect::<Vec<_>>().join(" ");
+            assert_eq!(via_set, ref_distinct(ref_of(&text)), "collect_into seed={seed:#x} case={case} text={text:?}");
         }
     }
 
@@ -855,9 +883,9 @@ mod tests {
         let mut samples = Vec::with_capacity(5);
         for _ in 0..5 {
             let start = Instant::now();
-            let got = distinct(words::of(&text));
+            let got = words::distinct_joined(&text, MOST_WORDS);
             let elapsed = start.elapsed();
-            assert_eq!(got.len(), expected.len());
+            assert_eq!(got, expected);
             samples.push(elapsed.as_secs_f64() * 1000.0);
         }
         samples.sort_by(f64::total_cmp);
