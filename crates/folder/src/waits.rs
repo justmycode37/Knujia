@@ -328,10 +328,36 @@ pub fn waits(state: &Path, own: &Own) -> Result<Waits> {
 
 /// Which of these, by [`fold_name`], is above or below this path, or has the same name on a Mac.
 pub fn in_the_way<'a>(stays: &'a BTreeMap<String, String>, path: &str) -> Option<&'a String> {
+    if stays.is_empty() {
+        return None;
+    }
     let path = fold_name(path);
-    let above = path.match_indices('/').map(|(end, _)| &path[..end]).chain(cfg!(target_os = "macos").then_some(&*path)).find_map(|above| stays.get(above));
+    if let Some(found) = path
+        .match_indices('/')
+        .map(|(end, _)| &path[..end])
+        .chain(cfg!(target_os = "macos").then_some(&*path))
+        .find_map(|above| stays.get(above))
+    {
+        return Some(found);
+    }
+    let mut buf = [0u8; 256];
+    if path.len() < buf.len() {
+        buf[..path.len()].copy_from_slice(path.as_bytes());
+        buf[path.len()] = b'/';
+        if let Ok(below) = std::str::from_utf8(&buf[..path.len() + 1]) {
+            return stays
+                .range::<str, _>((std::ops::Bound::Included(below), std::ops::Bound::Unbounded))
+                .next()
+                .filter(|(stays, _)| stays.starts_with(below))
+                .map(|(_, stays)| stays);
+        }
+    }
     let below = format!("{path}/");
-    above.or_else(|| stays.range(below.clone()..).next().filter(|(stays, _)| stays.starts_with(&below)).map(|(_, stays)| stays))
+    stays
+        .range::<str, _>((std::ops::Bound::Included(below.as_str()), std::ops::Bound::Unbounded))
+        .next()
+        .filter(|(stays, _)| stays.starts_with(&below))
+        .map(|(_, stays)| stays)
 }
 
 fn now(file: Option<FileRef>) -> Option<Now> {
@@ -432,26 +458,49 @@ impl Locked<'_> {
     /// The links in a directory that the index doesn't have. No program looks for something that lies deeper, and
     /// what the project has takes nothing away from the number of names. Those at the top come first.
     fn hidden_links(&self, dir: &str) -> Vec<String> {
-        let (mut links, mut left, mut todo) = (vec![], MOST_HIDDEN, VecDeque::from([(dir.to_string(), self.index.files().dir(dir), 1)]));
+        let (mut links, mut left, mut todo) = (vec![], MOST_HIDDEN, VecDeque::from([(dir.to_string(), self.index.files().dir(dir), 1u8)]));
+        let mut way = Way::new(self.root.as_fd());
+        let mut probe = String::new();
         while let Some((dir, known, depth)) = todo.pop_front() {
-            let mut way = Way::new(self.root.as_fd());
-            let inside = if dir.is_empty() { String::new() } else { format!("{dir}/") };
-            let Ok(Some((at, _))) = way.to(&format!("{inside}x")) else { continue };
-            for (name, what, _) in disk::list(at).unwrap_or_default() {
-                let Ok(name) = String::from_utf8(name) else { continue };
-                if is_reserved_name(&name) || known.is_some_and(|known| known.files.contains_key(&*name)) {
-                    continue;
+            probe.clear();
+            if !dir.is_empty() {
+                probe.push_str(&dir);
+                probe.push('/');
+            }
+            let prefix_len = probe.len();
+            probe.push('x');
+            let Ok(Some((at, _))) = way.to(&probe) else { continue };
+            let inside = &probe[..prefix_len];
+            let mut stopped = false;
+            let _ = visit_dir_entries(at, |name, kind| {
+                if is_reserved_name(name) || known.is_some_and(|known| known.files.contains_key(name)) {
+                    return true;
                 }
-                let below = known.and_then(|known| known.dirs.get(&*name));
+                let below = known.and_then(|known| known.dirs.get(name));
                 left -= usize::from(below.is_none());
                 if left == 0 {
-                    return links;
+                    stopped = true;
+                    return false;
                 }
-                match what {
-                    What::File(Kind::Link) => links.push(format!("{inside}{name}")),
-                    What::Dir if depth < 3 => todo.push_back((format!("{inside}{name}"), below, depth + 1)),
+                match kind {
+                    EntryKind::Link => {
+                        let mut full = String::with_capacity(prefix_len + name.len());
+                        full.push_str(inside);
+                        full.push_str(name);
+                        links.push(full);
+                    }
+                    EntryKind::Dir if depth < 3 => {
+                        let mut full = String::with_capacity(prefix_len + name.len());
+                        full.push_str(inside);
+                        full.push_str(name);
+                        todo.push_back((full, below, depth + 1));
+                    }
                     _ => {}
                 }
+                true
+            });
+            if stopped {
+                return links;
             }
         }
         links
@@ -809,12 +858,14 @@ impl Locked<'_> {
             }
         }
         // Whatever would take the place of something that stays has to wait with it.
-        let stays = waits.values().filter(|wait| wait.file.is_none() && !to.files.contains_key(&wait.path)).map(|wait| (fold_name(&wait.path).into(), wait.path.clone())).collect();
-        let in_its_place: Vec<(String, String)> = to.files.iter().filter(|(_, file)| file.is_some()).filter_map(|(path, _)| Some((path.clone(), in_the_way(&stays, path)?.clone()))).collect();
-        for (path, stays) in in_its_place {
-            let (file, had) = (to.files.remove(&path).flatten(), had(&path));
-            to.left_out.insert(path.clone(), file);
-            waits.insert(path.clone(), Wait { path, file, had, by: format!("it would take the place of {}", shown(&leading(&stays))), to: None });
+        let stays: BTreeMap<String, String> = waits.values().filter(|wait| wait.file.is_none() && !to.files.contains_key(&wait.path)).map(|wait| (fold_name(&wait.path).into(), wait.path.clone())).collect();
+        if !stays.is_empty() {
+            let in_its_place: Vec<(String, String)> = to.files.iter().filter(|(_, file)| file.is_some()).filter_map(|(path, _)| Some((path.clone(), in_the_way(&stays, path)?.clone()))).collect();
+            for (path, stays) in in_its_place {
+                let (file, had) = (to.files.remove(&path).flatten(), had(&path));
+                to.left_out.insert(path.clone(), file);
+                waits.insert(path.clone(), Wait { path, file, had, by: format!("it would take the place of {}", shown(&leading(&stays))), to: None });
+            }
         }
         self.write_waits(waits)?;
         self.index.learn(&change);
@@ -1663,6 +1714,91 @@ mod pushes_away_tests {
             }
             let med = median_ms(&mut times);
             eprintln!("pushes_away_single_cold_in_big_dir median: {:.4} ms ({:.1} us, runs_ms: {:?})", med, med * 1000.0, times);
+        }
+    }
+
+    #[test]
+    fn in_the_way_and_hidden_links_match_original_implementations() {
+        fn in_the_way_ref<'a>(stays: &'a BTreeMap<String, String>, path: &str) -> Option<&'a String> {
+            let path = fold_name(path);
+            let above = path.match_indices('/').map(|(end, _)| &path[..end]).chain(cfg!(target_os = "macos").then_some(&*path)).find_map(|above| stays.get(above));
+            let below = format!("{path}/");
+            above.or_else(|| stays.range(below.clone()..).next().filter(|(stays, _)| stays.starts_with(&below)).map(|(_, stays)| stays))
+        }
+
+        fn hidden_links_ref(locked: &Locked<'_>, dir: &str) -> Vec<String> {
+            let (mut links, mut left, mut todo) = (vec![], MOST_HIDDEN, VecDeque::from([(dir.to_string(), locked.index.files().dir(dir), 1)]));
+            while let Some((dir, known, depth)) = todo.pop_front() {
+                let mut way = Way::new(locked.root.as_fd());
+                let inside = if dir.is_empty() { String::new() } else { format!("{dir}/") };
+                let Ok(Some((at, _))) = way.to(&format!("{inside}x")) else { continue };
+                for (name, what, _) in disk::list(at).unwrap_or_default() {
+                    let Ok(name) = String::from_utf8(name) else { continue };
+                    if is_reserved_name(&name) || known.is_some_and(|known| known.files.contains_key(&*name)) {
+                        continue;
+                    }
+                    let below = known.and_then(|known| known.dirs.get(&*name));
+                    left -= usize::from(below.is_none());
+                    if left == 0 {
+                        return links;
+                    }
+                    match what {
+                        What::File(Kind::Link) => links.push(format!("{inside}{name}")),
+                        What::Dir if depth < 3 => todo.push_back((format!("{inside}{name}"), below, depth + 1)),
+                        _ => {}
+                    }
+                }
+            }
+            links
+        }
+
+        // Empty `stays`.
+        let empty = BTreeMap::new();
+        for p in ["", "a", "a/b/c", ".CLAUDE/settings.json"] {
+            assert_eq!(in_the_way(&empty, p), in_the_way_ref(&empty, p), "empty stays {p:?}");
+        }
+
+        // Populated `stays` including hyphenated siblings (`foo-bar` vs `foo/bar`), case-folding, Unicode, and >256-byte paths.
+        let raw_stays = [".claude/settings.json", "foo-bar", "foo/baz", "Web/App", "caf\u{00e9}/a"];
+        let stays: BTreeMap<String, String> = raw_stays.iter().map(|s| (fold_name(s).into(), (*s).to_string())).collect();
+        let long_path = format!("{}/x", "a/".repeat(150));
+        let queries = [
+            "",
+            ".claude",
+            ".CLAUDE",
+            ".claude/settings.json",
+            ".claude/settings.json/child",
+            "foo",
+            "foo-bar",
+            "foo-bar/sub",
+            "web",
+            "WEB/app/index.ts",
+            "caf\u{0065}\u{0301}",
+            "caf\u{00e9}/a/b",
+            "other/path",
+            long_path.as_str(),
+        ];
+        for q in queries {
+            assert_eq!(in_the_way(&stays, q), in_the_way_ref(&stays, q), "in_the_way {q:?}");
+        }
+
+        // `hidden_links` equivalence across root, nested dirs, depth 1..4, tracked files, and reserved names.
+        let dir = tempfile::tempdir().unwrap();
+        write_file(dir.path(), "tracked/a.txt", b"a");
+        make_link(dir.path(), "tracked/known_link", "../x");
+        let folder = Folder::open(dir.path(), dir.path().join(".knujia")).unwrap();
+        let mut locked = folder.lock(Duration::ZERO).unwrap();
+        locked.scan(None).unwrap();
+
+        make_link(dir.path(), "top_link", "tracked");
+        make_link(dir.path(), "d1/l1", "../tracked");
+        make_link(dir.path(), "d1/d2/l2", "../../tracked");
+        make_link(dir.path(), "d1/d2/d3/l3_too_deep", "../../../tracked");
+        make_link(dir.path(), "tracked/hidden_link", "../d1");
+        make_link(dir.path(), ".git/ignored_reserved_link", "../d1");
+
+        for start in ["", "d1", "d1/d2", "tracked", "missing"] {
+            assert_eq!(locked.hidden_links(start), hidden_links_ref(&locked, start), "hidden_links({start:?})");
         }
     }
 }
