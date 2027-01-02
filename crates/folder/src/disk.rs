@@ -4,6 +4,7 @@
 use knujia_core::objects::{FileRef, Kind, MAX_FILE};
 use knujia_core::paths::MOST_DIRS;
 use knujia_core::{Hash, Result, fail};
+use rayon::prelude::*;
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, RenameFlags, Timespec, Timestamps};
 use rustix::path::Arg;
@@ -13,6 +14,7 @@ use std::ffi::CString;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::OnceLock;
 #[cfg(target_os = "macos")]
 use unicode_normalization::UnicodeNormalization;
 
@@ -386,39 +388,134 @@ pub fn remove_dir(at: BorrowedFd, name: impl Arg) -> bool {
     matches!(rustix::fs::unlinkat(at, name, AtFlags::REMOVEDIR), Ok(()) | Err(Errno::NOENT))
 }
 
+/// Maximum depth at which sibling subdirectories are removed in parallel.
+const PARALLEL_DEPTH: usize = 6;
+
 /// Removes everything that has this name, and doesn't mind if there is nothing. Somebody else may have
 /// made it, with any number of directories in each other: this calls itself for each, and holds it
 /// open. So what lies too deep is first moved to the top.
 pub fn remove_all(at: BorrowedFd, name: impl Arg + Copy) -> Io<()> {
-    let Some(top) = open_any(at, name)? else { return remove(at, name) };
-    while empty(top.as_fd(), top.as_fd(), 0)? {}
-    if remove_dir(at, name) { Ok(()) } else { Err(Errno::NOTEMPTY) }
+    let Some(top) = open_any(at, name, || Ok(()))? else {
+        return remove_entry(at, name, || Ok(()));
+    };
+    while empty(top.as_fd(), top.as_fd(), 0, true)? {}
+    drop(top);
+    remove_empty_dir(at, name, || Ok(()))
 }
 
 /// Says whether something new is at the top now.
-fn empty(dir: BorrowedFd, top: BorrowedFd, depth: usize) -> Io<bool> {
-    let mut moved = false;
-    for (name, may_be_dir) in names(dir)? {
-        let Some(below) = (if may_be_dir { open_any(dir, &*name)? } else { None }) else {
-            remove(dir, &*name).or_else(|_| {
-                unlock(dir, &*name);
-                remove(dir, &*name)
-            })?;
-            continue;
-        };
-        if depth < MOST_DIRS {
-            moved |= empty(below.as_fd(), top, depth + 1)?;
-            if !remove_dir(dir, &*name) {
-                return Err(Errno::NOTEMPTY);
-            }
+fn empty(dir: BorrowedFd, top: BorrowedFd, depth: usize, parallel: bool) -> Io<bool> {
+    let unlocked = OnceLock::new();
+    let unlock_self = || -> Io<()> { *unlocked.get_or_init(|| unlock_fd(dir)) };
+    let entries = match names(dir) {
+        Err(Errno::ACCESS | Errno::PERM) => {
+            unlock_self()?;
+            names(dir)?
+        }
+        entries => entries?,
+    };
+    let mut subdirs = Vec::new();
+    for (name, may_be_dir) in entries {
+        if may_be_dir {
+            subdirs.push(name);
         } else {
-            let mut random = [0; 8];
-            getrandom::fill(&mut random).map_err(|_| Errno::IO)?;
-            rustix::fs::renameat(dir, &*name, top, format!("{:x}", u64::from_le_bytes(random)))?;
-            moved = true;
+            remove_entry(dir, &*name, unlock_self)?;
         }
     }
+    if subdirs.is_empty() {
+        return Ok(false);
+    }
+    if depth >= MOST_DIRS {
+        return lift_subdirs(dir, top, subdirs, unlock_self);
+    }
+    if parallel && subdirs.len() >= 2 && depth < PARALLEL_DEPTH {
+        // Once a level has enough branches to keep cores busy, stop nesting parallel fan-out to
+        // avoid parent-directory lock contention and extra stack usage.
+        let child_parallel = subdirs.len() < 8;
+        empty_subdirs_parallel(dir, top, depth, child_parallel, subdirs, &unlocked)
+    } else {
+        empty_subdirs_serial(dir, top, depth, parallel, subdirs, unlock_self)
+    }
+}
+
+fn empty_subdirs_serial(dir: BorrowedFd, top: BorrowedFd, depth: usize, parallel: bool, subdirs: Vec<CString>, unlock_self: impl Fn() -> Io<()>) -> Io<bool> {
+    let mut moved = false;
+    for name in subdirs {
+        moved |= remove_subdir(dir, top, depth, parallel, &name, &unlock_self)?;
+    }
     Ok(moved)
+}
+
+// Kept out of `empty`'s stack frame so deep single-chain trees fit in small thread stacks.
+#[inline(never)]
+fn empty_subdirs_parallel(dir: BorrowedFd, top: BorrowedFd, depth: usize, child_parallel: bool, subdirs: Vec<CString>, unlocked: &OnceLock<Io<()>>) -> Io<bool> {
+    let unlock_self = || -> Io<()> { *unlocked.get_or_init(|| unlock_fd(dir)) };
+    subdirs.into_par_iter().map(|name| remove_subdir(dir, top, depth, child_parallel, &name, unlock_self)).try_reduce(|| false, |a, b| Ok(a | b))
+}
+
+fn remove_subdir(dir: BorrowedFd, top: BorrowedFd, depth: usize, child_parallel: bool, name: &CString, unlock_self: impl Fn() -> Io<()>) -> Io<bool> {
+    let Some(below) = open_any(dir, name.as_c_str(), &unlock_self)? else {
+        remove_entry(dir, name.as_c_str(), &unlock_self)?;
+        return Ok(false);
+    };
+    let moved = empty(below.as_fd(), top, depth + 1, child_parallel)?;
+    drop(below);
+    remove_empty_dir(dir, name.as_c_str(), &unlock_self)?;
+    Ok(moved)
+}
+
+fn lift_subdirs(dir: BorrowedFd, top: BorrowedFd, subdirs: Vec<CString>, unlock_self: impl Fn() -> Io<()>) -> Io<bool> {
+    let mut moved = false;
+    for name in subdirs {
+        let Some(below) = open_any(dir, name.as_c_str(), &unlock_self)? else {
+            remove_entry(dir, name.as_c_str(), &unlock_self)?;
+            continue;
+        };
+        drop(below);
+        let mut random = [0; 8];
+        getrandom::fill(&mut random).map_err(|_| Errno::IO)?;
+        let target = format!("{:x}", u64::from_le_bytes(random));
+        if let Err(e) = rustix::fs::renameat(dir, name.as_c_str(), top, &target) {
+            if matches!(e, Errno::ACCESS | Errno::PERM) {
+                unlock_self()?;
+                unlock_fd(top)?;
+                unlock(dir, name.as_c_str());
+                rustix::fs::renameat(dir, name.as_c_str(), top, &target)?;
+            } else {
+                return Err(e);
+            }
+        }
+        moved = true;
+    }
+    Ok(moved)
+}
+
+fn remove_entry(dir: BorrowedFd, name: impl Arg + Copy, unlock_parent: impl FnOnce() -> Io<()>) -> Io<()> {
+    match remove(dir, name) {
+        Err(Errno::ACCESS | Errno::PERM) => {
+            unlock_parent()?;
+            unlock(dir, name);
+            remove(dir, name)
+        }
+        done => done,
+    }
+}
+
+fn remove_empty_dir(dir: BorrowedFd, name: impl Arg + Copy, unlock_parent: impl FnOnce() -> Io<()>) -> Io<()> {
+    match rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR) {
+        Ok(()) | Err(Errno::NOENT) => Ok(()),
+        Err(Errno::ACCESS | Errno::PERM) => {
+            unlock_parent()?;
+            unlock(dir, name);
+            match rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR) {
+                Ok(()) | Err(Errno::NOENT) => Ok(()),
+                Err(Errno::NOTEMPTY | Errno::EXIST) => Err(Errno::NOTEMPTY),
+                Err(e) => Err(e),
+            }
+        }
+        Err(Errno::NOTEMPTY | Errno::EXIST) => Err(Errno::NOTEMPTY),
+        Err(e) => Err(e),
+    }
 }
 
 /// What is in a directory. [`list`] asks more, and on macOS somebody can forbid to ask it.
@@ -427,40 +524,85 @@ fn names(dir: BorrowedFd) -> Io<Vec<(CString, bool)>> {
     entries.map(|entry| entry.map(|entry| (entry.file_name().to_owned(), matches!(entry.file_type(), FileType::Directory | FileType::Unknown)))).collect()
 }
 
-/// Opens a directory of ours that somebody may have closed or locked.
-fn open_any(at: BorrowedFd, name: impl Arg + Copy) -> Io<Option<OwnedFd>> {
+/// Opens a directory, unlocking it only if the fast path is denied.
+fn open_any(at: BorrowedFd, name: impl Arg + Copy, unlock_parent: impl FnOnce() -> Io<()>) -> Io<Option<OwnedFd>> {
+    match open_dir(at, name) {
+        Err(Errno::ACCESS | Errno::PERM) => {
+            unlock_parent()?;
+            unlock_and_open_dir(at, name)
+        }
+        dir => dir,
+    }
+}
+
+/// Unlocks and opens a directory that refused normal opening.
+fn unlock_and_open_dir(at: BorrowedFd, name: impl Arg + Copy) -> Io<Option<OwnedFd>> {
     unlock(at, name);
     let dir = match open_dir(at, name) {
-        Err(Errno::ACCESS) => {
+        Err(Errno::ACCESS | Errno::PERM) => {
             #[cfg(target_os = "macos")]
-            rustix::fs::chmodat(at, name, Mode::RWXU, AtFlags::SYMLINK_NOFOLLOW)?;
+            match rustix::fs::chmodat(at, name, Mode::RWXU, AtFlags::SYMLINK_NOFOLLOW) {
+                Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return Ok(None),
+                done => done?,
+            }
             // Linux can't do that without following links, but it can hold a closed directory, and
             // this is a name for what is held.
             #[cfg(not(target_os = "macos"))]
             {
                 use std::os::fd::AsRawFd;
-                let held = rustix::fs::openat(at, name, OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?;
+                let held = match rustix::fs::openat(at, name, OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()) {
+                    Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return Ok(None),
+                    held => held?,
+                };
                 rustix::fs::chmod(format!("/proc/self/fd/{}", held.as_raw_fd()), Mode::RWXU)?;
             }
-            open_dir(at, name)
+            open_dir(at, name)?
         }
-        dir => dir,
-    }?;
-    dir.iter().try_for_each(|dir| open_up(dir.as_fd()))?;
+        dir => dir?,
+    };
+    if let Some(dir) = &dir {
+        open_up(dir.as_fd())?;
+    }
     Ok(dir)
+}
+
+#[cfg(target_os = "macos")]
+const ACL_EXTENDED: libc::c_uint = 0x100;
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn lchflags(path: *const libc::c_char, flags: u32) -> libc::c_int;
+    fn acl_init(count: libc::c_int) -> *mut libc::c_void;
+    fn acl_set_file(path: *const libc::c_char, kind: libc::c_uint, list: *mut libc::c_void) -> libc::c_int;
+    fn acl_set_fd_np(fd: libc::c_int, list: *mut libc::c_void, kind: libc::c_uint) -> libc::c_int;
+    fn acl_free(list: *mut libc::c_void) -> libc::c_int;
+}
+
+/// Clears flags, ACLs, and restrictive permissions on an already-open directory descriptor.
+#[cfg(target_os = "macos")]
+fn unlock_fd(dir: BorrowedFd) -> Io<()> {
+    use rustix::fd::AsRawFd;
+    // SAFETY: `dir` is an open directory descriptor, and the list is freed once.
+    unsafe {
+        libc::fchflags(dir.as_raw_fd(), 0);
+        let nobody = acl_init(0);
+        if !nobody.is_null() {
+            acl_set_fd_np(dir.as_raw_fd(), nobody, ACL_EXTENDED);
+            acl_free(nobody);
+        }
+    }
+    open_up(dir)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn unlock_fd(dir: BorrowedFd) -> Io<()> {
+    open_up(dir)
 }
 
 /// On macOS a file can be locked, or have a list of who may not remove it, and its owner is on it.
 /// If this fails, so does whatever needs it.
 #[cfg(target_os = "macos")]
 fn unlock(at: BorrowedFd, name: impl Arg + Copy) {
-    unsafe extern "C" {
-        fn lchflags(path: *const libc::c_char, flags: u32) -> libc::c_int;
-        fn acl_init(count: libc::c_int) -> *mut libc::c_void;
-        fn acl_set_file(path: *const libc::c_char, kind: libc::c_uint, list: *mut libc::c_void) -> libc::c_int;
-        fn acl_free(list: *mut libc::c_void) -> libc::c_int;
-    }
-    const EXTENDED: libc::c_uint = 0x100;
     // Neither call takes an open directory, but each has a path by its number, whatever leads there.
     let Ok(path) = rustix::fs::fstat(at).and_then(|dir| {
         let mut path = format!("/.vol/{}/{}/", dir.st_dev, dir.st_ino).into_bytes();
@@ -477,7 +619,7 @@ fn unlock(at: BorrowedFd, name: impl Arg + Copy) {
         lchflags(path.as_ptr(), 0);
         let nobody = if is_link { std::ptr::null_mut() } else { acl_init(0) };
         if !nobody.is_null() {
-            acl_set_file(path.as_ptr(), EXTENDED, nobody);
+            acl_set_file(path.as_ptr(), ACL_EXTENDED, nobody);
             acl_free(nobody);
         }
     }
