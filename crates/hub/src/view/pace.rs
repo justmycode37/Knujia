@@ -2,7 +2,6 @@
 
 use super::{Faces, HOUR, Mood, taken_back, title_and_say};
 use crate::project::{Project, View};
-use crate::rows::Json;
 use knujia_core::Result;
 use knujia_core::ids::ChangeId;
 use knujia_core::time::Millis;
@@ -72,13 +71,18 @@ impl Project {
             let sql = "SELECT id, at, agent, people, summary, ifnull(added, 0), ifnull(removed, 0), detail
                        FROM changes INDEXED BY changes_at
                        WHERE at BETWEEN ?1 AND ?2 AND kind <> 'start'";
-            for (id, at, agent, words, summary, added, removed, Json(detail)) in
-                view.rows::<(ChangeId, Millis, String, String, String, i64, i64, Json<Map<String, Value>>)>(sql, (begins - zone, now))?
+            for (id, at, agent, words, summary, added, removed, raw_detail) in
+                view.rows::<(ChangeId, Millis, String, String, String, i64, i64, String)>(sql, (begins - zone, now))?
             {
                 if !gone.contains(&id) {
                     let title = title_and_say(if words.is_empty() { &summary } else { &words }).0.into();
                     pace.lines = (pace.lines.0 + added, pace.lines.1 + removed);
-                    let n = people.author(&agent, &detail, Mood::Landed).n;
+                    let n = if raw_detail == "{}" {
+                        people.face(&agent, Mood::Landed).n
+                    } else {
+                        let detail: Map<String, Value> = serde_json::from_str(&raw_detail)?;
+                        people.author(&agent, &detail, Mood::Landed).n
+                    };
                     pace.columns[((at + zone - begins) / each) as usize].push(Square { id, title, agent, n, at, added, removed });
                 }
             }

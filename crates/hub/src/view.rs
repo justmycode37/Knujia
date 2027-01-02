@@ -198,35 +198,17 @@ impl Project {
     pub fn today(&self, since: Millis) -> Result<Today> {
         self.read(|view| {
             let people = Faces::read(view)?;
-            let all = landed(view)?;
-            let mut groups: Vec<(Option<TaskId>, Sum, Vec<ChangeId>)> = vec![];
-            let mut of: HashMap<TaskId, Option<usize>> = HashMap::new();
-            for (id, _, task, added, removed) in &all {
-                let has_room = groups.len() < LOOKED_AT;
-                // The newest of a task says where it stands. One without room is known too, so it isn't begun again.
-                let at = task.and_then(|task| of.get(&task).copied()).unwrap_or_else(|| {
-                    let new = has_room.then_some(groups.len());
-                    task.map(|task| of.insert(task, new));
-                    if has_room {
-                        groups.push((*task, Sum::default(), vec![]));
-                    }
-                    new
-                });
-                if let Some(at) = at {
-                    let (_, sum, ids) = &mut groups[at];
-                    *sum = Sum { changes: sum.changes + 1, added: sum.added + added, removed: sum.removed + removed };
-                    ids.push(*id);
-                }
-            }
+            let gone = taken_back(view)?;
+            let groups = recent_groups(view, &gone)?;
             let done = |(task, sum, ids): (Option<TaskId>, Sum, Vec<ChangeId>)| {
-                let changes: Vec<Landed> = ids.iter().take(LOOKED_AT).map(|id| Ok(change(&people, &view.get_change(*id)?))).collect::<Result<_>>()?;
-                let title = match task.filter(|_| ids.len() > 1) {
+                let changes: Vec<Landed> = ids.iter().map(|id| read_landed(view, &people, *id)).collect::<Result<_>>()?;
+                let title = match task.filter(|_| sum.changes > 1) {
                     Some(task) => sentence(&view.task(task)?),
                     None => changes[0].title.clone(),
                 };
                 Ok(Done { title, sum, changes })
             };
-            let new = all.iter().filter(|(_, at, ..)| *at > since).count();
+            let new = count_new(view, since, &gone)?;
             let waiting = view.all::<Task>("WHERE state = 'open' ORDER BY priority DESC, id", ())?;
             let tasks = waiting.iter().map(|t| ToDo { title: sentence(t), who: people.face(&t.made_by, Mood::Waiting), at: t.at });
             let guests = reviews::of_guests(view)?.into_iter().map(|s| ToDo { title: format!("Needs a yes: {}", s.summary), who: people.face(&s.agent, Mood::Waiting), at: s.at });
@@ -355,7 +337,7 @@ pub fn taken_back(view: &View) -> Result<HashSet<ChangeId>> {
 
 /// How many non-start changes have landed and are still there.
 /// Only `id = 1` is ever `ChangeKind::Start` (`Project::open_with`), so counting `changes_at` avoids scanning the table.
-pub(crate) fn count_landed(view: &View, gone: &HashSet<ChangeId>) -> Result<usize> {
+fn count_landed(view: &View, gone: &HashSet<ChangeId>) -> Result<usize> {
     let total: i64 = view.value("SELECT count(*) FROM changes INDEXED BY changes_at", ())?.unwrap_or(0);
     let has_start = view.value::<i64>("SELECT 1 FROM changes WHERE id = 1 AND kind = 'start'", ())?.is_some();
     let gone = gone.len() - usize::from(has_start && gone.contains(&ChangeId(1)));
@@ -384,13 +366,115 @@ fn newest_landed(view: &View, gone: &HashSet<ChangeId>) -> Result<Option<Millis>
     }
 }
 
-/// Everything that has landed and is still there, the newest first: when that was, for which task, and
-/// how many lines it added and removed.
-fn landed(view: &View) -> Result<Vec<(ChangeId, Millis, Option<TaskId>, i64, i64)>> {
-    let gone = taken_back(view)?;
-    let mut all = view.rows::<(ChangeId, Millis, Option<TaskId>, i64, i64)>("SELECT id, at, task, ifnull(added, 0), ifnull(removed, 0) FROM changes WHERE kind <> 'start' ORDER BY id DESC", ())?;
-    all.retain(|(id, ..)| !gone.contains(id));
-    Ok(all)
+/// How many non-start changes still on trunk have `at > since`.
+fn count_new(view: &View, since: Millis, gone: &HashSet<ChangeId>) -> Result<usize> {
+    let Some(min_at) = view.value::<Option<Millis>>("SELECT min(at) FROM changes", ())?.flatten() else {
+        return Ok(0);
+    };
+    if min_at > since {
+        return count_landed(view, gone);
+    }
+    let Some(max_at) = view.value::<Option<Millis>>("SELECT max(at) FROM changes", ())?.flatten() else {
+        return Ok(0);
+    };
+    if max_at <= since {
+        return Ok(0);
+    }
+    let at_count = view.value::<i64>("SELECT count(*) FROM changes INDEXED BY changes_at WHERE at > ?1", (since,))?.unwrap_or(0) as usize;
+    if gone.is_empty() {
+        let start_new = view.value::<i64>("SELECT 1 FROM changes WHERE id = 1 AND kind = 'start' AND at > ?1", (since,))?.is_some();
+        return Ok(at_count.saturating_sub(usize::from(start_new)));
+    }
+    if at_count <= gone.len() {
+        let ids: Vec<ChangeId> = view.column("SELECT id FROM changes INDEXED BY changes_at WHERE at > ?1 AND kind <> 'start'", (since,))?;
+        return Ok(ids.iter().filter(|id| !gone.contains(id)).count());
+    }
+    let start_new = view.value::<i64>("SELECT 1 FROM changes WHERE id = 1 AND kind = 'start' AND at > ?1", (since,))?.is_some();
+    let mut gone_new = 0;
+    for id in gone {
+        if view.value::<i64>("SELECT 1 FROM changes WHERE id = ?1 AND kind <> 'start' AND at > ?2", (id, since))?.is_some() {
+            gone_new += 1;
+        }
+    }
+    Ok(at_count.saturating_sub(usize::from(start_new) + gone_new))
+}
+
+/// The newest `LOOKED_AT` groups (each distinct task once, or an untasked change), with exact sums
+/// across all non-start changes still on trunk and up to `LOOKED_AT` newest change ids per group.
+fn recent_groups(view: &View, gone: &HashSet<ChangeId>) -> Result<Vec<(Option<TaskId>, Sum, Vec<ChangeId>)>> {
+    let mut groups: Vec<(Option<TaskId>, Sum, Vec<ChangeId>)> = vec![];
+    let mut of: HashMap<TaskId, usize> = HashMap::new();
+    let mut before = i64::MAX;
+    let mut limit = 64_i64;
+    let mut older_than: Option<ChangeId> = None;
+
+    loop {
+        let batch: Vec<(ChangeId, Option<TaskId>, i64, i64)> = view.rows(
+            "SELECT id, task, ifnull(added, 0), ifnull(removed, 0) FROM changes WHERE id <= ?1 AND kind <> 'start' ORDER BY id DESC LIMIT ?2",
+            (before, limit),
+        )?;
+        let full = batch.len() == limit as usize;
+        for &(id, task, added, removed) in &batch {
+            if gone.contains(&id) {
+                continue;
+            }
+            let at = match task {
+                Some(t) => match of.get(&t).copied() {
+                    Some(at) => Some(at),
+                    None if groups.len() < LOOKED_AT => {
+                        let at = groups.len();
+                        of.insert(t, at);
+                        groups.push((Some(t), Sum::default(), vec![]));
+                        Some(at)
+                    }
+                    None => None,
+                },
+                None if groups.len() < LOOKED_AT => {
+                    let at = groups.len();
+                    groups.push((None, Sum::default(), vec![]));
+                    Some(at)
+                }
+                None => None,
+            };
+            if let Some(at) = at {
+                let (_, sum, ids) = &mut groups[at];
+                *sum = Sum { changes: sum.changes + 1, added: sum.added + added, removed: sum.removed + removed };
+                if ids.len() < LOOKED_AT {
+                    ids.push(id);
+                }
+            }
+        }
+        let Some(&(last, ..)) = batch.last() else { break };
+        if !full {
+            break;
+        }
+        if groups.len() == LOOKED_AT {
+            older_than = Some(last);
+            break;
+        }
+        let Some(next) = last.0.checked_sub(1) else { break };
+        before = next;
+        limit = (limit * 2).min(4096);
+    }
+
+    if let Some(cursor) = older_than {
+        for (task, sum, ids) in &mut groups {
+            let Some(task) = *task else { continue };
+            for (id, added, removed) in view.rows::<(ChangeId, i64, i64)>(
+                "SELECT id, ifnull(added, 0), ifnull(removed, 0) FROM changes WHERE task = ?1 AND id < ?2 AND kind <> 'start' ORDER BY id DESC",
+                (task, cursor),
+            )? {
+                if !gone.contains(&id) {
+                    *sum = Sum { changes: sum.changes + 1, added: sum.added + added, removed: sum.removed + removed };
+                    if ids.len() < LOOKED_AT {
+                        ids.push(id);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(groups)
 }
 
 /// Some changes as people know them.
@@ -400,16 +484,36 @@ pub fn known(view: &View, changes: &[Change]) -> Result<Vec<Landed>> {
 }
 
 pub(crate) fn change(people: &Faces, c: &Change) -> Landed {
+    landed_row(people, c.id, c.at, &c.agent, &c.people, &c.summary, &c.detail)
+}
+
+fn landed_row(people: &Faces, id: ChangeId, at: Millis, agent: &str, words: &str, summary: &str, detail: &Map<String, Value>) -> Landed {
     // Old ones have a sentence of their own for people.
-    let (title, say) = title_and_say(if c.people.is_empty() { &c.summary } else { &c.people });
+    let (title, say) = title_and_say(if words.is_empty() { summary } else { words });
     Landed {
-        id: c.id,
-        at: c.at,
+        id,
+        at,
         title: title.into(),
         say,
-        who: people.author(&c.agent, &c.detail, Mood::Landed),
-        proof: c.detail.get("proof").and_then(|all| all.as_array()?.iter().filter(|p| proof::is_for_people(p)).find_map(Proof::read)),
+        who: people.author(agent, detail, Mood::Landed),
+        proof: detail.get("proof").and_then(|all| all.as_array()?.iter().filter(|p| proof::is_for_people(p)).find_map(Proof::read)),
     }
+}
+
+/// One landed change, reading only the columns shown in a list.
+fn read_landed(view: &View, people: &Faces, id: ChangeId) -> Result<Landed> {
+    let found = view.row::<(ChangeId, Millis, String, String, String, String)>(
+        "SELECT id, at, agent, people, summary, detail FROM changes WHERE id = ?1",
+        (id,),
+    )?;
+    let (id, at, agent, words, summary, raw_detail) =
+        found.ok_or_else(|| knujia_core::err!("not_found", "There is no {id} in this project.").status(404))?;
+    if raw_detail == "{}" {
+        let (title, say) = title_and_say(if words.is_empty() { &summary } else { &words });
+        return Ok(Landed { id, at, title: title.into(), say, who: people.face(&agent, Mood::Landed), proof: None });
+    }
+    let detail: Map<String, Value> = serde_json::from_str(&raw_detail)?;
+    Ok(landed_row(people, id, at, &agent, &words, &summary, &detail))
 }
 
 impl Proof {
@@ -704,12 +808,15 @@ mod tests {
     }
 
     #[test]
-    fn query_plans_for_glance_and_pace_use_indexes() {
+    fn query_plans_for_glance_pace_and_today_use_indexes() {
         let (_dir, project) = open_project();
         let plan = |sql: &str| -> String {
             let rows: Vec<(i64, i64, i64, String)> = project.read(|view| view.rows(&format!("EXPLAIN QUERY PLAN {sql}"), ())).unwrap();
             rows.into_iter().map(|(.., detail)| detail).collect::<Vec<_>>().join(" | ")
         };
+
+        let taken_back_plan = plan("SELECT change, undoes FROM submissions WHERE undoes IS NOT NULL AND change IS NOT NULL ORDER BY change DESC");
+        assert!(taken_back_plan.contains("submissions_undoes"), "taken_back_plan: {taken_back_plan}");
 
         let count_plan = plan("SELECT count(*) FROM changes INDEXED BY changes_at");
         assert!(count_plan.contains("COVERING INDEX changes_at"), "count_plan: {count_plan}");
@@ -728,6 +835,65 @@ mod tests {
 
         let window_plan = plan("SELECT id, at, agent, people, summary, ifnull(added, 0), ifnull(removed, 0), detail FROM changes INDEXED BY changes_at WHERE at BETWEEN 100 AND 200 AND kind <> 'start'");
         assert!(window_plan.contains("SEARCH changes USING INDEX changes_at") && !window_plan.contains("TEMP B-TREE"), "window_plan: {window_plan}");
+
+        let page_plan = plan("SELECT id, task, ifnull(added, 0), ifnull(removed, 0) FROM changes WHERE id <= 100 AND kind <> 'start' ORDER BY id DESC LIMIT 64");
+        assert!(page_plan.contains("SEARCH changes USING INTEGER PRIMARY KEY") && !page_plan.contains("TEMP B-TREE"), "page_plan: {page_plan}");
+
+        let task_plan = plan("SELECT id, ifnull(added, 0), ifnull(removed, 0) FROM changes WHERE task = 1 AND id < 100 AND kind <> 'start' ORDER BY id DESC");
+        assert!(task_plan.contains("SEARCH changes USING INDEX changes_task") && !task_plan.contains("TEMP B-TREE"), "task_plan: {task_plan}");
+
+        let min_at_plan = plan("SELECT min(at) FROM changes");
+        assert!(min_at_plan.contains("SEARCH changes USING COVERING INDEX changes_at"), "min_at_plan: {min_at_plan}");
+
+        let max_at_plan = plan("SELECT max(at) FROM changes");
+        assert!(max_at_plan.contains("SEARCH changes USING COVERING INDEX changes_at"), "max_at_plan: {max_at_plan}");
+
+        let new_count_plan = plan("SELECT count(*) FROM changes INDEXED BY changes_at WHERE at > 100");
+        assert!(new_count_plan.contains("SEARCH changes USING COVERING INDEX changes_at"), "new_count_plan: {new_count_plan}");
+
+        let new_ids_plan = plan("SELECT id FROM changes INDEXED BY changes_at WHERE at > 100 AND kind <> 'start'");
+        assert!(new_ids_plan.contains("SEARCH changes USING INDEX changes_at"), "new_ids_plan: {new_ids_plan}");
+    }
+
+    #[test]
+    fn tied_timestamps_across_chunks_and_no_start_row_match_reference() {
+        let (_dir, project) = open_project();
+        add_agent(&project, "ann", false, 100);
+        let ws = add_workspace(&project, "ann");
+        let base = 1_750_000_000_000_i64;
+
+        // 45 changes with the EXACT SAME `at` timestamp; undo the first 35 so `by_at` crosses a chunk boundary on tied `at`.
+        let mut ids = vec![];
+        for i in 0..45_i64 {
+            ids.push(insert_change(&project, None, "land", "ann", None, &format!("Same time {i}"), "", base, Some(1), Some(0)));
+        }
+        for id in &ids[..35] {
+            add_undo(&project, ws, "ann", *id, base);
+        }
+        assert_glance_matches(&project, "tied at across chunks");
+        assert_pace_matches(&project, base, 0, "tied at across chunks (10 live = BUSY)");
+        // Undo one more so only 9 remain live -> drops to daily mode across tied `at`.
+        add_undo(&project, ws, "ann", ids[35], base);
+        assert_pace_matches(&project, base, 0, "tied at across chunks (9 live = quiet)");
+        assert_today_matches(&project, base - 1, "tied at since=base-1");
+        assert_today_matches(&project, base, "tied at since=base");
+
+        // Convert `id = 1` from `'start'` to `'land'` (no Start row in table).
+        project.write(|tx| tx.run("UPDATE changes SET kind = 'land', agent = 'ann', at = ?1 WHERE id = 1", (base - DAY,))).unwrap();
+        // Exercise non-empty JSON `detail` (Git `origin`, `proof`, and whitespace-padded `{ }`).
+        project
+            .write(|tx| {
+                tx.run(r#"UPDATE changes SET detail = '{"origin":{"commit":"abc"}}' WHERE id = ?1"#, (ids[44],))?;
+                tx.run(r#"UPDATE changes SET detail = '{"proof":[{"kind":"number","text":"2 ms"}]}' WHERE id = ?1"#, (ids[43],))?;
+                tx.run(r#"UPDATE changes SET detail = '{ }' WHERE id = ?1"#, (ids[42],))?;
+                Ok(())
+            })
+            .unwrap();
+        assert_glance_matches(&project, "no start row");
+        assert_pace_matches(&project, base, 0, "no start row");
+        assert_today_matches(&project, 0, "no start row since=0");
+        assert_today_matches(&project, base - 2 * DAY, "no start row since=-2d");
+        assert_today_matches(&project, base - HOUR, "no start row since=-1h");
     }
 
     #[test]
