@@ -8,24 +8,112 @@ use crate::coming;
 use crate::days;
 use crate::made::for_the_team;
 use crate::marks::mark;
-use crate::page::{Page, alone, count, day, home, lines, many, time};
+use crate::page::{Page, alone, count, day, home, lines, many, time, version};
 use crate::people::look;
 use crate::proof::stage;
 use crate::task::task;
 use crate::team::team;
-use knujia_core::Result;
 use knujia_core::ids::{ChangeId, MessageId, Ref, parse_ref};
 use knujia_core::reply::written_out;
-use knujia_core::time::{Millis, now, zone};
+use knujia_core::time::{self, Millis, now, zone};
+use knujia_core::{Hash, Result};
 use knujia_hub::people::{Place as Found, Role};
 use knujia_hub::show::Visit;
 use knujia_hub::view::about::is_document;
 use knujia_hub::view::task::Purpose;
 use knujia_hub::view::{Done, Face, Glance, Landed, Since, Team, ToDo, Today};
-use knujia_hub::{Caller, Project};
+use knujia_hub::{Caller, Memory, Project};
 use maud::{Html, html};
+use std::collections::VecDeque;
+use std::fmt::Write as _;
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
-#[derive(Clone, Debug, PartialEq)]
+const HOUR: Millis = 3_600_000;
+const MAX_RECENT: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RenderKey {
+    who: String,
+    project: i64,
+    role: Role,
+    place: Place,
+    since: Millis,
+    for_others: bool,
+}
+
+/// Version stamp of a freshly rendered page for one user. Stores only hashes, bell counts, and
+/// booleans — never HTML or user data — so initial `/live` connect can skip redundant re-renders
+/// when the browser already holds matching `v=` versions at the same bell.
+#[derive(Clone)]
+pub(crate) struct RecentSnap {
+    pub bell: u64,
+    pub day: i64,
+    pub today_time: (i64, Millis, i64, bool, bool),
+    pub versions: Vec<(&'static str, String)>,
+    pub detail: RecentDetail,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecentDetail {
+    Plain,
+    Today { done_empty: bool, waiting_empty: bool, has_agents: bool, team_sig: Hash },
+    Change { id: ChangeId, lines_counted: bool },
+}
+
+static RECENT: LazyLock<Mutex<VecDeque<(Weak<Memory>, RenderKey, RecentSnap)>>> = LazyLock::new(Mutex::default);
+
+pub(crate) fn local_day() -> i64 {
+    let at = now();
+    time::day(at, zone(at))
+}
+
+/// Captures every wall-clock boundary that affects Today's `pace` and `news` parts.
+pub(crate) fn today_time_key(since: Millis) -> (i64, Millis, i64, bool, bool) {
+    let at = now();
+    let z = zone(at);
+    let hour = (at + z).div_euclid(HOUR);
+    let local = time::day(at, z);
+    (hour, z, local, at - since > 4 * HOUR, at - since < 16 * HOUR)
+}
+
+pub(crate) fn team_signature(team: &Team) -> Hash {
+    let mut buf = String::new();
+    for w in &team.at_work {
+        _ = write!(buf, "w:{}:{:?}:{}:{};", w.face.name, w.face.n, w.face.mood.word(), w.does);
+    }
+    for f in &team.free {
+        _ = write!(buf, "f:{}:{:?}:{};", f.name, f.n, f.mood.word());
+    }
+    Hash::of(buf.as_bytes())
+}
+
+fn record_recent(memory: &Arc<Memory>, key: RenderKey, snap: RecentSnap) {
+    let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    recent.retain(|(m, k, _)| m.upgrade().is_some_and(|m| !(Arc::ptr_eq(&m, memory) && *k == key)));
+    while recent.len() >= MAX_RECENT {
+        recent.pop_front();
+    }
+    recent.push_back((Arc::downgrade(memory), key, snap));
+}
+
+pub(crate) fn recent_render(memory: &Arc<Memory>, who: &str, found: &Found, place: &Place, since: Millis, for_others: bool) -> Option<RecentSnap> {
+    let recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    recent
+        .iter()
+        .rev()
+        .find(|(m, k, _)| {
+            k.who == who
+                && k.project == found.id
+                && k.role == found.role
+                && k.since == since
+                && k.for_others == for_others
+                && k.place == *place
+                && m.upgrade().is_some_and(|m| Arc::ptr_eq(&m, memory))
+        })
+        .map(|(_, _, snap)| snap.clone())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Place {
     Today,
     /// The newest, or where one message is.
@@ -128,29 +216,61 @@ fn seen(all: usize) -> usize {
 }
 
 pub fn page(project: &Project, found: &Found, who: &Caller, place: &Place, since: Millis, for_others: bool) -> Result<Page> {
+    let bell_before = project.memory.bell.now();
+    let today_time = today_time_key(since);
+    let day_before = today_time.2;
+    let (page, detail) = render_page(project, found, who, place, since, for_others)?;
+    if let Some(detail) = detail
+        && project.memory.bell.now() == bell_before
+    {
+        let versions = page.parts.iter().map(|(name, html)| (*name, version(html))).collect();
+        let key = RenderKey { who: who.name.clone(), project: found.id, role: found.role, place: place.clone(), since, for_others };
+        record_recent(&project.memory, key, RecentSnap { bell: bell_before, day: day_before, today_time, versions, detail });
+    }
+    Ok(page)
+}
+
+/// Renders without updating `RECENT` (used by `/live` stream updates).
+pub(crate) fn page_live(project: &Project, found: &Found, who: &Caller, place: &Place, since: Millis, for_others: bool) -> Result<Page> {
+    render_page(project, found, who, place, since, for_others).map(|(page, _)| page)
+}
+
+fn render_page(project: &Project, found: &Found, who: &Caller, place: &Place, since: Millis, for_others: bool) -> Result<(Page, Option<RecentDetail>)> {
     let base = home(found);
     let visit = Visit { who, base: &base, since: found.begins() };
     match place {
-        Place::Today => today(project, found, &base, since, for_others),
-        Place::Chat(at) => chat::page(project, &base, &who.name, *at),
-        Place::Pointed(id, n) => chat::pointed(project, &base, *id, *n),
-        Place::Fold(from, to) => chat::fold_page(project, &base, &who.name, *from, *to),
-        Place::Team => Ok(Page { title: format!("Team · {}", project.name), class: "wide", own: &["numbers", "days", "today", "made", "team", "door"], parts: vec![("team", team(found, &who.name, &project.members()?, project.flow()?.as_ref()))], foot: None }),
+        Place::Today => {
+            let (page, done_empty, waiting_empty, has_agents, team_sig) = today_with_meta(project, found, &base, since, for_others)?;
+            Ok((page, Some(RecentDetail::Today { done_empty, waiting_empty, has_agents, team_sig })))
+        }
+        Place::Chat(at) => Ok((chat::page(project, &base, &who.name, *at)?, None)),
+        Place::Pointed(id, n) => Ok((chat::pointed(project, &base, *id, *n)?, Some(RecentDetail::Plain))),
+        Place::Fold(from, to) => Ok((chat::fold_page(project, &base, &who.name, *from, *to)?, None)),
+        Place::Team => Ok((Page { title: format!("Team · {}", project.name), class: "wide", own: &["numbers", "days", "today", "made", "team", "door"], parts: vec![("team", team(found, &who.name, &project.members()?, project.flow()?.as_ref()))], foot: None }, None)),
         Place::About(path) => {
             let whole = format!("about/{path}");
             // A document is drawn. Anything else is there only if a folder has that name.
-            if !is_document(path) && project.has(&whole)? { code(project, &visit, &whole) } else { about(project, &base, path, found.begins(), (found.role != Role::Outside).then(|| for_the_team(found, for_others))) }
+            let page = if !is_document(path) && project.has(&whole)? { code(project, &visit, &whole)? } else { about(project, &base, path, found.begins(), (found.role != Role::Outside).then(|| for_the_team(found, for_others)))? };
+            Ok((page, Some(RecentDetail::Plain)))
         }
-        Place::Thing(id, what) => thing(project, &base, &who.name, id).or_else(|e| if e.status == 404 { code(project, &visit, what) } else { Err(e) }),
-        Place::Code(what) => code(project, &visit, what),
+        Place::Thing(id, what) => match thing_with_meta(project, &base, &who.name, id) {
+            Ok((page, detail)) => Ok((page, detail)),
+            Err(e) if e.status == 404 => Ok((code(project, &visit, what)?, Some(RecentDetail::Plain))),
+            Err(e) => Err(e),
+        },
+        Place::Code(what) => Ok((code(project, &visit, what)?, Some(RecentDetail::Plain))),
     }
 }
 
-fn thing(project: &Project, base: &str, who: &str, id: &Ref) -> Result<Page> {
+fn thing_with_meta(project: &Project, base: &str, who: &str, id: &Ref) -> Result<(Page, Option<RecentDetail>)> {
     match project.is_for(id)? {
-        Purpose::Change(id) => change(project, base, who, id),
-        Purpose::Handed(id) => handed(project, base, who, id),
-        Purpose::Task(id) => task(project, base, who, id),
+        Purpose::Change(id) => {
+            let page = change(project, base, who, id)?;
+            let lines_counted = project.read(|view| view.value::<Option<i64>>("SELECT added FROM changes WHERE id = ?1", (id,)))?.flatten().is_some();
+            Ok((page, Some(RecentDetail::Change { id, lines_counted })))
+        }
+        Purpose::Handed(id) => Ok((handed(project, base, who, id)?, None)),
+        Purpose::Task(id) => Ok((task(project, base, who, id)?, None)),
     }
 }
 
@@ -161,25 +281,51 @@ pub fn row(face: &Face, does: &str, changes: usize) -> Html {
 
 // --- Today ---
 
-fn today(project: &Project, found: &Found, base: &str, since: Millis, for_others: bool) -> Result<Page> {
-    let (t, team) = (project.today(since)?, project.team()?);
+pub(crate) fn today_trouble(project: &Project, base: &str) -> Html {
+    html! {
+        // What only the owner of this computer can do something about. It goes away by itself.
+        @if project.is_damaged() { div class="notice" { p { "Something in " (project.name) " is damaged." } (go_back(base, project.copied())) } }
+        @else if let Some(trouble) = project.trouble() { p class="notice" role="status" { (trouble) } }
+    }
+}
+
+pub(crate) fn today_pace(project: &Project, base: &str, done_empty: bool) -> Result<Html> {
+    Ok(html! { @if !done_empty { h1 class="unseen" { "Today" } } (days::pace(base, &project.pace(now(), zone(now()))?)) })
+}
+
+pub(crate) fn today_work(team: &Team, waiting: &[ToDo]) -> Html {
+    at_work(team, waiting)
+}
+
+pub(crate) fn today_news(base: &str, found: &Found, for_others: bool, team: &Team, t: &Today) -> Html {
     let is_empty = t.done.is_empty() && team.at_work.is_empty() && team.free.is_empty();
-    Ok(Page {
+    if is_empty { coming::agents(found, for_others) } else if t.done.is_empty() { quiet(team) } else { news(base, t) }
+}
+
+pub(crate) fn today_empty_news(found: &Found, for_others: bool, team: &Team) -> Html {
+    if team.at_work.is_empty() && team.free.is_empty() { coming::agents(found, for_others) } else { quiet(team) }
+}
+
+fn today_with_meta(project: &Project, found: &Found, base: &str, since: Millis, for_others: bool) -> Result<(Page, bool, bool, bool, Hash)> {
+    let (t, team) = (project.today(since)?, project.team()?);
+    let done_empty = t.done.is_empty();
+    let waiting_empty = t.waiting.is_empty();
+    let has_agents = !team.at_work.is_empty() || !team.free.is_empty();
+    let team_sig = team_signature(&team);
+    let is_empty = done_empty && !has_agents;
+    let page = Page {
         title: format!("Today · {}", project.name),
         class: "wide",
         own: if is_empty { &["first", "today", "door"] } else { &["today", "change", "days", "numbers", "door"] },
         parts: vec![
-            ("trouble", html! {
-                // What only the owner of this computer can do something about. It goes away by itself.
-                @if project.is_damaged() { div class="notice" { p { "Something in " (project.name) " is damaged." } (go_back(base, project.copied())) } }
-                @else if let Some(trouble) = project.trouble() { p class="notice" role="status" { (trouble) } }
-            }),
-            ("pace", html! { @if !t.done.is_empty() { h1 class="unseen" { "Today" } } (days::pace(base, &project.pace(now(), zone(now()))?)) }),
+            ("trouble", today_trouble(project, base)),
+            ("pace", today_pace(project, base, done_empty)?),
             ("work", at_work(&team, &t.waiting)),
-            ("news", if is_empty { coming::agents(found, for_others) } else if t.done.is_empty() { quiet(&team) } else { news(base, &t) }),
+            ("news", today_news(base, found, for_others, &team, &t)),
         ],
         foot: None,
-    })
+    };
+    Ok((page, done_empty, waiting_empty, has_agents, team_sig))
 }
 
 /// However many there are, what has landed stays on the first screen.
