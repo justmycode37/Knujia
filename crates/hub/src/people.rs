@@ -1544,6 +1544,51 @@ mod tests {
     }
 
     #[test]
+    fn migrating_a_hub_with_existing_hearts_preserves_counts_and_visibility() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.db");
+        let old = Db::open(&path, &STEPS[..14]).unwrap();
+        let now_at = now();
+        old.write(|db| {
+            db.execute_batch(
+                "INSERT INTO people VALUES ('kim', 1), ('ben', 2), ('eve', 3), ('ida', 4);
+                 INSERT INTO projects (id, owner, name, since, file, at, says, gone) VALUES
+                   (1, 'kim', 'alpha', 1, 'alpha', 1, 'Alpha', NULL),
+                   (2, 'kim', 'beta', 1, 'beta', 2, 'Beta', NULL),
+                   (3, 'kim', 'priv', NULL, 'priv', 3, 'Priv', NULL),
+                   (4, 'kim', 'gone', 1, 'gone', 4, 'Gone', 100);
+                 INSERT INTO members (project, person, at) VALUES (1, 'kim', 1), (2, 'kim', 2), (3, 'kim', 3), (4, 'kim', 4);
+                 INSERT INTO hearts (project, person, at) VALUES
+                   (1, 'kim', 10), (1, 'ben', 10), (1, 'eve', 10),
+                   (3, 'kim', 10),
+                   (4, 'ben', 10);",
+            )?;
+            db.execute("INSERT INTO hearts (project, person, at) VALUES (2, 'ida', ?1)", (now_at - 1_000,))?;
+            Ok(())
+        })
+        .unwrap();
+        drop(old);
+
+        let migrated = people(dir.path());
+        let found = migrated.explore(Some("ben"), "").unwrap();
+        let summary: Vec<_> = found.iter().map(|l| (l.place.id, l.hearts, l.is_liked)).collect();
+        assert_eq!(summary, [(2, 1, false), (1, 3, true)]);
+        let alpha = migrated.find("kim/alpha", Some("kim")).unwrap();
+        let priv_proj = migrated.find("kim/priv", Some("kim")).unwrap();
+        assert_eq!(migrated.one(&alpha, Some("ben")).unwrap().hearts, 3);
+        assert_eq!(migrated.one(&priv_proj, Some("kim")).unwrap().hearts, 1);
+
+        // Post-migration like/unlike idempotency.
+        migrated.like(&alpha, "ben", true).unwrap();
+        assert_eq!(migrated.one(&alpha, Some("ben")).unwrap().hearts, 3);
+        migrated.like(&alpha, "ida", true).unwrap();
+        assert_eq!(migrated.one(&alpha, Some("ida")).unwrap().hearts, 4);
+        migrated.like(&alpha, "ben", false).unwrap();
+        migrated.like(&alpha, "ben", false).unwrap();
+        assert_eq!(migrated.one(&alpha, Some("ben")).unwrap().hearts, 3);
+    }
+
+    #[test]
     fn people_auth_queries_use_indexes_without_full_scans() {
         let dir = tempfile::tempdir().unwrap();
         let (people, evict_raw, evict_pid, _) = seed_multi_user_hub(dir.path(), 5, 20);

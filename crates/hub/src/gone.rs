@@ -77,6 +77,9 @@ impl People {
     }
 }
 
+/// Projects whose grace period is over and that [`Hub::delete_old`] may remove.
+pub(crate) const OLD_PROJECTS_SQL: &str = "SELECT id, owner, name, file FROM projects WHERE gone <= ?1";
+
 impl Hub {
     /// Refuses a folder that is from a deleted project of the same name, or everything in it would get into this one.
     /// `meant` is the hash of its first change, if it knows that. Without a deleted one it is the same project, and its
@@ -128,9 +131,8 @@ impl Hub {
         // The hub does it by itself and a person presses the button. The second one's list would be from before, and by
         // then there may be a new project with the same name and the same files.
         let _only = self.deletes.lock();
-        let sql = "SELECT id, owner, name, file FROM projects WHERE gone <= ?1";
         let old: Vec<(i64, String, String, String)> = self.people.read(|db| {
-            let mut all = db.prepare_cached(sql)?;
+            let mut all = db.prepare_cached(OLD_PROJECTS_SQL)?;
             Ok(all.query_map((now() - WEEK,), |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?.collect::<rusqlite::Result<_>>()?)
         })?;
         let mut done = Ok(());
