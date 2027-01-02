@@ -5,7 +5,7 @@ use crate::near::Footprint;
 use crate::project::View;
 use crate::show::users::is_import;
 use knujia_code::{Change, File, SymbolChange};
-use knujia_core::diff::{hunks, is_text, lines};
+use knujia_core::diff::{Hunk, hunks, is_text, lines};
 use knujia_core::ids::ChangeId;
 use knujia_core::kept::Kept;
 use knujia_core::objects::{FileRef, Source, portion};
@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::RangeInclusive;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 fn key(path: &str, versions: &[Option<Hash>]) -> Hash {
     let mut key = path.as_bytes().to_vec();
@@ -129,6 +129,42 @@ impl Blames {
     }
 }
 
+/// Bounded `(a, b)` line-hunk diff cache (at most 512 entries / 16 MiB), dropped on `Project::forget_versions()`.
+pub struct Hunks(Kept<(Hash, Hash), Arc<Vec<Hunk>>>);
+
+static EMPTY_HUNKS: LazyLock<Arc<Vec<Hunk>>> = LazyLock::new(Arc::default);
+
+impl Default for Hunks {
+    fn default() -> Self {
+        Hunks(Kept::new(512, 16 << 20))
+    }
+}
+
+impl Hunks {
+    pub fn get(&self, a: Hash, b: Hash) -> Option<Arc<Vec<Hunk>>> {
+        self.0.get(&(a, b))
+    }
+
+    pub fn put(&self, a: Hash, b: Hash, hunks: Arc<Vec<Hunk>>) {
+        let size = size_of::<Vec<Hunk>>() + hunks.len() * size_of::<Hunk>();
+        self.0.put((a, b), hunks, size);
+    }
+
+    /// Returns cached hunks for `(a, b)`, computing once on miss. Identical hashes short-circuit
+    /// without touching the cache or invoking `compute`.
+    pub fn get_or(&self, a: Hash, b: Hash, compute: impl FnOnce() -> Vec<Hunk>) -> Arc<Vec<Hunk>> {
+        if a == b {
+            return EMPTY_HUNKS.clone();
+        }
+        if let Some(known) = self.get(a, b) {
+            return known;
+        }
+        let computed = Arc::new(compute());
+        self.put(a, b, computed.clone());
+        computed
+    }
+}
+
 /// What was worked out about a project until now. Whatever looks at it goes on with the one that there was when it
 /// began, so nothing that is forgotten meanwhile gets into the next one.
 pub struct Versions {
@@ -139,6 +175,8 @@ pub struct Versions {
     pub rebased: Rebased,
     /// Per-line blame cache for `show/story.rs` and `show/sheet.rs`.
     pub blames: Blames,
+    /// Bounded `(a, b)` line-hunk diff cache for `show/points.rs` and `View::new_lines`.
+    pub hunks: Hunks,
     /// Whether some version of a file still has an edit that somebody took along.
     pub still: Known<bool>,
     pub footprints: Known<Footprint, 1000>,
@@ -156,6 +194,7 @@ impl Default for Versions {
             collisions: Known::default(),
             rebased: Rebased::default(),
             blames: Blames::default(),
+            hunks: Hunks::default(),
             still: Known::default(),
             footprints: Known::default(),
             glances: Known::default(),
@@ -249,18 +288,28 @@ impl View<'_> {
         Ok(changes)
     }
 
+    /// Line hunks turning `a` into `b`, cached by `(a, b)` in `Versions::hunks`.
+    pub fn diff_hunks(&self, a: Hash, b: Hash, a_bytes: &[u8], b_bytes: &[u8]) -> Arc<Vec<Hunk>> {
+        self.versions.hunks.get_or(a, b, || hunks(&lines(a_bytes), &lines(b_bytes)))
+    }
+
+    /// Same as [`View::diff_hunks`], reusing line slices the caller already split.
+    pub fn diff_hunks_lines(&self, a: Hash, b: Hash, a_lines: &[&[u8]], b_lines: &[&[u8]]) -> Arc<Vec<Hunk>> {
+        self.versions.hunks.get_or(a, b, || hunks(a_lines, b_lines))
+    }
+
     /// The lines of `after` that `before` doesn't have.
     pub fn new_lines(&self, before: Option<Hash>, after: Hash) -> Result<Vec<RangeInclusive<usize>>> {
-        Ok(differing(&self.content(before)?, &self.blob(after)?).into_iter().map(|(_, new)| new).collect())
+        let (before_bytes, after_bytes) = (self.content(before)?, self.blob(after)?);
+        if !is_text(&before_bytes) || !is_text(&after_bytes) {
+            return Ok(vec![]);
+        }
+        let h = match before {
+            Some(b) => self.diff_hunks(b, after, &before_bytes, &after_bytes),
+            None => Arc::new(hunks(&lines(&before_bytes), &lines(&after_bytes))),
+        };
+        Ok(h.iter().map(|h| h.b.start + 1..=h.b.end).collect())
     }
-}
-
-fn differing(before: &[u8], after: &[u8]) -> Vec<(RangeInclusive<usize>, RangeInclusive<usize>)> {
-    if !is_text(before) || !is_text(after) {
-        return vec![];
-    }
-    let range = |r: std::ops::Range<usize>| r.start + 1..=r.end;
-    hunks(&lines(before), &lines(after)).into_iter().map(|h| (range(h.a), range(h.b))).collect()
 }
 
 /// `next` for `Queue::next`: how it is called.
@@ -312,22 +361,61 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let project = Project::open("test", &dir.path().join("test.db")).unwrap();
         let hash = Hash::of(b"fn a() {}");
+        let other = Hash::of(b"fn b() {}");
         project.read(|before| {
             project.forget_versions();
             before.versions.read("a.rs", hash, b"fn a() {}");
             before.versions.still.insert("a.rs", &[Some(hash)], true);
             before.versions.merges.insert("", &[Some(hash), Some(hash), Some(hash)], (true, false));
             before.versions.blames.put("a.rs", ChangeId(2), hash, false, ChangeId(0), Arc::new(Blame { origins: vec![Some(ChangeId(2))], steps: 1, complete: true }));
+            before.versions.hunks.put(hash, other, Arc::new(vec![Hunk { a: 0..1, b: 0..1 }]));
             project.read(|after| {
                 assert!(
                     after.versions.files.get(&key("a.rs", &[Some(hash)])).is_none()
                         && after.versions.still.peek("a.rs", &[Some(hash)]).is_none()
                         && after.versions.merges.peek("", &[Some(hash), Some(hash), Some(hash)]).is_none()
                         && after.versions.blames.get("a.rs", ChangeId(2), hash, false, ChangeId(0)).is_none()
+                        && after.versions.hunks.get(hash, other).is_none()
                 );
                 Ok(())
             })
         }).unwrap();
+    }
+
+    #[test]
+    fn hunks_cache_is_bounded_and_short_circuits_equal_hashes() {
+        let h = Hunks::default();
+        let a = Hash::of(b"a\n");
+        let b = Hash::of(b"b\n");
+        // Equal hashes return empty immediately without touching cache or running `compute`.
+        let mut called = false;
+        let same = h.get_or(a, a, || {
+            called = true;
+            vec![Hunk { a: 0..1, b: 0..1 }]
+        });
+        assert!(!called && same.is_empty() && h.get(a, a).is_none());
+
+        // Distinct hashes compute once and reuse the cached `Arc`.
+        let first = h.get_or(a, b, || vec![Hunk { a: 0..1, b: 0..1 }]);
+        let second = h.get_or(a, b, || panic!("should hit cache"));
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // Over-sized entry (> half of 16 MiB budget) is not retained.
+        let huge_count = (8 << 20) / size_of::<Hunk>() + 1;
+        let huge = Arc::new(vec![Hunk { a: 0..1, b: 0..1 }; huge_count]);
+        let ha = Hash::of(b"huge_a");
+        let hb = Hash::of(b"huge_b");
+        h.put(ha, hb, huge);
+        assert!(h.get(ha, hb).is_none());
+
+        // Evicts oldest entries beyond 512.
+        for i in 0..600u32 {
+            let ka = Hash::of(&i.to_le_bytes());
+            let kb = Hash::of(&(i + 1_000_000).to_le_bytes());
+            h.put(ka, kb, Arc::new(vec![Hunk { a: 0..1, b: 0..1 }]));
+        }
+        assert!(h.get(Hash::of(&0u32.to_le_bytes()), Hash::of(&1_000_000u32.to_le_bytes())).is_none());
+        assert!(h.get(Hash::of(&599u32.to_le_bytes()), Hash::of(&1_000_599u32.to_le_bytes())).is_some());
     }
 
     #[test]
