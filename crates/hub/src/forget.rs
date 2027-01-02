@@ -9,7 +9,7 @@ use crate::{care, landing, merging, talk, work};
 use knujia_core::commands::Forget;
 use knujia_core::ids::{ChangeId, SubmissionId};
 use knujia_core::merge::renames;
-use knujia_core::objects::{Delta, Draft, EMPTY_TREE, Edits, FileRef, Kind, Node, Source, Tree, diff_trees, files, find, missing};
+use knujia_core::objects::{Delta, Draft, EMPTY_TREE, Edits, FileRef, Kind, Node, Source, Tree, diff_trees, find, missing};
 use knujia_core::reply::{Reply, short, some};
 use knujia_core::sealed::in_the_open;
 use knujia_core::time::{Millis, now};
@@ -81,6 +81,10 @@ fn change_tree(view: &View, cache: &mut HashMap<ChangeId, Hash>, id: ChangeId) -
     Ok(tree)
 }
 
+fn is_it_in(lives: &BTreeMap<String, Vec<Life>>, path: &str, at: ChangeId) -> bool {
+    lives.get(path).is_some_and(|lives| lives.iter().any(|life| life.from <= at && life.until.is_none_or(|until| at < until)))
+}
+
 /// Stands for a content that is gone, in front of the word that everybody gets in its place. Nothing that is stored
 /// begins like this and has another length than it says.
 pub const GONE: &[u8] = b"forgotten:";
@@ -125,15 +129,15 @@ impl Found {
 
     /// Whether a path in some version is this file.
     fn is_it(&self, path: &str, at: ChangeId) -> bool {
-        self.lives.get(path).is_some_and(|lives| lives.iter().any(|life| life.from <= at && life.until.is_none_or(|until| at < until)))
+        is_it_in(&self.lives, path, at)
     }
 
     /// Which of the edits on top of a change are edits of this file, also where it was moved on the way.
-    fn among(&self, view: &View, paths: &[String], at: ChangeId, edits: &[Delta]) -> Result<BTreeSet<String>> {
+    fn among(&self, source: &dyn Source, paths: &[String], at: ChangeId, edits: &[Delta]) -> Result<BTreeSet<String>> {
         let is_own = |edit: &Delta| paths.contains(&edit.path) || self.is_it(&edit.path, at);
         let mut own: BTreeSet<String> = edits.iter().filter(|edit| is_own(edit)).map(|edit| edit.path.clone()).collect();
-        if edits.iter().any(|edit| edit.after.is_none() && own.contains(&edit.path)) {
-            own.extend(renames(view, edits)?.into_iter().filter(|(from, _)| is_own(from)).map(|(_, to)| to.path.clone()));
+        if !own.is_empty() && edits.iter().any(|edit| edit.after.is_none() && own.contains(&edit.path)) {
+            own.extend(renames(source, edits)?.into_iter().filter(|(from, _)| is_own(from)).map(|(_, to)| to.path.clone()));
         }
         Ok(own)
     }
@@ -155,7 +159,7 @@ impl Found {
 
     /// What doesn't go, and why.
     fn stays(&self, view: &View, paths: &[String]) -> Result<Vec<String>> {
-        let head = view.head()?.tree;
+        let (_, head) = head_id_tree(view)?;
         let mut now = vec![];
         for path in paths {
             if find(view, head, path)?.is_some() {
@@ -189,11 +193,11 @@ impl Found {
 }
 
 /// All that a name has stood for, oldest first.
-fn lives(view: &View, name: &str) -> Result<Vec<Life>> {
+fn lives(view: &View, source: &dyn Source, change_trees: &mut HashMap<ChangeId, Hash>, name: &str) -> Result<Vec<Life>> {
     let mut all: Vec<Life> = vec![];
     let changes: Vec<ChangeId> = view.column("SELECT c.change FROM change_paths c JOIN paths p ON p.id = c.path WHERE p.path = ?1 ORDER BY c.change", (name,))?;
     for change in changes {
-        let file = find(view, view.get_change(change)?.tree, name)?;
+        let file = find(source, change_tree(view, change_trees, change)?, name)?;
         let open = all.last_mut().filter(|life| life.until.is_none());
         match (open, file) {
             (Some(life), Some(file)) => life.contents.push((change, file.hash)),
@@ -206,12 +210,12 @@ fn lives(view: &View, name: &str) -> Result<Vec<Life>> {
 }
 
 /// Everything that these paths ever were, and what a file was called before it came there and after it went away.
-fn all_lives(view: &View, paths: &[String]) -> Result<BTreeMap<String, Vec<Life>>> {
+fn all_lives(view: &View, source: &dyn Source, change_trees: &mut HashMap<ChangeId, Hash>, paths: &[String]) -> Result<BTreeMap<String, Vec<Life>>> {
     let mut known = BTreeMap::new();
     let mut wanted: BTreeSet<(String, ChangeId)> = BTreeSet::new();
     let mut todo = vec![];
     for path in paths {
-        let lives = lives(view, path)?;
+        let lives = lives(view, source, change_trees, path)?;
         todo.extend(lives.iter().map(|life| (path.to_string(), life.from)));
         known.insert(path.to_string(), lives);
     }
@@ -227,7 +231,7 @@ fn all_lives(view: &View, paths: &[String]) -> Result<BTreeMap<String, Vec<Life>
         };
         for (other, is_before) in before.map(|name| (name, true)).into_iter().chain(after.map(|name| (name, false))) {
             if !known.contains_key(&other) {
-                known.insert(other.clone(), lives(view, &other)?);
+                known.insert(other.clone(), lives(view, source, change_trees, &other)?);
             }
             let at = known[&other].iter().find(|other| if is_before { other.until == Some(from) } else { Some(other.from) == life.flatten() });
             todo.extend(at.map(|life| (other, life.from)));
@@ -251,31 +255,260 @@ pub const STATES: [(&str, &[&str], &str, &str); 6] = [
 ];
 
 /// Every state since some time that hasn't landed as it is, and the change that it is on top of.
+#[cfg(test)]
 fn states(view: &View, since: Millis) -> Result<Vec<(ChangeId, Hash)>> {
-    let each = STATES.iter().flat_map(|(table, columns, base, at)| columns.iter().map(move |tree| format!("SELECT ifnull({base}, 1), {tree} FROM {table} WHERE {at} >= ?1 AND {tree} NOT IN (SELECT tree FROM changes)")));
-    view.rows(&each.collect::<Vec<_>>().join(" UNION "), (since,))
+    states_with_trees(view, since, &mut HashMap::new())
+}
+
+/// Same as [`states`], keeping every table in [`STATES`] scanned once, filtering trunk trees in memory,
+/// resolving `desks`/`check_runs` via a prefix-max binary search over `changes_at`, and populating
+/// `change_trees` when `changes` is scanned.
+fn states_with_trees(view: &View, since: Millis, change_trees: &mut HashMap<ChangeId, Hash>) -> Result<Vec<(ChangeId, Hash)>> {
+    let mut direct: Vec<(ChangeId, Hash)> = vec![];
+    for (base, base_tree, tree) in view.rows::<(ChangeId, Hash, Hash)>("SELECT base, base_tree, tree FROM workspaces WHERE updated >= ?1", (since,))? {
+        direct.push((base, base_tree));
+        if tree != base_tree {
+            direct.push((base, tree));
+        }
+    }
+    for (base, base_tree, tree) in view.rows::<(ChangeId, Hash, Hash)>("SELECT base, base_tree, tree FROM checkpoints WHERE at >= ?1", (since,))? {
+        direct.push((base, base_tree));
+        if tree != base_tree {
+            direct.push((base, tree));
+        }
+    }
+    for (base, base_tree, handed, tree) in view.rows::<(ChangeId, Hash, Hash, Hash)>("SELECT base, base_tree, handed, tree FROM submissions WHERE updated >= ?1", (since,))? {
+        direct.push((base, base_tree));
+        if handed != base_tree {
+            direct.push((base, handed));
+        }
+        if tree != base_tree && tree != handed {
+            direct.push((base, tree));
+        }
+    }
+    for (base, base_tree, tree) in view.rows::<(ChangeId, Hash, Hash)>(
+        "SELECT w.base, t.base_tree, t.tree FROM taken t JOIN workspaces w ON w.id = t.work WHERE w.updated >= ?1",
+        (since,),
+    )? {
+        direct.push((base, base_tree));
+        if tree != base_tree {
+            direct.push((base, tree));
+        }
+    }
+    let mut timed: Vec<(Millis, Hash)> = view.rows("SELECT at, tree FROM desks WHERE at >= ?1", (since,))?;
+    timed.extend(view.rows::<(Millis, Hash)>("SELECT at, tree FROM check_runs WHERE at >= ?1", (since,))?);
+
+    if direct.is_empty() && timed.is_empty() {
+        return Ok(vec![]);
+    }
+
+    let mut trunk_trees = HashSet::new();
+    view.each("SELECT id, tree FROM changes", |row| {
+        let id = ChangeId(row.get(0)?);
+        let tree: Hash = row.get(1)?;
+        change_trees.insert(id, tree);
+        trunk_trees.insert(tree);
+        Ok(())
+    })?;
+
+    let mut out: Vec<(ChangeId, Hash)> = direct.into_iter().filter(|(_, tree)| !trunk_trees.contains(tree)).collect();
+    timed.retain(|(_, tree)| !trunk_trees.contains(tree));
+
+    if !timed.is_empty() {
+        // Prefix-max over `(at, id)` from the `changes_at` covering index gives the exact
+        // `max { id | c.at <= target }` in O(log C) even when timestamps are non-monotonic.
+        let mut timeline: Vec<(Millis, ChangeId)> = vec![];
+        let mut max_id: Option<ChangeId> = None;
+        view.each("SELECT at, id FROM changes ORDER BY at, id", |row| {
+            let at: Millis = row.get(0)?;
+            let id = ChangeId(row.get(1)?);
+            let best = max_id.map_or(id, |prev| prev.max(id));
+            max_id = Some(best);
+            match timeline.last_mut() {
+                Some(last) if last.0 == at => last.1 = best,
+                _ => timeline.push((at, best)),
+            }
+            Ok(())
+        })?;
+        for (at, tree) in timed {
+            let pos = timeline.partition_point(|&(c_at, _)| c_at <= at);
+            let base = if pos == 0 { ChangeId(1) } else { timeline[pos - 1].1 };
+            out.push((base, tree));
+        }
+    }
+
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
+}
+
+/// Walks `tree` without allocating paths for non-matching files, recording the lexicographically
+/// last path for each hash in `held` (matching `files(...).into_iter()...collect()`).
+fn find_needed(
+    source: &dyn Source,
+    tree: Hash,
+    held: &BTreeMap<Hash, Option<(ChangeId, ChangeId)>>,
+    clean_dirs: &mut HashSet<Hash>,
+    path: &mut String,
+    out: &mut BTreeMap<Hash, String>,
+) -> Result<bool> {
+    if clean_dirs.contains(&tree) {
+        return Ok(false);
+    }
+    let mut matched = false;
+    let len = path.len();
+    for entry in source.tree(tree)?.entries() {
+        path.push_str(&entry.name);
+        match entry.node {
+            Node::File(file) => {
+                if held.contains_key(&file.hash) {
+                    matched = true;
+                    match out.entry(file.hash) {
+                        std::collections::btree_map::Entry::Vacant(slot) => {
+                            slot.insert(path.clone());
+                        }
+                        std::collections::btree_map::Entry::Occupied(mut slot) => {
+                            if path.as_str() > slot.get().as_str() {
+                                slot.insert(path.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            Node::Dir(dir) => {
+                path.push('/');
+                matched |= find_needed(source, dir, held, clean_dirs, path, out)?;
+            }
+        }
+        path.truncate(len);
+    }
+    if !matched {
+        clean_dirs.insert(tree);
+    }
+    Ok(matched)
+}
+
+/// Finds files in `to` that differ from `from` and whose hash is in `targets`, pruning any
+/// subtree of `to` that cannot contain a target hash.
+fn diff_for_others(
+    source: &dyn Source,
+    from: Option<Hash>,
+    to: Option<Hash>,
+    targets: &HashSet<Hash>,
+    has_target: &mut HashMap<Hash, bool>,
+    path: &mut String,
+    hits: &mut Vec<(String, Hash)>,
+) -> Result<()> {
+    let Some(to_hash) = to else { return Ok(()) };
+    if from == to || !has_gone(source, to_hash, targets, has_target)? {
+        return Ok(());
+    }
+    let a = from.map(|h| source.tree(h)).transpose()?.unwrap_or_default();
+    let b = source.tree(to_hash)?;
+    let (mut a, mut b) = (a.entries().iter().peekable(), b.entries().iter().peekable());
+    let len = path.len();
+    loop {
+        let (x, y) = match (a.peek(), b.peek()) {
+            (_, None) => return Ok(()),
+            (None, Some(_)) => (None, b.next()),
+            (Some(x), Some(y)) => match x.name.cmp(&y.name) {
+                std::cmp::Ordering::Less => {
+                    a.next();
+                    continue;
+                }
+                std::cmp::Ordering::Greater => (None, b.next()),
+                std::cmp::Ordering::Equal => (a.next(), b.next()),
+            },
+        };
+        let (x_node, y_node) = (x.map(|e| e.node), y.map(|e| e.node));
+        if x_node == y_node {
+            continue;
+        }
+        let Some(y_entry) = y else { continue };
+        path.push_str(&y_entry.name);
+        match y_entry.node {
+            Node::File(file) => {
+                if targets.contains(&file.hash) {
+                    hits.push((path.clone(), file.hash));
+                }
+            }
+            Node::Dir(y_dir) => {
+                let x_dir = match x_node {
+                    Some(Node::Dir(h)) => Some(h),
+                    _ => None,
+                };
+                path.push('/');
+                diff_for_others(source, x_dir, Some(y_dir), targets, has_target, path, hits)?;
+            }
+        }
+        path.truncate(len);
+    }
 }
 
 /// Looks at everything that there is, or only at what has come in since this was `found`.
 fn look(view: &View, paths: &[String], mut found: Found) -> Result<Found> {
     let (since, at) = (found.seen, now());
-    found.lives = all_lives(view, paths)?;
+    let cached = CachedSource::new(view);
+    let mut change_trees = HashMap::new();
+    found.lives = all_lives(view, &cached, &mut change_trees, paths)?;
     for (change, hash) in found.lives.values().flatten().flat_map(|life| &life.contents) {
         let about = found.held.entry(*hash).or_default();
         *about = Some(about.map_or((*change, *change), |(first, last)| (first.min(*change), last.max(*change))));
     }
-    let mut others = vec![];
-    for (base, tree) in states(view, since.1)? {
-        let edits = diff_trees(view, view.get_change(base)?.tree, tree)?;
-        let own = found.among(view, paths, base, &edits)?;
-        for edit in edits {
-            let Some(FileRef { hash, .. }) = edit.after else { continue };
-            if own.contains(&edit.path) {
-                found.held.entry(hash).or_default();
-            } else if !found.lives.contains_key(&edit.path) {
-                others.push((edit.path, hash));
+    // Boundaries where `found.is_it(_, base)` can change; two bases in the same interval yield identical `among`.
+    let mut boundaries: Vec<ChangeId> = found
+        .lives
+        .values()
+        .flatten()
+        .flat_map(|life| std::iter::once(life.from).chain(life.until))
+        .collect();
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    // Every path that `found.among` can match before rename detection is already in `found.lives` (which includes `paths`).
+    // Pass 1 over `states`: check only own paths via `find`, falling back to `diff_trees` + `renames`
+    // only when an own path was deleted in that state.
+    let mut unique_states: Vec<(Hash, Hash, Option<BTreeSet<String>>)> = vec![];
+    let mut seen_diffs: HashSet<(Hash, Hash, usize)> = HashSet::new();
+    for (base, tree) in states_with_trees(view, since.1, &mut change_trees)? {
+        let base_tree = change_tree(view, &mut change_trees, base)?;
+        if base_tree == tree {
+            continue;
+        }
+        let epoch = boundaries.partition_point(|&c| c <= base);
+        if !seen_diffs.insert((base_tree, tree, epoch)) {
+            continue;
+        }
+        let mut own_deleted = false;
+        for p in found.lives.keys() {
+            if !(paths.iter().any(|x| x == p) || is_it_in(&found.lives, p, base)) {
+                continue;
+            }
+            let before = find(&cached, base_tree, p)?;
+            let after = find(&cached, tree, p)?;
+            if before != after {
+                match after {
+                    Some(file) => {
+                        found.held.entry(file.hash).or_default();
+                    }
+                    None => own_deleted = true,
+                }
             }
         }
+        let renamed_own = if own_deleted {
+            let edits = diff_trees(&cached, base_tree, tree)?;
+            let own = found.among(&cached, paths, base, &edits)?;
+            for edit in edits {
+                if let Some(FileRef { hash, .. }) = edit.after
+                    && own.contains(&edit.path)
+                {
+                    found.held.entry(hash).or_default();
+                }
+            }
+            Some(own)
+        } else {
+            None
+        };
+        unique_states.push((base_tree, tree, renamed_own));
     }
     // What was shown in the chat, or pointed at, from whatever state of a directory.
     for path in found.lives.keys() {
@@ -285,53 +518,144 @@ fn look(view: &View, paths: &[String], mut found: Found) -> Result<Found> {
     }
     let is_little = |data: &[u8]| data.iter().filter(|c| !c.is_ascii_whitespace()).take(LEAST).count() < LEAST;
     if since.0 == ChangeId(0) {
-        // What Git has of them in branches that were merged or given up is in no change.
-        let known: BTreeSet<Hash> = found.held.iter().filter(|(_, when)| when.is_some()).filter_map(|(hash, _)| view.blob(*hash).ok()).flat_map(|data| [Some(Hash::of(&data)), in_the_open(&data).map(|open| Hash::of(&open))]).flatten().collect();
-        let in_git = view.project.mirror().and_then(|mirror| mirror.past_of(&found.lives.keys().cloned().collect(), &|data| !is_little(data) && !known.contains(&Hash::of(data))));
-        // What everybody can read goes all the same.
-        found.no_git = in_git.as_ref().err().map(|e| e.message.clone());
-        for old in in_git.unwrap_or_default() {
-            found.held.entry(old.content).or_default();
-            if let Some(path) = old.also {
-                found.elsewhere.insert(old.content, (path, ", in its Git".into()));
+        let git_dir = crate::mirror::place(&view.project.dir, &view.project.file);
+        if git_dir.exists() || git_dir.with_extension("past").exists() {
+            // What Git has of them in branches that were merged or given up is in no change.
+            let known: BTreeSet<Hash> = found.held.iter().filter(|(_, when)| when.is_some()).filter_map(|(hash, _)| view.blob(*hash).ok()).flat_map(|data| [Some(Hash::of(&data)), in_the_open(&data).map(|open| Hash::of(&open))]).flatten().collect();
+            let in_git = view.project.mirror().and_then(|mirror| mirror.past_of(&found.lives.keys().cloned().collect(), &|data| !is_little(data) && !known.contains(&Hash::of(data))));
+            // What everybody can read goes all the same.
+            found.no_git = in_git.as_ref().err().map(|e| e.message.clone());
+            for old in in_git.unwrap_or_default() {
+                found.held.entry(old.content).or_default();
+                if let Some(path) = old.also {
+                    found.elsewhere.insert(old.content, (path, ", in its Git".into()));
+                }
+                found.in_git.insert(old.content, old.name);
             }
-            found.in_git.insert(old.content, old.name);
         }
     }
-    for hash in found.held.keys().copied().collect::<Vec<_>>() {
-        if is_gone(view, hash)? || view.blob(hash).is_ok_and(|data| is_little(&data)) {
+    if !found.held.is_empty() {
+        let gone = forgotten_hashes(view)?;
+        let remove: Vec<Hash> = found
+            .held
+            .keys()
+            .copied()
+            .filter(|hash| gone.contains(hash) || view.blob(*hash).is_ok_and(|data| is_little(&data)))
+            .collect();
+        for hash in remove {
             found.held.remove(&hash);
         }
     }
 
-    let head = view.head()?;
-    found.needed = files(view, head.tree)?.into_iter().filter(|(_, file)| found.held.contains_key(&file.hash)).map(|(path, file)| (file.hash, path)).collect();
-    for (path, hash) in others {
-        if found.held.contains_key(&hash) {
-            found.elsewhere.entry(hash).or_insert_with(|| (path, IN_EDITS.into()));
+    let (head_id, head_tree) = head_id_tree(view)?;
+    found.needed.clear();
+    if !found.held.is_empty() {
+        find_needed(&cached, head_tree, &found.held, &mut HashSet::new(), &mut String::new(), &mut found.needed)?;
+    }
+    let mut wanted: HashSet<Hash> = found
+        .held
+        .keys()
+        .copied()
+        .filter(|hash| found.elsewhere.get(hash).is_none_or(|(_, since)| since == IN_EDITS))
+        .collect();
+    if !wanted.is_empty() {
+        let mut tree = (ChangeId(0), head_tree);
+        let mut finished = false;
+        let scan = view.each(
+            &format!("SELECT c.change, p.path FROM change_paths c JOIN paths p ON p.id = c.path WHERE c.change > {} ORDER BY c.change", since.0.0),
+            |row| {
+                let change = ChangeId(row.get(0)?);
+                let path = row.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?;
+                if found.is_it(path, change) {
+                    return Ok(());
+                }
+                if tree.0 != change {
+                    tree = (change, change_tree(view, &mut change_trees, change)?);
+                }
+                if let Some(file) = find(&cached, tree.1, path)?
+                    && wanted.remove(&file.hash)
+                {
+                    found.elsewhere.insert(file.hash, (path.to_string(), format!(" since {change}")));
+                    if wanted.is_empty() {
+                        finished = true;
+                        return Err(Error::new("done", ""));
+                    }
+                }
+                Ok(())
+            },
+        );
+        if let Err(e) = scan && !finished {
+            return Err(e);
         }
     }
-    let all: Vec<(ChangeId, String)> = if found.held.is_empty() { vec![] } else { view.rows("SELECT c.change, p.path FROM change_paths c JOIN paths p ON p.id = c.path WHERE c.change > ?1 ORDER BY c.change", (since.0,))? };
-    let mut tree = (ChangeId(0), head.tree);
-    for (change, path) in all {
-        if tree.0 != change {
-            tree = (change, view.get_change(change)?.tree);
-        }
-        if let Some(file) = find(view, tree.1, &path)?
-            && found.held.contains_key(&file.hash)
-            && !found.is_it(&path, change)
-            && found.elsewhere.get(&file.hash).is_none_or(|(_, since)| since == IN_EDITS)
-        {
-            found.elsewhere.insert(file.hash, (path, format!(" since {change}")));
+    // Pass 2 over `states`: only check hashes still unresolved in `found.elsewhere`, pruning every
+    // directory subtree in `tree` that contains none of them.
+    let mut need_in_edits: HashSet<Hash> = found.held.keys().copied().filter(|hash| !found.elsewhere.contains_key(hash)).collect();
+    if !need_in_edits.is_empty() && !unique_states.is_empty() {
+        let mut has_target: HashMap<Hash, bool> = HashMap::new();
+        let mut path_buf = String::new();
+        let mut hits = vec![];
+        for (base_tree, tree, renamed_own) in unique_states {
+            if !has_gone(&cached, tree, &need_in_edits, &mut has_target)? {
+                continue;
+            }
+            hits.clear();
+            path_buf.clear();
+            diff_for_others(&cached, Some(base_tree), Some(tree), &need_in_edits, &mut has_target, &mut path_buf, &mut hits)?;
+            if hits.is_empty() {
+                continue;
+            }
+            hits.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            for (path, hash) in hits.drain(..) {
+                if !found.lives.contains_key(&path)
+                    && renamed_own.as_ref().is_none_or(|own| !own.contains(&path))
+                    && need_in_edits.remove(&hash)
+                {
+                    found.elsewhere.insert(hash, (path, IN_EDITS.into()));
+                    if need_in_edits.is_empty() {
+                        break;
+                    }
+                }
+            }
+            if need_in_edits.is_empty() {
+                break;
+            }
         }
     }
-    found.seen = (head.id, at);
+    found.seen = (head_id, at);
     found.open.clear();
-    for w in view.all::<Workspace>("WHERE state IN ('active', 'lost')", ())? {
-        let edits = diff_trees(view, view.get_change(w.base)?.tree, w.tree)?;
-        let own = found.among(view, paths, w.base, &edits)?;
-        if edits.iter().any(|edit| edit.after.is_some() && own.contains(&edit.path)) {
-            found.open.insert(w.agent);
+    for (agent, base, tree) in view.rows::<(String, ChangeId, Hash)>("SELECT agent, base, tree FROM workspaces WHERE state IN ('active', 'lost')", ())? {
+        if found.open.contains(&agent) {
+            continue;
+        }
+        let base_tree = change_tree(view, &mut change_trees, base)?;
+        if base_tree == tree {
+            continue;
+        }
+        let mut edited = false;
+        let mut own_deleted = false;
+        for p in found.lives.keys() {
+            if !(paths.iter().any(|x| x == p) || is_it_in(&found.lives, p, base)) {
+                continue;
+            }
+            let before = find(&cached, base_tree, p)?;
+            let after = find(&cached, tree, p)?;
+            if before != after {
+                if after.is_some() {
+                    edited = true;
+                    break;
+                }
+                own_deleted = true;
+            }
+        }
+        if edited {
+            found.open.insert(agent);
+        } else if own_deleted {
+            let edits = diff_trees(&cached, base_tree, tree)?;
+            let own = found.among(&cached, paths, base, &edits)?;
+            if edits.iter().any(|edit| edit.after.is_some() && own.contains(&edit.path)) {
+                found.open.insert(agent);
+            }
         }
     }
     Ok(found)
@@ -443,7 +767,7 @@ fn is_something(view: &View, found: &Found, paths: &[String]) -> Result<()> {
     if let Some(still_in) = found.still_in(paths) {
         return Err(err!("still_there", "Nothing was taken out. {still_in}").status(409).next("Take it out there and land that. Then forget it."));
     }
-    Err(if !found.needed.is_empty() || find(view, view.head()?.tree, &paths[0])?.is_some() {
+    Err(if !found.needed.is_empty() || find(view, head_id_tree(view)?.1, &paths[0])?.is_some() {
         err!("still_there", "{path} has only held what trunk has now, and that is needed, or a few letters that any file may have.").status(409).next("Take out what has to go, or delete the file, and land that. Then forget it.")
     } else {
         err!("not_found", "Nothing is known that {path} has held, or it is forgotten already.").status(404).next("Give the path as it was in the project, such as config/keys.json: knujia show C3 says what a change had.")
@@ -825,7 +1149,10 @@ impl Project {
         let copy = care::backup(&self.dir, &self.file);
         remove(&copy)?;
         remove(&copy.with_extension("new"))?;
-        self.mirror()?.without(&serde_json::from_str::<HashSet<String>>(&names).unwrap_or_default())?;
+        let git_dir = crate::mirror::place(&self.dir, &self.file);
+        if git_dir.exists() || git_dir.with_extension("past").exists() {
+            self.mirror()?.without(&serde_json::from_str::<HashSet<String>>(&names).unwrap_or_default())?;
+        }
         self.past.renew();
         for old in care::set_aside(&self.dir, &self.file) {
             std::fs::remove_dir_all(self.dir.join("damaged").join(old))?;
@@ -848,7 +1175,7 @@ mod tests {
     use super::*;
     use crate::project::chain;
     use knujia_core::ids::{CheckpointId, WorkspaceId};
-    use knujia_core::objects::{EMPTY_TREE, Entry, Tree};
+    use knujia_core::objects::{EMPTY_TREE, Entry, Tree, files};
     use serde_json::{Map, Value, json};
     use std::time::{Duration, Instant};
 
@@ -1310,6 +1637,121 @@ mod tests {
                 // Unrelated edit in keep.txt is preserved.
                 assert_eq!(find(&draft, cleaned_tree, "keep.txt")?.map(|f| f.hash), Some(Hash::of(b"keep line\nmore\n")));
                 let _ = (c2, c3, CheckpointId(1));
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn history_scan_exits_early_at_earliest_match_and_respects_life_epochs_on_reverted_trees() {
+        let home = tempfile::tempdir().unwrap();
+        let project = open_project(home.path(), "epochs");
+        let secret = b"secret_in_reverted_tree_and_early_copy_0001\n";
+        let unlanded = b"unlanded_edit_only_in_old_life_epoch_0002\n";
+
+        project
+            .write(|tx| {
+                // C2: old.txt has secret; copy1.txt also has secret (early match!).
+                let t2 = make_tree(tx, *EMPTY_TREE, &[("old.txt", Some(secret)), ("copy1.txt", Some(secret))]);
+                let c2 = put_change(tx, t2, 100);
+                // C3: old.txt renamed to new.txt, copy1.txt cleaned.
+                let t3 = make_tree(tx, t2, &[("old.txt", None), ("new.txt", Some(secret)), ("copy1.txt", Some(b"cleaned"))]);
+                let pid_new = tx.path_id("new.txt")?;
+                let pid_old = tx.path_id("old.txt")?;
+                let c3 = put_change(tx, t3, 200);
+                tx.run("UPDATE change_paths SET moved_from = ?1 WHERE path = ?2 AND change = ?3", (pid_old, pid_new, c3))?;
+                // C4: new.txt cleaned and deleted, old.txt recreated with the exact same tree as t2 (reverted base_tree!).
+                let t4 = make_tree(tx, t3, &[("new.txt", None), ("old.txt", Some(secret)), ("copy1.txt", Some(secret))]);
+                assert_eq!(t4, t2);
+                let c4 = put_change(tx, t4, 300);
+                // C5: clean trunk + a later copy2.txt with secret (must NOT overwrite copy1.txt since C2).
+                let t5 = make_tree(tx, t4, &[("old.txt", Some(b"clean")), ("copy1.txt", Some(b"clean")), ("copy2.txt", Some(secret))]);
+                put_change(tx, t5, 400);
+                let t6 = make_tree(tx, t5, &[("copy2.txt", Some(b"clean"))]);
+                put_change(tx, t6, 500);
+
+                // Two checkpoints with the SAME (base_tree=t2, tree=edited) but DIFFERENT bases:
+                // - base=C4 (epoch where old.txt is NOT new.txt's life!)
+                // - base=C2 (epoch where old.txt IS new.txt's life!)
+                let edited = make_tree(tx, t2, &[("old.txt", Some(unlanded))]);
+                tx.run(
+                    "INSERT INTO workspaces (id, agent, state, base, base_tree, tree, note, conflicts, at, updated) VALUES (1, 'ann', 'closed', ?1, ?2, ?2, '', '[]', 100, 100)",
+                    (c2, t2),
+                )?;
+                tx.run(
+                    "INSERT INTO checkpoints (id, workspace, base, base_tree, tree, conflicts, note, by_hand, at) VALUES (1, 1, ?1, ?2, ?3, '[]', '', 1, 350), (2, 1, ?4, ?2, ?3, '[]', '', 1, 150)",
+                    (c4, t2, edited, c2),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        project
+            .read(|view| {
+                let found = look(view, &["new.txt".into()], Found::default())?;
+                // `unlanded` MUST be in `found.held` because checkpoint 2 (base=C2) is in old.txt's life epoch!
+                assert!(found.held.contains_key(&Hash::of(unlanded)), "must not skip (base_tree, tree) across different life epochs");
+                // `secret` must point to the earliest other file (`copy1.txt since C2`, NOT `copy2.txt since C5`).
+                assert_eq!(found.elsewhere.get(&Hash::of(secret)).map(|(p, s)| (p.as_str(), s.as_str())), Some(("copy1.txt", " since C2")));
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn unlanded_copies_in_states_detect_nested_and_file_dir_replacements_and_tiebreak_lexicographically() {
+        let home = tempfile::tempdir().unwrap();
+        let project = open_project(home.path(), "in_edits");
+        let secret1 = b"secret_one_copied_into_nested_dir_and_tiebroken_1111\n";
+        let secret2 = b"secret_two_copied_via_dir_to_file_replacement_2222\n";
+        let secret3 = b"secret_three_renamed_from_own_file_must_not_be_other\n";
+
+        project
+            .write(|tx| {
+                // C2: target.txt holds secret1, other/file holds a placeholder, sub/x.txt is a dir entry.
+                let t2 = make_tree(tx, *EMPTY_TREE, &[("target.txt", Some(secret1)), ("node", Some(b"was a file")), ("dir_to_file/inner.txt", Some(b"was a dir"))]);
+                put_change(tx, t2, 100);
+                let t3 = make_tree(tx, t2, &[("target.txt", Some(secret2))]);
+                put_change(tx, t3, 200);
+                let t4 = make_tree(tx, t3, &[("target.txt", Some(secret3))]);
+                let c4 = put_change(tx, t4, 300);
+                let t5 = make_tree(tx, t4, &[("target.txt", Some(b"clean trunk now\n"))]);
+                let c5 = put_change(tx, t5, 400);
+
+                // Desk 1 (base=C5):
+                // - replaces file `node` with dir `node/a.txt` holding secret1 AND also adds `z.txt` holding secret1
+                //   -> lexicographically smallest path (`node/a.txt`) wins.
+                // - replaces dir `dir_to_file/` with file `dir_to_file` holding secret2.
+                let desk1 = make_tree(
+                    tx,
+                    t5,
+                    &[
+                        ("node", None),
+                        ("node/a.txt", Some(secret1)),
+                        ("z.txt", Some(secret1)),
+                        ("dir_to_file/inner.txt", None),
+                        ("dir_to_file", Some(secret2)),
+                    ],
+                );
+                // Desk 2 (base=C4): renames target.txt -> moved_target.txt (still own, must NOT mark secret3 as elsewhere!).
+                let desk2 = make_tree(tx, t4, &[("target.txt", None), ("moved_target.txt", Some(secret3))]);
+
+                tx.run(
+                    "INSERT INTO workspaces (id, agent, state, base, base_tree, tree, note, conflicts, at, updated)
+                     VALUES (1, 'ann', 'closed', ?1, ?2, ?3, '', '[]', 450, 450), (2, 'ben', 'active', ?4, ?5, ?6, '', '[]', 350, 350)",
+                    (c5, t5, desk1, c4, t4, desk2),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        project
+            .read(|view| {
+                let found = look(view, &["target.txt".into()], Found::default())?;
+                assert_eq!(found.elsewhere.get(&Hash::of(secret1)).map(|(p, s)| (p.as_str(), s.as_str())), Some(("node/a.txt", IN_EDITS)));
+                assert_eq!(found.elsewhere.get(&Hash::of(secret2)).map(|(p, s)| (p.as_str(), s.as_str())), Some(("dir_to_file", IN_EDITS)));
+                assert!(!found.elsewhere.contains_key(&Hash::of(secret3)), "renamed own file must not be marked elsewhere");
+                assert!(found.open.contains("ben"), "workspace renaming own file must appear in found.open");
                 Ok(())
             })
             .unwrap();
