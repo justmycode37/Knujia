@@ -180,23 +180,178 @@ impl Project {
 
     /// Deletes rows that have done what they were for.
     pub fn forget(&self, now: Millis, stopped: &dyn Fn() -> bool) -> Result<()> {
-        // The steps of a call are called "<its id>, <which>", and the last one stays with all of them.
-        let calls = format!(
-            "DELETE FROM calls WHERE (agent, id) IN
-             (SELECT agent, c.id FROM calls c JOIN (SELECT agent, id, max(at) AS at FROM calls GROUP BY agent) last USING (agent)
-              WHERE c.at < ?1 AND c.at < last.at AND substr(c.id, 1, instr(c.id || ',', ',') - 1) <> substr(last.id, 1, instr(last.id || ',', ',') - 1) LIMIT {STEP})"
-        );
-        let desks = format!(
-            "DELETE FROM desks WHERE (agent, stamp) IN
-             (SELECT agent, stamp FROM desks d WHERE at < ?1 AND rowid < (SELECT max(rowid) FROM desks WHERE agent = d.agent) LIMIT {STEP})"
-        );
-        for (sql, age) in [(calls, CALLS), (desks, DESKS)] {
-            // Until there are fewer than it takes at once: while agents work there is always one more.
-            while !stopped() && self.write(|tx| tx.run(&sql, (now - age,)))? >= STEP {}
-        }
         if stopped() {
             return Ok(());
         }
+        if !self.forget_calls(now, stopped)? {
+            return Ok(());
+        }
+        if !self.forget_desks(now, stopped)? {
+            return Ok(());
+        }
+        self.forget_checkpoints(now, stopped)
+    }
+
+    /// Deletes expired calls in a single pass over the covering `calls_at` index, keeping the last
+    /// call of every agent together with all of its steps (`"<id>, <which>"`). Returns `false` if stopped.
+    fn forget_calls(&self, now: Millis, stopped: &dyn Fn() -> bool) -> Result<bool> {
+        let cutoff = now - CALLS;
+        let (agents, doomed) = self.db.read(|db| {
+            let mut agents: Vec<String> = Vec::new();
+            let mut by_agent: HashMap<String, usize> = HashMap::new();
+            // Per agent: (newest `at`, base call ids present at that `at`, whether seen in `at >= cutoff`).
+            let mut last: Vec<(Millis, Vec<String>, bool)> = Vec::new();
+            let mut old: Vec<(usize, String, Millis)> = Vec::new();
+
+            {
+                let mut stmt = db.prepare_cached(OLD_CALLS_SQL)?;
+                let mut rows = stmt.query((cutoff,))?;
+                while let Some(row) = rows.next()? {
+                    let agent = row.get_ref(0)?.as_str()?;
+                    let id: String = row.get(1)?;
+                    let at: Millis = row.get(2)?;
+                    let base = call_base(&id);
+                    let idx = match by_agent.get(agent) {
+                        Some(&idx) => {
+                            let (max_at, bases, _) = &mut last[idx];
+                            if at > *max_at {
+                                *max_at = at;
+                                bases.clear();
+                                bases.push(base.to_owned());
+                            } else if at == *max_at && !bases.iter().any(|b| b == base) {
+                                bases.push(base.to_owned());
+                            }
+                            idx
+                        }
+                        None => {
+                            let idx = agents.len();
+                            agents.push(agent.to_owned());
+                            by_agent.insert(agent.to_owned(), idx);
+                            last.push((at, vec![base.to_owned()], false));
+                            idx
+                        }
+                    };
+                    old.push((idx, id, at));
+                }
+            }
+            if old.is_empty() {
+                return Ok((agents, old));
+            }
+
+            // Scan fresh calls newest-first on the covering index; stop once every agent with old
+            // calls has had its newest fresh timestamp (and all same-ms ties) resolved.
+            let mut fresh_found = 0usize;
+            let mut min_fresh_at = Millis::MAX;
+            {
+                let mut stmt = db.prepare_cached(FRESH_CALLS_DESC_SQL)?;
+                let mut rows = stmt.query((cutoff,))?;
+                while let Some(row) = rows.next()? {
+                    let at: Millis = row.get(2)?;
+                    if fresh_found == last.len() && at < min_fresh_at {
+                        break;
+                    }
+                    let agent = row.get_ref(0)?.as_str()?;
+                    let Some(&idx) = by_agent.get(agent) else { continue };
+                    let id = row.get_ref(1)?.as_str()?;
+                    let base = call_base(id);
+                    let (max_at, bases, is_fresh) = &mut last[idx];
+                    if !*is_fresh {
+                        *is_fresh = true;
+                        *max_at = at;
+                        bases.clear();
+                        bases.push(base.to_owned());
+                        fresh_found += 1;
+                        min_fresh_at = at;
+                    } else if at == *max_at && !bases.iter().any(|b| b == base) {
+                        bases.push(base.to_owned());
+                    }
+                }
+            }
+
+            old.retain(|(idx, id, at)| {
+                let (max_at, bases, _) = &last[*idx];
+                *at < *max_at && !bases.iter().any(|b| b == call_base(id))
+            });
+            Ok((agents, old))
+        })?;
+
+        for some in doomed.chunks(STEP) {
+            if stopped() {
+                return Ok(false);
+            }
+            self.write(|tx| {
+                for (agent, id, at) in some {
+                    tx.run(DELETE_CALL_SQL, (&agents[*agent], id, at))?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(true)
+    }
+
+    /// Deletes expired desks in O(D), keeping each agent's newest `rowid` and guarding against
+    /// concurrent `INSERT OR REPLACE` via `AND rowid = ?3`. Returns `false` if stopped.
+    fn forget_desks(&self, now: Millis, stopped: &dyn Fn() -> bool) -> Result<bool> {
+        let cutoff = now - DESKS;
+        let (agents, doomed) = self.db.read(|db| {
+            let mut agents: Vec<String> = Vec::new();
+            let mut by_agent: HashMap<String, usize> = HashMap::new();
+            let mut old: Vec<(usize, i64, i64)> = Vec::new();
+
+            {
+                let mut stmt = db.prepare_cached(OLD_DESKS_SQL)?;
+                let mut rows = stmt.query((cutoff,))?;
+                while let Some(row) = rows.next()? {
+                    let agent = row.get_ref(0)?.as_str()?;
+                    let stamp: i64 = row.get(1)?;
+                    let rowid: i64 = row.get(2)?;
+                    let idx = match by_agent.get(agent) {
+                        Some(&idx) => idx,
+                        None => {
+                            let idx = agents.len();
+                            agents.push(agent.to_owned());
+                            by_agent.insert(agent.to_owned(), idx);
+                            idx
+                        }
+                    };
+                    old.push((idx, stamp, rowid));
+                }
+            }
+            if old.is_empty() {
+                return Ok((agents, old));
+            }
+
+            let mut max_rowids = vec![i64::MIN; agents.len()];
+            {
+                let mut stmt = db.prepare_cached(MAX_DESK_ROWID_SQL)?;
+                let mut rows = stmt.query(())?;
+                while let Some(row) = rows.next()? {
+                    let agent = row.get_ref(0)?.as_str()?;
+                    if let Some(&idx) = by_agent.get(agent) {
+                        max_rowids[idx] = row.get(1)?;
+                    }
+                }
+            }
+
+            old.retain(|&(idx, _, rowid)| rowid < max_rowids[idx]);
+            Ok((agents, old))
+        })?;
+
+        for some in doomed.chunks(STEP) {
+            if stopped() {
+                return Ok(false);
+            }
+            self.write(|tx| {
+                for &(agent, stamp, rowid) in some {
+                    tx.run(DELETE_DESK_SQL, (&agents[agent], stamp, rowid))?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(true)
+    }
+
+    fn forget_checkpoints(&self, now: Millis, stopped: &dyn Fn() -> bool) -> Result<()> {
         let old: Vec<(i64, i64)> = self.read(|view| view.rows(OLD_CHECKPOINTS_SQL, (now - CHECKPOINTS,)))?;
         let mut by_workspace: Vec<(i64, Vec<i64>)> = vec![];
         for (workspace, id) in old {
@@ -444,6 +599,19 @@ fn resolve_ancestor(start: i64, parents: &HashMap<i64, Option<i64>>, deleting: &
     }
     ancestor
 }
+
+/// The base id of a call whose steps are named `"<id>, <which>"`.
+fn call_base(id: &str) -> &str {
+    id.split(',').next().unwrap_or(id)
+}
+
+const OLD_CALLS_SQL: &str = "SELECT agent, id, at FROM calls INDEXED BY calls_at WHERE at < ?1";
+const FRESH_CALLS_DESC_SQL: &str = "SELECT agent, id, at FROM calls INDEXED BY calls_at WHERE at >= ?1 ORDER BY at DESC";
+const DELETE_CALL_SQL: &str = "DELETE FROM calls WHERE agent = ?1 AND id = ?2 AND at = ?3";
+
+const OLD_DESKS_SQL: &str = "SELECT agent, stamp, rowid FROM desks INDEXED BY desks_at WHERE at < ?1";
+const MAX_DESK_ROWID_SQL: &str = "SELECT agent, max(rowid) FROM desks GROUP BY agent";
+const DELETE_DESK_SQL: &str = "DELETE FROM desks WHERE agent = ?1 AND stamp = ?2 AND rowid = ?3";
 
 const OLD_CHECKPOINTS_SQL: &str = "SELECT k.workspace, k.id FROM checkpoints k JOIN workspaces w ON w.id = k.workspace
     WHERE k.at < ?1 AND k.id IS NOT w.checkpoint AND NOT (k.by_hand AND w.state IN ('active', 'lost'))
@@ -877,7 +1045,7 @@ mod tests {
     }
 
     #[test]
-    fn forget_checkpoint_queries_use_indexed_seeks_and_pk_writes() {
+    fn forget_queries_use_indexed_seeks_and_pk_writes() {
         let (_dir, project) = temp_project();
         let eqp = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> String {
             project
@@ -914,6 +1082,30 @@ mod tests {
             let delete = eqp(DELETE_CHECKPOINT_SQL, &[&2i64]);
             assert!(delete.contains("SEARCH checkpoints USING INTEGER PRIMARY KEY"), "{delete}");
             assert!(!delete.contains("SCAN "), "{delete}");
+
+            let old_calls = eqp(OLD_CALLS_SQL, &[&100i64]);
+            assert!(old_calls.contains("SEARCH calls USING COVERING INDEX calls_at (at<?)"), "{old_calls}");
+            assert!(!old_calls.contains("TEMP B-TREE"), "{old_calls}");
+
+            let fresh_calls = eqp(FRESH_CALLS_DESC_SQL, &[&100i64]);
+            assert!(fresh_calls.contains("SEARCH calls USING COVERING INDEX calls_at (at>?)"), "{fresh_calls}");
+            assert!(!fresh_calls.contains("TEMP B-TREE"), "{fresh_calls}");
+
+            let del_call = eqp(DELETE_CALL_SQL, &[&"ann", &"c1", &100i64]);
+            assert!(del_call.contains("SEARCH calls USING PRIMARY KEY (agent=? AND id=?)"), "{del_call}");
+            assert!(!del_call.contains("SCAN "), "{del_call}");
+
+            let old_desks = eqp(OLD_DESKS_SQL, &[&100i64]);
+            assert!(old_desks.contains("SEARCH desks USING INDEX desks_at (at<?)"), "{old_desks}");
+            assert!(!old_desks.contains("TEMP B-TREE"), "{old_desks}");
+
+            let max_desk = eqp(MAX_DESK_ROWID_SQL, &[]);
+            assert!(max_desk.contains("USING COVERING INDEX sqlite_autoindex_desks_1"), "{max_desk}");
+            assert!(!max_desk.contains("TEMP B-TREE"), "{max_desk}");
+
+            let del_desk = eqp(DELETE_DESK_SQL, &[&"ann", &1i64, &1i64]);
+            assert!(del_desk.contains("SEARCH desks USING INTEGER PRIMARY KEY"), "{del_desk}");
+            assert!(!del_desk.contains("SCAN "), "{del_desk}");
         };
 
         check();
@@ -922,12 +1114,149 @@ mod tests {
                 add_workspace(tx, 1, "ann", "active", Some(500));
                 for id in 1..=500i64 {
                     add_checkpoint(tx, id, 1, (id > 1).then_some(id - 1), id % 10 == 0, id);
+                    tx.run("INSERT INTO calls (agent, id, reply, at) VALUES (?1, ?2, '{}', ?3)", (format!("a{}", id % 5), format!("c{id}"), id))?;
+                    tx.run("INSERT INTO desks (agent, stamp, turn, tree, at) VALUES (?1, ?2, 1, ?3, ?4)", (format!("a{}", id % 5), id, *EMPTY_TREE, id))?;
                 }
                 tx.run("ANALYZE", ())?;
                 Ok(())
             })
             .unwrap();
         check();
+    }
+
+    #[test]
+    fn forget_desks_rowid_guard_protects_replaced_desk_even_with_old_timestamp() {
+        let (_dir, project) = temp_project();
+        let old = NOW - DESKS - 10_000;
+
+        project
+            .write(|tx| {
+                for stamp in 1..=600i64 {
+                    tx.run("INSERT INTO desks (agent, stamp, turn, tree, at) VALUES ('ann', ?1, 1, ?2, ?3)", (stamp, *EMPTY_TREE, old + stamp))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let replaced_stamp = Cell::new(0i64);
+        let hook = || {
+            if replaced_stamp.get() == 0 {
+                let left: i64 = project.read(|view| view.value("SELECT count(*) FROM desks WHERE agent = 'ann'", ())).unwrap().unwrap();
+                if left < 600 && left > 1 {
+                    let stamp: i64 = project
+                        .read(|view| view.value("SELECT stamp FROM desks WHERE agent = 'ann' AND stamp < 600 ORDER BY rowid ASC LIMIT 1", ()))
+                        .unwrap()
+                        .unwrap();
+                    // Replace with an STILL-OLD timestamp (`old`), only changing `rowid` and `turn`.
+                    project
+                        .write(|tx| tx.run("INSERT OR REPLACE INTO desks (agent, stamp, turn, tree, at) VALUES ('ann', ?1, 77, ?2, ?3)", (stamp, *EMPTY_TREE, old)))
+                        .unwrap();
+                    replaced_stamp.set(stamp);
+                }
+            }
+            false
+        };
+
+        project.forget(NOW, &hook).unwrap();
+        assert_ne!(replaced_stamp.get(), 0);
+        let turn: Option<i64> = project
+            .read(|view| view.value("SELECT turn FROM desks WHERE agent = 'ann' AND stamp = ?1", (replaced_stamp.get(),)))
+            .unwrap();
+        assert_eq!(turn, Some(77));
+    }
+
+    #[test]
+    fn forget_calls_and_desks_match_reference_on_random_inputs() {
+        let seed = 0xC0DE_BEEF_9876_5432u64;
+        let mut rng = Rng(seed);
+        let call_cutoff = NOW - CALLS;
+        let desk_cutoff = NOW - DESKS;
+
+        for trial in 0..15 {
+            let (_dir, project) = temp_project();
+            let mut call_rows: Vec<(String, String, Millis)> = vec![];
+            let mut desk_rows: Vec<(String, i64, Millis, i64)> = vec![];
+            let mut seen_calls = HashSet::new();
+            let mut seen_desks = HashSet::new();
+
+            project
+                .write(|tx| {
+                    let n_agents = 1 + rng.below(6);
+                    let n_calls = 30 + rng.below(80);
+                    for i in 0..n_calls {
+                        let agent = format!("a{}", rng.below(n_agents));
+                        let base = format!("k{}", rng.below(20));
+                        let id = if rng.below(3) == 0 { format!("{base}, s{}", i % 4) } else { base };
+                        if !seen_calls.insert((agent.clone(), id.clone())) {
+                            continue;
+                        }
+                        // Include exact ties and values straddling cutoff.
+                        let at = if rng.below(3) == 0 {
+                            call_cutoff + (rng.below(5) as i64)
+                        } else {
+                            call_cutoff - 1 - (rng.below(8) as i64)
+                        };
+                        tx.run("INSERT INTO calls (agent, id, reply, at) VALUES (?1, ?2, '{}', ?3)", (&agent, &id, at))?;
+                        call_rows.push((agent, id, at));
+                    }
+
+                    let n_desks = 30 + rng.below(80);
+                    for _ in 0..n_desks {
+                        let agent = format!("a{}", rng.below(n_agents));
+                        let stamp = 1 + rng.below(500) as i64;
+                        if !seen_desks.insert((agent.clone(), stamp)) {
+                            continue;
+                        }
+                        let at = if rng.below(3) == 0 {
+                            desk_cutoff + (rng.below(5) as i64)
+                        } else {
+                            desk_cutoff - 1 - (rng.below(8) as i64)
+                        };
+                        let rowid = tx.insert("INSERT INTO desks (agent, stamp, turn, tree, at) VALUES (?1, ?2, 1, ?3, ?4)", (&agent, stamp, *EMPTY_TREE, at))?;
+                        desk_rows.push((agent, stamp, at, rowid));
+                    }
+                    Ok(())
+                })
+                .unwrap();
+
+            project.forget(NOW, &|| false).unwrap();
+
+            // Reference for calls: keep row unless at < call_cutoff AND at < max_at(agent) AND base not in bases_at_max(agent).
+            let mut max_call: HashMap<&str, Millis> = HashMap::new();
+            for (agent, _, at) in &call_rows {
+                max_call.entry(agent).and_modify(|m| *m = (*m).max(*at)).or_insert(*at);
+            }
+            let mut bases_at_max: HashMap<&str, HashSet<&str>> = HashMap::new();
+            for (agent, id, at) in &call_rows {
+                if *at == max_call[agent.as_str()] {
+                    bases_at_max.entry(agent).or_default().insert(call_base(id));
+                }
+            }
+            let mut want_calls: Vec<(String, String)> = call_rows
+                .iter()
+                .filter(|(agent, id, at)| {
+                    !(*at < call_cutoff && *at < max_call[agent.as_str()] && !bases_at_max[agent.as_str()].contains(call_base(id)))
+                })
+                .map(|(agent, id, _)| (agent.clone(), id.clone()))
+                .collect();
+            want_calls.sort();
+            let got_calls: Vec<(String, String)> = project.read(|view| view.rows("SELECT agent, id FROM calls ORDER BY agent, id", ())).unwrap();
+            assert_eq!(got_calls, want_calls, "calls mismatch seed={seed:#x} trial={trial}");
+
+            // Reference for desks: keep row unless at < desk_cutoff AND rowid < max_rowid(agent).
+            let mut max_desk: HashMap<&str, i64> = HashMap::new();
+            for (agent, _, _, rowid) in &desk_rows {
+                max_desk.entry(agent).and_modify(|m| *m = (*m).max(*rowid)).or_insert(*rowid);
+            }
+            let mut want_desks: Vec<(String, i64)> = desk_rows
+                .iter()
+                .filter(|(agent, _, at, rowid)| !(*at < desk_cutoff && *rowid < max_desk[agent.as_str()]))
+                .map(|(agent, stamp, _, _)| (agent.clone(), *stamp))
+                .collect();
+            want_desks.sort();
+            let got_desks: Vec<(String, i64)> = project.read(|view| view.rows("SELECT agent, stamp FROM desks ORDER BY agent, stamp", ())).unwrap();
+            assert_eq!(got_desks, want_desks, "desks mismatch seed={seed:#x} trial={trial}");
+        }
     }
 
     #[test]
