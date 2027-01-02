@@ -11,6 +11,7 @@ mod marks;
 mod about;
 mod off;
 mod days;
+mod document;
 mod kiwi;
 mod live;
 mod page_and_pack;
