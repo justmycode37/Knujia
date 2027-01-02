@@ -1132,7 +1132,7 @@ mod tests {
 
     fn make_file(path: &str, content: &str) -> File {
         let bytes: Arc<[u8]> = content.as_bytes().into();
-        File { path: path.into(), hash: Hash::of(&bytes), text: bytes }
+        File { path: path.into(), hash: Hash::of(&bytes), sealed: false, text: bytes }
     }
 
     fn make_look<'a>(view: &'a View<'a>, who: &'a Caller, tree: Hash, upto: ChangeId, within: &str) -> Look<'a> {
@@ -1147,7 +1147,8 @@ mod tests {
             within: within.into(),
             lines: None,
             closely: false,
-            fresh: vec![],
+            fresh: OnceCell::from(vec![]),
+            trunk: OnceCell::from(tree),
             seen: RefCell::default(),
             heard: RefCell::default(),
             room: Cell::new(ROOM),
@@ -1241,6 +1242,7 @@ mod tests {
         let invalid_utf8 = File {
             path: "src/latin.rs".into(),
             hash: Hash::of(b"gr\xfc\xdfe search\r\npub fn parseSearchQuery() {}\n"),
+            sealed: false,
             text: b"gr\xfc\xdfe search\r\npub fn parseSearchQuery() {}\n".as_slice().into(),
         };
         let files = [
