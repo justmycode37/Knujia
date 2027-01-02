@@ -5,12 +5,11 @@
 
 use super::code::{defined, fits, named, range};
 use super::sheet::{Line, pieces};
-use super::story::lines_of;
 use super::*;
 use crate::forget::is_gone;
 use crate::project::{Project, Tx};
 use crate::proof;
-use knujia_core::diff::{Hunk, hunks, lines, media};
+use knujia_core::diff::{Hunk, lines, media};
 use knujia_core::keys;
 use knujia_core::paths::is_secret;
 use serde_json::{Value, json};
@@ -262,29 +261,117 @@ fn add(points: &mut Vec<(usize, Point)>, at: usize, p: Point) {
     }
 }
 
+/// ASCII lookup for characters that prevent a code reference from starting immediately after them:
+/// alphanumeric, `-`, `_`, `@`, `/`, `.`.
+const ASCII_BLOCKS: [bool; 128] = {
+    let mut table = [false; 128];
+    let mut i = 0usize;
+    while i < 128 {
+        let b = i as u8;
+        table[i] = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'@' | b'/' | b'.');
+        i += 1;
+    }
+    table
+};
+
 /// Says of each which one of the same words it is, as somebody counts who goes through the text and takes the longest
 /// that begins at a place. The page does just that.
 fn counted(text: &str, mut points: Vec<(usize, Point)>) -> Vec<Point> {
+    if points.is_empty() || text.is_empty() {
+        return points.into_iter().map(|(_, p)| p).collect();
+    }
     let is_word = |c: char| c.is_alphanumeric() || c == '-' || c == '_';
-    let said: Vec<String> = points.iter().map(|(_, p)| p.said.clone()).filter(|said| !said.is_empty()).collect();
-    let (mut from, mut before, mut times) = (0, ' ', HashMap::<&str, u32>::new());
-    for (at, c) in text.char_indices() {
-        if at >= from && !is_word(before) && !"@/.".contains(before) {
-            let means = |said: &&String| text[at..].strip_prefix(said.as_str()).is_some_and(|rest| !rest.starts_with(is_word));
-            if let Some(said) = said.iter().filter(means).max_by_key(|said| said.len()) {
-                let times = times.entry(said).or_default();
-                points.iter_mut().filter(|(there, p)| *there == at && p.said == *said).for_each(|(_, p)| p.which = *times);
-                *times += 1;
-                from = at + said.len();
+    let blocks_start = |c: char| if c.is_ascii() { ASCII_BLOCKS[c as usize] } else { c.is_alphanumeric() };
+
+    struct Pattern {
+        said: String,
+        first_byte: u8,
+        ends_blocking: bool,
+        times: u32,
+        /// `(point_at, point_index)` sorted ascending by `point_at`.
+        targets: Vec<(usize, usize)>,
+        next_target: usize,
+    }
+
+    let mut by_said: HashMap<&str, usize> = HashMap::new();
+    let mut patterns: Vec<Pattern> = Vec::new();
+    for (idx, (there, p)) in points.iter().enumerate() {
+        if p.said.is_empty() {
+            continue;
+        }
+        if let Some(&pat_idx) = by_said.get(p.said.as_str()) {
+            patterns[pat_idx].targets.push((*there, idx));
+        } else {
+            let pat_idx = patterns.len();
+            by_said.insert(p.said.as_str(), pat_idx);
+            let first_byte = p.said.as_bytes()[0];
+            let ends_blocking = p.said.chars().next_back().is_some_and(blocks_start);
+            patterns.push(Pattern { said: p.said.clone(), first_byte, ends_blocking, times: 0, targets: vec![(*there, idx)], next_target: 0 });
+        }
+    }
+    drop(by_said);
+    if patterns.is_empty() {
+        return points.into_iter().map(|(_, p)| p).collect();
+    }
+    // Sort by `(first_byte, descending byte length)` so the first matching pattern in a bucket is the longest.
+    patterns.sort_unstable_by(|a, b| a.first_byte.cmp(&b.first_byte).then_with(|| b.said.len().cmp(&a.said.len())));
+    for pat in &mut patterns {
+        pat.targets.sort_unstable_by_key(|&(there, _)| there);
+    }
+    let mut buckets = [(0usize, 0usize); 256];
+    let mut i = 0;
+    while i < patterns.len() {
+        let b = patterns[i].first_byte as usize;
+        let start = i;
+        while i < patterns.len() && patterns[i].first_byte as usize == b {
+            i += 1;
+        }
+        buckets[b] = (start, i);
+    }
+
+    let bytes = text.as_bytes();
+    let mut at = 0usize;
+    let mut before_blocks = false;
+    while at < bytes.len() {
+        let b = bytes[at];
+        if !before_blocks {
+            let (start, end) = buckets[b as usize];
+            if start < end {
+                let tail = &text[at..];
+                if let Some(pat_idx) = (start..end).find(|&idx| tail.strip_prefix(patterns[idx].said.as_str()).is_some_and(|rest| !rest.starts_with(is_word))) {
+                    let pat = &mut patterns[pat_idx];
+                    let count = pat.times;
+                    pat.times += 1;
+                    while pat.next_target < pat.targets.len() && pat.targets[pat.next_target].0 < at {
+                        pat.next_target += 1;
+                    }
+                    while pat.next_target < pat.targets.len() && pat.targets[pat.next_target].0 == at {
+                        points[pat.targets[pat.next_target].1].1.which = count;
+                        pat.next_target += 1;
+                    }
+                    before_blocks = pat.ends_blocking;
+                    at += pat.said.len();
+                    continue;
+                }
             }
         }
-        before = c;
+        if b < 0x80 {
+            before_blocks = ASCII_BLOCKS[b as usize];
+            at += 1;
+        } else {
+            let Some(c) = text[at..].chars().next() else { break };
+            before_blocks = c.is_alphanumeric();
+            at += c.len_utf8();
+        }
     }
     points.into_iter().map(|(_, p)| p).collect()
 }
 
 /// What nobody may say, nobody may point at either, unless everybody has it on trunk already.
 fn hold_no_key(view: &View, points: &[(usize, Point)]) -> Result<()> {
+    if points.is_empty() {
+        return Ok(());
+    }
     let trunk = view.head()?.tree;
     let mut seen: HashMap<Hash, Vec<usize>> = HashMap::new();
     for (_, p) in points {
@@ -292,8 +379,13 @@ fn hold_no_key(view: &View, points: &[(usize, Point)]) -> Result<()> {
             Entry::Occupied(known) => known.into_mut(),
             Entry::Vacant(new) => {
                 let there = find(view, trunk, &p.path)?;
-                let before = there.map(|f| view.blob(f.hash)).transpose()?.unwrap_or_default();
-                new.insert(if there.is_some_and(|f| f.hash == p.file) { vec![] } else { keys::new(&p.path, &before, &view.blob(p.file)?).into_iter().map(|key| key.line).collect() })
+                let found = if there.is_some_and(|f| f.hash == p.file) {
+                    vec![]
+                } else {
+                    let before = there.map(|f| view.blob(f.hash)).transpose()?.unwrap_or_default();
+                    keys::new(&p.path, &before, &view.blob(p.file)?).into_iter().map(|key| key.line).collect()
+                };
+                new.insert(found)
             }
         };
         if let Some(line) = new.iter().find(|line| p.lines().is_none_or(|lines| lines.contains(line))) {
@@ -343,7 +435,7 @@ fn point(said: String, f: &File, lines: Option<Lines>, name: String, kind: Meant
 fn in_file(look: &Look, f: &File, hint: &Hint) -> Option<Point> {
     let point = |lines, name| Some(point(hint.said.clone(), f, lines, name, Meant::Place));
     if let Some(wanted) = &hint.lines {
-        let count = if is_text(&f.text) { lines(&f.text).len() } else { 0 };
+        let count = if is_text(&f.text) { count_lines(&f.text) } else { 0 };
         return if *wanted.start() <= count { point(Some(*wanted.start()..=count.min(*wanted.end())), String::new()) } else { None };
     }
     if hint.name.is_empty() {
@@ -414,13 +506,191 @@ pub fn keep(tx: &Tx, message: MessageId, points: &[Point]) -> Result<()> {
 
 pub fn of(view: &View, message: MessageId) -> Result<Vec<Point>> {
     let mut all: Vec<Point> = view.all("WHERE message = ?1 ORDER BY rowid", (message,))?;
+    if all.is_empty() {
+        return Ok(all);
+    }
+    if all.len() == 1 {
+        if is_gone(view, all[0].file)? {
+            (all[0].first, all[0].last, all[0].name) = (0, 0, if all[0].kind == Meant::File { "text/plain".into() } else { String::new() });
+        }
+        return Ok(all);
+    }
+    let mut gone: HashMap<Hash, bool> = HashMap::new();
     for p in &mut all {
+        let is = match gone.entry(p.file) {
+            Entry::Occupied(known) => *known.get(),
+            Entry::Vacant(slot) => *slot.insert(is_gone(view, p.file)?),
+        };
         // The word that stands in its place has none of these lines, and is no picture.
-        if is_gone(view, p.file)? {
+        if is {
             (p.first, p.last, p.name) = (0, 0, if p.kind == Meant::File { "text/plain".into() } else { String::new() });
         }
     }
     Ok(all)
+}
+
+// --- Fast line-boundary helpers ---
+
+#[inline(always)]
+fn newline_mask(word: u64) -> u64 {
+    const NL: u64 = 0x0a0a_0a0a_0a0a_0a0a;
+    const MASK7F: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let x = word ^ NL;
+    !((x & MASK7F).wrapping_add(MASK7F) | x) & HI
+}
+
+/// Exact line count matching `knujia_core::diff::lines(text).len()`, without allocating.
+fn count_lines(text: &[u8]) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let (chunks, rem) = text.as_chunks::<8>();
+    let mut nl = 0usize;
+    for chunk in chunks {
+        nl += newline_mask(u64::from_le_bytes(*chunk)).count_ones() as usize;
+    }
+    for &b in rem {
+        nl += usize::from(b == b'\n');
+    }
+    nl + usize::from(text[text.len() - 1] != b'\n')
+}
+
+/// Byte offsets partitioning `text` into the exact slices of `knujia_core::diff::lines(text)`.
+/// Empty if `text` is empty; otherwise `offsets.len() == line_count + 1` and line `i` is
+/// `&text[offsets[i]..offsets[i + 1]]`.
+fn line_offsets(text: &[u8]) -> Vec<usize> {
+    if text.is_empty() {
+        return vec![];
+    }
+    let sample_len = text.len().min(4096);
+    let (sample_chunks, sample_rem) = text[..sample_len].as_chunks::<8>();
+    let mut sample_nl = 0usize;
+    for chunk in sample_chunks {
+        sample_nl += newline_mask(u64::from_le_bytes(*chunk)).count_ones() as usize;
+    }
+    for &b in sample_rem {
+        sample_nl += usize::from(b == b'\n');
+    }
+    let cap = if sample_len == text.len() {
+        sample_nl + usize::from(text[text.len() - 1] != b'\n') + 1
+    } else {
+        let est = ((sample_nl + 1) as u64).saturating_mul(text.len() as u64) / (sample_len as u64);
+        let est = est as usize;
+        est.saturating_add(est >> 3).saturating_add(17).min(text.len() + 1)
+    };
+    let mut out = Vec::with_capacity(cap);
+    out.push(0);
+    let (chunks, rem) = text.as_chunks::<8>();
+    let mut offset = 0usize;
+    for chunk in chunks {
+        let mut mask = newline_mask(u64::from_le_bytes(*chunk));
+        while mask != 0 {
+            let nl = offset + (mask.trailing_zeros() >> 3) as usize;
+            out.push(nl + 1);
+            mask &= mask.wrapping_sub(1);
+        }
+        offset += 8;
+    }
+    for (i, &b) in rem.iter().enumerate() {
+        if b == b'\n' {
+            out.push(offset + i + 1);
+        }
+    }
+    if out.last().copied().unwrap_or(0) < text.len() {
+        out.push(text.len());
+    }
+    out
+}
+
+/// Byte slice covering 1-based line range `at` in `text`, matching `story::lines_of` without copying.
+fn nth_line_bytes<'a>(text: &'a [u8], at: &Lines) -> &'a [u8] {
+    let start_idx = at.start().saturating_sub(1);
+    let end_idx = *at.end();
+    if text.is_empty() || end_idx <= start_idx {
+        return &[];
+    }
+    let mut start_byte = if start_idx == 0 { Some(0) } else { None };
+    let mut end_byte = text.len();
+    let mut nl_count = 0usize;
+    let (chunks, rem) = text.as_chunks::<8>();
+    let mut offset = 0usize;
+    for chunk in chunks {
+        let mut mask = newline_mask(u64::from_le_bytes(*chunk));
+        let bits = mask.count_ones() as usize;
+        if bits > 0 {
+            let next_count = nl_count + bits;
+            if start_byte.is_none() && next_count >= start_idx {
+                let mut m = mask;
+                let mut c = nl_count;
+                while m != 0 {
+                    c += 1;
+                    let nl = offset + (m.trailing_zeros() >> 3) as usize;
+                    if c == start_idx {
+                        start_byte = Some(nl + 1);
+                        break;
+                    }
+                    m &= m.wrapping_sub(1);
+                }
+            }
+            if next_count >= end_idx {
+                let mut c = nl_count;
+                while mask != 0 {
+                    c += 1;
+                    let nl = offset + (mask.trailing_zeros() >> 3) as usize;
+                    if c == end_idx {
+                        end_byte = nl + 1;
+                        let start = start_byte.unwrap_or(text.len());
+                        return &text[start..end_byte.max(start)];
+                    }
+                    mask &= mask.wrapping_sub(1);
+                }
+            }
+            nl_count = next_count;
+        }
+        offset += 8;
+    }
+    for (i, &b) in rem.iter().enumerate() {
+        if b == b'\n' {
+            nl_count += 1;
+            let next = offset + i + 1;
+            if start_byte.is_none() && nl_count == start_idx {
+                start_byte = Some(next);
+            }
+            if nl_count == end_idx {
+                end_byte = next;
+                break;
+            }
+        }
+    }
+    let start = start_byte.unwrap_or(text.len());
+    &text[start..end_byte.max(start)]
+}
+
+/// Byte buffer with precomputed line offsets (`0`, followed by the end of each line) so places in the
+/// same file index lines in O(1) without rescanning.
+struct SplitText {
+    bytes: Arc<[u8]>,
+    offsets: Vec<usize>,
+}
+
+impl SplitText {
+    fn new(bytes: Arc<[u8]>) -> SplitText {
+        let offsets = line_offsets(&bytes);
+        SplitText { bytes, offsets }
+    }
+
+    fn len(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    fn line(&self, i: usize) -> &[u8] {
+        &self.bytes[self.offsets[i]..self.offsets[i + 1]]
+    }
+
+    fn as_slices(&self) -> Vec<&[u8]> {
+        self.offsets.windows(2).map(|w| &self.bytes[w[0]..w[1]]).collect()
+    }
 }
 
 // --- What a reader gets ---
@@ -434,15 +704,71 @@ const MOST_AT_ONCE: usize = 2_000;
 /// More places than this bring no lines: nobody reads them all, and each is compared with what the reader has.
 const MOST_PLACES: usize = 10;
 
+/// Shared per-reader lookup state across places and messages in `with()` / `ready()`.
+struct ReaderCtx<'a> {
+    view: &'a View<'a>,
+    reader: &'a str,
+    trunk: OnceCell<Hash>,
+    mine: OnceCell<Option<Workspace>>,
+    senders: HashMap<String, Option<Workspace>>,
+    sender_edited: HashMap<(String, String), bool>,
+}
+
+impl<'a> ReaderCtx<'a> {
+    fn new(view: &'a View<'a>, reader: &'a str) -> Self {
+        ReaderCtx { view, reader, trunk: OnceCell::new(), mine: OnceCell::new(), senders: HashMap::new(), sender_edited: HashMap::new() }
+    }
+
+    fn trunk(&self) -> Result<Hash> {
+        if let Some(&tree) = self.trunk.get() {
+            return Ok(tree);
+        }
+        let tree = self.view.head()?.tree;
+        Ok(*self.trunk.get_or_init(|| tree))
+    }
+
+    fn mine(&self) -> Result<Option<&Workspace>> {
+        if let Some(work) = self.mine.get() {
+            return Ok(work.as_ref());
+        }
+        let work = work::current(self.view, self.reader)?;
+        Ok(self.mine.get_or_init(|| work).as_ref())
+    }
+
+    fn is_edited(&mut self, sender: &str, path: &str) -> Result<bool> {
+        let key = (sender.to_string(), path.to_string());
+        if let Some(&edited) = self.sender_edited.get(&key) {
+            return Ok(edited);
+        }
+        let work = match self.senders.get(sender) {
+            Some(w) => w.clone(),
+            None => {
+                let w = work::current(self.view, sender)?;
+                self.senders.insert(sender.to_string(), w.clone());
+                w
+            }
+        };
+        let edited = match work {
+            Some(w) if w.tree == w.base_tree => false,
+            Some(w) => find(self.view, w.tree, path)? != find(self.view, w.base_tree, path)?,
+            None => false,
+        };
+        self.sender_edited.insert(key, edited);
+        Ok(edited)
+    }
+}
+
 /// The lines that come with these messages, in at most so many characters for all of them. To work that out takes as
 /// long as the files are, so nobody may do it while everybody waits who wants to write.
 pub fn ready(view: &View, messages: &[Message], reader: &str, most: usize) -> Result<HashMap<MessageId, String>> {
+    let mut ctx = ReaderCtx::new(view, reader);
+    let mut files = HashMap::new();
     let (mut ready, mut size) = (HashMap::new(), 0);
     for m in messages {
         if size > most {
             break;
         }
-        let text = with(view, m, reader, MOST_AT_ONCE)?;
+        let text = with_ctx(&mut ctx, &mut files, m, MOST_AT_ONCE)?;
         size += text.len();
         ready.insert(m.id, text);
     }
@@ -470,7 +796,13 @@ pub fn told(view: &View, m: &Message, reader: &str, ready: &HashMap<MessageId, S
 
 /// The lines that a message points at, for one reader, in at most so many characters.
 pub fn with(view: &View, m: &Message, reader: &str, most: usize) -> Result<String> {
-    let all = of(view, m.id)?;
+    let mut ctx = ReaderCtx::new(view, reader);
+    let mut files = HashMap::new();
+    with_ctx(&mut ctx, &mut files, m, most)
+}
+
+fn with_ctx(ctx: &mut ReaderCtx, files: &mut HashMap<(String, Hash), Beside>, m: &Message, most: usize) -> Result<String> {
+    let all = of(ctx.view, m.id)?;
     let names = all.iter().filter(|p| p.kind == Meant::Place && !p.name.is_empty()).count();
     let mut wanted: Vec<(Point, Lines)> = vec![];
     for p in all.into_iter().filter(|p| p.kind == Meant::Place && (p.name.is_empty() || names <= MOST_NAMES)) {
@@ -482,13 +814,14 @@ pub fn with(view: &View, m: &Message, reader: &str, most: usize) -> Result<Strin
     }
     let more = wanted.len().saturating_sub(MOST_PLACES);
     wanted.truncate(MOST_PLACES);
-    let (mut out, mut left, mut files) = (String::new(), most, HashMap::new());
+    let (mut out, mut left) = (String::new(), most);
     for (i, (p, at)) in wanted.iter().enumerate() {
-        let file = match files.entry((&p.path, p.file)) {
+        let key = (p.path.clone(), p.file);
+        let file = match files.entry(key) {
             Entry::Occupied(known) => known.into_mut(),
-            Entry::Vacant(new) => new.insert(Beside::read(view, m, p, reader)?),
+            Entry::Vacant(new) => new.insert(Beside::read(ctx, &p.path, p.file)?),
         };
-        let text = file.told(m, p, at, left / (wanted.len() - i), most == MOST_AT_ONCE);
+        let text = file.told(ctx, m, p, at, left / (wanted.len() - i), most == MOST_AT_ONCE)?;
         left = left.saturating_sub(text.len());
         out += &text;
     }
@@ -520,12 +853,12 @@ struct Difference {
 }
 
 impl Difference {
-    fn push_lines(&mut self, mark: char, slice: &[&[u8]], most: usize) {
-        let len = slice.len();
+    fn push_range<'a>(&mut self, mark: char, range: std::ops::Range<usize>, line_at: impl Fn(usize) -> &'a [u8], most: usize) {
+        let len = range.len();
         let is_minus = mark == '-';
-        for (i, line) in slice.iter().enumerate() {
+        for (offset, idx) in range.enumerate() {
             if self.text.len() > most {
-                let rem = len - i;
+                let rem = len - offset;
                 self.count += rem;
                 if is_minus {
                     self.there += rem;
@@ -535,7 +868,7 @@ impl Difference {
             self.count += 1;
             self.there += usize::from(is_minus);
             self.text.push(mark);
-            self.text.push_str(readable(line).trim_end());
+            self.text.push_str(readable(line_at(idx)).trim_end());
             self.text.push('\n');
         }
     }
@@ -558,12 +891,12 @@ fn locate_hunk(all: &[Hunk], theirs_len: usize, at: &Lines) -> std::result::Resu
 }
 
 /// `all` is what differs between the two. To find that takes long, so it is done once for a file.
-fn compare(all: &[Hunk], theirs: &[&[u8]], yours: &[&[u8]], at: &Lines, most: usize) -> Now {
-    let k = match locate_hunk(all, theirs.len(), at) {
+fn compare_by<'a>(all: &[Hunk], theirs_len: usize, theirs_at: impl Fn(usize) -> &'a [u8], yours_at: impl Fn(usize) -> &'a [u8], at: &Lines, most: usize) -> Now {
+    let k = match locate_hunk(all, theirs_len, at) {
         Ok(now) => return Now::At(now),
         Err(k) => k,
     };
-    let wanted = *at.start() - 1..(*at.end()).min(theirs.len());
+    let wanted = *at.start() - 1..(*at.end()).min(theirs_len);
     if wanted.is_empty() {
         return Now::Differs(Difference { text: String::new(), count: 0, there: 0 });
     }
@@ -573,87 +906,155 @@ fn compare(all: &[Hunk], theirs: &[&[u8]], yours: &[&[u8]], at: &Lines, most: us
         let from = next.max(wanted.start);
         let to = h.a.start.min(wanted.end);
         if from < to {
-            found.push_lines(' ', &theirs[from..to], most);
+            found.push_range(' ', from..to, &theirs_at, most);
         }
         if h.a.start >= wanted.end {
             return Now::Differs(found);
         }
         let touches = if h.a.is_empty() { wanted.start < h.a.start && h.a.start < wanted.end } else { h.a.start < wanted.end && wanted.start < h.a.end };
         if touches {
-            found.push_lines('-', &yours[h.b.clone()], most);
+            found.push_range('-', h.b.clone(), &yours_at, most);
             let a_start = h.a.start.max(wanted.start);
             let a_end = h.a.end.min(wanted.end);
             if a_start < a_end {
-                found.push_lines('+', &theirs[a_start..a_end], most);
+                found.push_range('+', a_start..a_end, &theirs_at, most);
             }
         }
         next = h.a.end;
     }
     let from = next.max(wanted.start);
     if from < wanted.end {
-        found.push_lines(' ', &theirs[from..wanted.end], most);
+        found.push_range(' ', from..wanted.end, &theirs_at, most);
     }
     Now::Differs(found)
 }
 
+#[cfg(test)]
+fn compare(all: &[Hunk], theirs: &[&[u8]], yours: &[&[u8]], at: &Lines, most: usize) -> Now {
+    compare_by(all, theirs.len(), |i| theirs[i], |i| yours[i], at, most)
+}
+
 /// Another version of a file that a message points at.
 struct Other {
-    text: Arc<[u8]>,
-    hunks: Vec<Hunk>,
+    hash: Hash,
+    hunks: Arc<Vec<Hunk>>,
+    /// Loaded and split lazily only when `now()` actually needs differing lines.
+    lines: OnceCell<SplitText>,
 }
 
 impl Other {
-    fn now(&self, theirs: &[&[u8]], at: &Lines, most: usize) -> Now {
-        compare(&self.hunks, theirs, &lines(&self.text), at, most)
+    fn has(&self, theirs_len: usize, at: &Lines) -> bool {
+        locate_hunk(&self.hunks, theirs_len, at).is_ok()
+    }
+
+    fn now(&self, view: &View, theirs: &SplitText, at: &Lines, most: usize) -> Result<Now> {
+        if let Ok(now) = locate_hunk(&self.hunks, theirs.len(), at) {
+            return Ok(Now::At(now));
+        }
+        let wanted = *at.start() - 1..(*at.end()).min(theirs.len());
+        if wanted.is_empty() {
+            return Ok(Now::Differs(Difference { text: String::new(), count: 0, there: 0 }));
+        }
+        let yours = match self.lines.get() {
+            Some(lines) => lines,
+            None => {
+                let split = SplitText::new(view.blob(self.hash)?);
+                self.lines.get_or_init(|| split)
+            }
+        };
+        Ok(compare_by(&self.hunks, theirs.len(), |i| theirs.line(i), |i| yours.line(i), at, most))
     }
 }
 
 /// A file that a message points at, beside what its reader has. All of it is compared once, however many places in it
-/// are meant.
+/// are meant, and fallback versions (`base`, `trunk`) are resolved lazily only when `yours` doesn't match.
 struct Beside {
-    text: Arc<[u8]>,
+    path: String,
+    file: Hash,
+    text: SplitText,
+    known: HashMap<Hash, Rc<Other>>,
     yours: Option<Rc<Other>>,
-    /// What the reader's work began with.
-    base: Option<Rc<Other>>,
-    trunk: Option<Rc<Other>>,
-    /// The writer has edits in it that haven't landed.
-    is_edited: bool,
+    /// What the reader's work began with (`None` = not yet resolved).
+    base: Option<Option<Rc<Other>>>,
+    trunk: Option<Option<Rc<Other>>>,
 }
 
 impl Beside {
-    fn read(view: &View, m: &Message, p: &Point, reader: &str) -> Result<Beside> {
-        let text = view.blob(p.file)?;
-        let mut known: HashMap<Hash, Rc<Other>> = HashMap::new();
-        let mut other = |tree: Hash| -> Result<Option<Rc<Other>>> {
-            let Some(f) = find(view, tree, &p.path)? else { return Ok(None) };
-            if let Some(other) = known.get(&f.hash) {
-                return Ok(Some(other.clone()));
-            }
-            let theirs = view.blob(f.hash)?;
-            let hunks = if f.hash == p.file { vec![] } else { hunks(&lines(&text), &lines(&theirs)) };
-            Ok(Some(known.entry(f.hash).or_insert(Rc::new(Other { text: theirs, hunks })).clone()))
+    fn read(ctx: &ReaderCtx, path: &str, file: Hash) -> Result<Beside> {
+        let text = SplitText::new(ctx.view.blob(file)?);
+        let yours_tree = match ctx.mine()? {
+            Some(w) => w.tree,
+            None => ctx.trunk()?,
         };
-        let trunk = view.head()?.tree;
-        let mine = work::current(view, reader)?;
-        let (yours, base) = (other(mine.as_ref().map_or(trunk, |w| w.tree))?, mine.map(|w| other(w.base_tree)).transpose()?.flatten());
-        let trunk = other(trunk)?;
-        let is_edited = match work::current(view, &m.sender)? {
-            Some(w) => find(view, w.tree, &p.path)? != find(view, w.base_tree, &p.path)?,
-            None => false,
-        };
-        Ok(Beside { yours, base, trunk, is_edited, text })
+        let mut beside = Beside { path: path.into(), file, text, known: HashMap::new(), yours: None, base: None, trunk: None };
+        beside.yours = beside.resolve(ctx.view, yours_tree)?;
+        Ok(beside)
     }
 
-    fn told(&self, m: &Message, p: &Point, at: &Lines, most: usize, is_news: bool) -> String {
-        let theirs = lines(&self.text);
+    fn resolve(&mut self, view: &View, tree: Hash) -> Result<Option<Rc<Other>>> {
+        let Some(f) = find(view, tree, &self.path)? else { return Ok(None) };
+        if let Some(other) = self.known.get(&f.hash) {
+            return Ok(Some(other.clone()));
+        }
+        let other = if f.hash == self.file {
+            Rc::new(Other { hash: f.hash, hunks: Arc::default(), lines: OnceCell::new() })
+        } else if let Some(hunks) = view.versions.hunks.get(self.file, f.hash) {
+            Rc::new(Other { hash: f.hash, hunks, lines: OnceCell::new() })
+        } else {
+            let split = SplitText::new(view.blob(f.hash)?);
+            let a_lines = self.text.as_slices();
+            let b_lines = split.as_slices();
+            let hunks = view.diff_hunks_lines(self.file, f.hash, &a_lines, &b_lines);
+            let lines = OnceCell::new();
+            let _ = lines.set(split);
+            Rc::new(Other { hash: f.hash, hunks, lines })
+        };
+        Ok(Some(self.known.entry(f.hash).or_insert(other).clone()))
+    }
+
+    fn base(&mut self, ctx: &ReaderCtx) -> Result<Option<Rc<Other>>> {
+        if let Some(cached) = &self.base {
+            return Ok(cached.clone());
+        }
+        let mine_trees = ctx.mine()?.map(|w| (w.tree, w.base_tree));
+        let resolved = match mine_trees {
+            Some((tree, base_tree)) if base_tree == tree => self.yours.clone(),
+            Some((_, base_tree)) => self.resolve(ctx.view, base_tree)?,
+            None => None,
+        };
+        self.base = Some(resolved.clone());
+        Ok(resolved)
+    }
+
+    fn trunk(&mut self, ctx: &ReaderCtx) -> Result<Option<Rc<Other>>> {
+        if let Some(cached) = &self.trunk {
+            return Ok(cached.clone());
+        }
+        let trunk_tree = ctx.trunk()?;
+        let mine_trees = ctx.mine()?.map(|w| (w.tree, w.base_tree));
+        let resolved = match mine_trees {
+            None => self.yours.clone(),
+            Some((tree, _)) if trunk_tree == tree => self.yours.clone(),
+            Some((_, base_tree)) if trunk_tree == base_tree => self.base(ctx)?,
+            Some(_) => self.resolve(ctx.view, trunk_tree)?,
+        };
+        self.trunk = Some(resolved.clone());
+        Ok(resolved)
+    }
+
+    fn told(&mut self, ctx: &mut ReaderCtx, m: &Message, p: &Point, at: &Lines, most: usize, is_news: bool) -> Result<String> {
+        let theirs_len = self.text.len();
         let mut head = format!("\n{}:{}-{}", one_line(&p.path, 200), at.start(), at.end());
         if !p.name.is_empty() {
             head += &format!(" {}", one_line(&p.name, 80));
         }
-        let has = |other: &Option<Rc<Other>>| other.as_ref().is_some_and(|other| matches!(other.now(&theirs, at, 0), Now::At(_)));
-        let wanted = theirs.get(at.start() - 1..(*at.end()).min(theirs.len())).unwrap_or_default();
+        let start = (*at.start() - 1).min(theirs_len);
+        let end = (*at.end()).min(theirs_len).max(start);
+        let wanted = start..end;
         let mut difference = None;
-        let is_mine = match self.yours.as_ref().map(|yours| yours.now(&theirs, at, most)) {
+        let mut has_base_cached = None;
+        let yours_now = self.yours.as_ref().map(|yours| yours.now(ctx.view, &self.text, at, most)).transpose()?;
+        let is_mine = match yours_now {
             Some(Now::At(now)) => {
                 if now != *at {
                     head += &format!(", in yours {}-{}", now.start(), now.end());
@@ -661,7 +1062,9 @@ impl Beside {
                 true
             }
             None => {
-                head += if has(&self.base) { ", which you have deleted" } else { ", which you don't have" };
+                let has_base = self.base(ctx)?.is_some_and(|b| b.has(theirs_len, at));
+                has_base_cached = Some(has_base);
+                head += if has_base { ", which you have deleted" } else { ", which you don't have" };
                 false
             }
             // So much else stands there that it says nothing about these lines.
@@ -675,32 +1078,49 @@ impl Beside {
                 false
             }
         };
-        if is_mine {
-        } else if has(&self.base) {
-            // Nothing brings it back but they themselves.
-            head += if self.yours.is_some() { ". You have changed this yourself" } else { "" };
-        } else if has(&self.trunk) {
-            head += ". It is on trunk: save brings it";
-        } else if self.is_edited {
-            head += &format!(". To take it over: undo {} --at {}", p.path, m.sender);
+        if !is_mine {
+            let has_base = match has_base_cached {
+                Some(b) => b,
+                None => self.base(ctx)?.is_some_and(|b| b.has(theirs_len, at)),
+            };
+            if has_base {
+                // Nothing brings it back but they themselves.
+                head += if self.yours.is_some() { ". You have changed this yourself" } else { "" };
+            } else if self.trunk(ctx)?.is_some_and(|t| t.has(theirs_len, at)) {
+                head += ". It is on trunk: save brings it";
+            } else if ctx.is_edited(&m.sender, &p.path)? {
+                head += &format!(". To take it over: undo {} --at {}", p.path, m.sender);
+            }
         }
         let mut out = head + ":\n";
         let (code, count): (Vec<Cow<str>>, usize) = match &difference {
             Some(found) => (found.text.lines().map(Cow::from).collect(), found.count),
-            None => (wanted.iter().scan(0, |size, line| (*size <= most).then(|| { *size += line.len(); String::from_utf8_lossy(line) })).collect(), wanted.len()),
+            None => (
+                wanted
+                    .clone()
+                    .scan(0, |size, idx| {
+                        let line = self.text.line(idx);
+                        (*size <= most).then(|| {
+                            *size += line.len();
+                            String::from_utf8_lossy(line)
+                        })
+                    })
+                    .collect(),
+                wanted.len(),
+            ),
         };
         for (i, line) in code.iter().enumerate() {
             if i > 0 && out.len() + line.len() > most {
                 // The message itself has more of it, and whoever has read that needs the file. A difference has no lines of its own.
                 let from = if difference.is_some() { *at.start() } else { at.start() + i };
                 let rest = if is_news { m.id.to_string() } else { format!("{}:{from}-{} --at {}", p.path, at.end(), m.sender) };
-                return format!("{out}… {} more lines: show {rest}", count - i);
+                return Ok(format!("{out}… {} more lines: show {rest}", count - i));
             }
             out += line[..line.floor_char_boundary(most.max(200))].trim_end();
             out.push('\n');
         }
         out.truncate(out.trim_end().len());
-        out
+        Ok(out)
     }
 }
 
@@ -726,28 +1146,49 @@ impl Project {
     /// The `n`th of what a message points at.
     pub fn pointed(&self, message: MessageId, n: usize) -> Result<Pointed> {
         self.read(|view| {
-            let point = of(view, message)?.into_iter().nth(n).ok_or_else(|| err!("not_found", "{message} doesn't point at that.").status(404))?;
+            let mut point = i64::try_from(n)
+                .ok()
+                .map(|off| view.first::<Point>("WHERE message = ?1 ORDER BY rowid LIMIT 1 OFFSET ?2", (message, off)))
+                .transpose()?
+                .flatten()
+                .ok_or_else(|| err!("not_found", "{message} doesn't point at that.").status(404))?;
+            if is_gone(view, point.file)? {
+                (point.first, point.last, point.name) = (0, 0, if point.kind == Meant::File { "text/plain".into() } else { String::new() });
+            }
             let data = view.blob(point.file)?;
             if point.kind == Meant::File {
                 let kind = kind_of(&point.said, &data).unwrap_or("text/plain");
                 let lines = if kind == "text/plain" { pieces(&point.said, &String::from_utf8_lossy(&data[..data.len().min(MOST_ON_A_PAGE)]), 0) } else { vec![] };
                 return Ok(Pointed { point, kind, data, lines, now: "" });
             }
-            let there = lines(&data);
-            let at = point.lines().unwrap_or(1..=there.len());
+            let mut there_len: Option<usize> = None;
+            let at = match point.lines() {
+                Some(at) => at,
+                None => {
+                    let len = count_lines(&data);
+                    there_len = Some(len);
+                    1..=len
+                }
+            };
             let now = match find(view, view.head()?.tree, &point.path)? {
                 Some(f) if f.hash == point.file => "",
                 None => "This file is not in the project now.",
                 Some(f) => {
-                    let theirs = view.blob(f.hash)?;
-                    let theirs = lines(&theirs);
-                    match compare(&hunks(&there, &theirs), &there, &theirs, &at, 0) {
-                        Now::At(_) => "",
-                        Now::Differs(_) => "It is different in the project now.",
-                    }
+                    let (len, h) = match view.versions.hunks.get(point.file, f.hash) {
+                        Some(h) => (*there_len.get_or_insert_with(|| count_lines(&data)), h),
+                        None => {
+                            let theirs = view.blob(f.hash)?;
+                            let there = lines(&data);
+                            let len = there.len();
+                            let theirs_lines = lines(&theirs);
+                            let h = view.diff_hunks_lines(point.file, f.hash, &there, &theirs_lines);
+                            (len, h)
+                        }
+                    };
+                    if locate_hunk(&h, len, &at).is_ok() { "" } else { "It is different in the project now." }
                 }
             };
-            let mut code = lines_of(&data, &at);
+            let mut code = String::from_utf8_lossy(nth_line_bytes(&data, &at)).into_owned();
             code.truncate(code.floor_char_boundary(MOST_ON_A_PAGE));
             // What a line is can depend on those before it, such as one in the middle of a comment.
             let mut lines = pieces(&point.path, &String::from_utf8_lossy(&data), at.start() - 1);
@@ -797,6 +1238,9 @@ pub fn remind(ctx: &Ctx) -> Result<()> {
         let mut found = vec![];
         for f in near::footprint(view, &w)?.files.iter().filter(|f| f.readable).take(50) {
             let Some(before) = f.before else { continue };
+            if f.after.is_some_and(|after| after.hash == before.hash) {
+                continue;
+            }
             let points: Vec<Point> = view.all(
                 "WHERE path = ?1 AND kind = 'place' AND first > 0
                    AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.id = message AND (m.sender = ?2 OR m.state = 'replaced'))
@@ -808,21 +1252,49 @@ pub fn remind(ctx: &Ctx) -> Result<()> {
             if points.is_empty() {
                 continue;
             }
-            let (old, new) = (view.blob(before.hash)?, view.content(f.after.map(|f| f.hash))?);
-            let (old, new) = (lines(&old), lines(&new));
-            let changed = hunks(&old, &new);
-            let mut known: HashMap<Hash, Other> = HashMap::new();
+            let old_bytes = view.blob(before.hash)?;
+            let old_len = count_lines(&old_bytes);
+            let mut old_lines: Option<Vec<&[u8]>> = None;
+            let changed: Arc<Vec<Hunk>> = match f.after {
+                None => Arc::new(if old_len == 0 { vec![] } else { vec![Hunk { a: 0..old_len, b: 0..0 }] }),
+                Some(after) => match view.versions.hunks.get(before.hash, after.hash) {
+                    Some(h) => h,
+                    None => {
+                        let new_bytes = view.blob(after.hash)?;
+                        let old = old_lines.get_or_insert_with(|| lines(&old_bytes));
+                        let new = lines(&new_bytes);
+                        view.diff_hunks_lines(before.hash, after.hash, old, &new)
+                    }
+                },
+            };
+            // Per distinct `p.file != before.hash`: `(line_count, hunks(p.file -> before))`.
+            let mut known: HashMap<Hash, (usize, Arc<Vec<Hunk>>)> = HashMap::new();
             for p in points {
                 let Some(at) = p.lines() else { continue };
-                let meant = match known.entry(p.file) {
-                    Entry::Occupied(known) => known.into_mut(),
-                    Entry::Vacant(new) => {
-                        let text = view.blob(p.file)?;
-                        new.insert(Other { hunks: hunks(&lines(&text), &old), text })
-                    }
+                let there = if p.file == before.hash {
+                    locate_hunk(&[], old_len, &at).ok()
+                } else {
+                    let (meant_len, meant_hunks) = match known.entry(p.file) {
+                        Entry::Occupied(known) => known.into_mut(),
+                        Entry::Vacant(slot) => {
+                            let text = view.blob(p.file)?;
+                            let (len, h) = match view.versions.hunks.get(p.file, before.hash) {
+                                Some(h) => (count_lines(&text), h),
+                                None => {
+                                    let meant_lines = lines(&text);
+                                    let len = meant_lines.len();
+                                    let old = old_lines.get_or_insert_with(|| lines(&old_bytes));
+                                    let h = view.diff_hunks_lines(p.file, before.hash, &meant_lines, old);
+                                    (len, h)
+                                }
+                            };
+                            slot.insert((len, h))
+                        }
+                    };
+                    locate_hunk(meant_hunks, *meant_len, &at).ok()
                 };
-                if let Now::At(there) = compare(&meant.hunks, &lines(&meant.text), &old, &at, 0)
-                    && matches!(compare(&changed, &old, &new, &there, 0), Now::Differs(_))
+                if let Some(there) = there
+                    && locate_hunk(&changed, old_len, &there).is_err()
                 {
                     found.push(p);
                 }
@@ -849,7 +1321,9 @@ pub fn remind(ctx: &Ctx) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::story::lines_of;
     use super::*;
+    use knujia_core::diff::hunks;
     use knujia_core::time::worked;
 
     /// `path:first-last name`, as far as each is known.
@@ -1317,6 +1791,43 @@ mod tests {
     }
 
     // --- Comprehensive differential equivalence tests ---
+
+    #[test]
+    fn fast_line_helpers_match_core_lines_and_lines_of() {
+        let samples: &[&[u8]] = &[
+            b"",
+            b"a",
+            b"\n",
+            b"\n\n",
+            b"a\nb",
+            b"a\nb\n",
+            b"\n\x0b\n\x0b\n",
+            b"0123456\n7890123\n4567890\n",
+            b"01234567\n89012345\n67890123",
+            b"bad \xff\xfe\nnext \x80\nlast",
+        ];
+        for sample in samples {
+            let core = lines(sample);
+            assert_eq!(count_lines(sample), core.len());
+            let split = SplitText::new(Arc::from(*sample));
+            assert_eq!(split.len(), core.len());
+            assert_eq!(split.as_slices(), core);
+            for first in 1..=core.len() + 2 {
+                for last in [0, first, first + 1, core.len() + 3] {
+                    let at = std::ops::RangeInclusive::new(first, last);
+                    assert_eq!(String::from_utf8_lossy(nth_line_bytes(sample, &at)), lines_of(sample, &at), "at={at:?} sample={sample:?}");
+                }
+            }
+        }
+        let big = make_numbered_file(5_000, "helpers");
+        let core = lines(&big);
+        assert_eq!(count_lines(&big), core.len());
+        let split = SplitText::new(Arc::from(big.as_slice()));
+        assert_eq!(split.as_slices(), core);
+        for at in [1..=1, 1..=10, 2500..=2510, 4995..=5010, 5001..=5005] {
+            assert_eq!(String::from_utf8_lossy(nth_line_bytes(&big, &at)), lines_of(&big, &at), "big at={at:?}");
+        }
+    }
 
     #[test]
     fn compare_matches_reference_across_10000_seeds_and_boundaries() {
