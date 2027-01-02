@@ -170,13 +170,23 @@ fn tree_diff_matches_git_diff_tree_on_tricky_names_and_transitions() {
         assert_eq!(got, expected, "diff mismatch for {prev:?} -> {tree}");
         prev = Some(tree.as_str());
     }
-    // Also test reverse transitions (every pair of trees in both directions).
+    // Also test reverse transitions (every pair of trees in both directions), both individually and batched.
+    let mut pairs = Vec::new();
     for (_, a) in &line {
         for (_, b) in &line {
             let got = as_change_map(trees.compare(Some(a), Some(b)).unwrap());
             let expected = git_diff_tree(&repo, Some(a), b);
             assert_eq!(got, expected, "pairwise diff mismatch for {a} -> {b}");
+            pairs.push((Some(a.as_str()), Some(b.as_str())));
         }
+    }
+    let mut batched_trees = Trees::open(&repo, &until).unwrap();
+    let batched = batched_trees.compare_many(&pairs, usize::MAX).unwrap();
+    assert_eq!(batched.len(), pairs.len());
+    for ((a, b), changes) in pairs.iter().zip(batched) {
+        let got = as_change_map(changes);
+        let expected = git_diff_tree(&repo, *a, b.unwrap());
+        assert_eq!(got, expected, "batched diff mismatch for {a:?} -> {b:?}");
     }
 }
 

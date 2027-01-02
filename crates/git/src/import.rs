@@ -19,6 +19,8 @@ const MANY_BYTES: usize = 64 << 20;
 
 /// So many files that differ are looked at together, as the first commit or a thousand small ones.
 const MANY_CHANGES: usize = 5_000;
+/// Consecutive commits diffed in one BFS wave so `git cat-file` batches stay full.
+const WAVE: usize = 500;
 
 /// Of a longer line only the newest commits become changes, on top of what was there then.
 const MOST_COMMITS: usize = 200_000;
@@ -77,20 +79,34 @@ pub fn history<S: Source>(repo: &Path, head: &str, until: &Until, is_for_others:
         Ok::<_, Error>(())
     };
     let (mut steps, mut size) = (vec![], 0);
-    let mut before = None;
-    for (name, tree) in line {
-        let changes = trees.compare(before.as_deref(), Some(&tree))?;
-        before = Some(tree);
+    // Diff the first commit alone so a large initial snapshot flushes without inflating a multi-commit wave.
+    if let Some((name, tree)) = line.first() {
+        let changes = trees.compare_many(&[(None, Some(tree.as_str()))], MOST_CHANGES)?.pop().unwrap_or_default();
         size += changes.len() + 1;
-        // A directory without a file in it is no change, and takes as long.
         goes_on(0)?;
-        if trees.looked > MOST_CHANGES {
-            return Err(too_large("its commits change files millions of times"));
-        }
-        steps.push((name, changes));
+        steps.push((name.clone(), changes));
         if size > MANY_CHANGES {
             size = 0;
             some(store, &mut steps)?;
+        }
+    }
+    let mut prev = line.first().map(|(_, tree)| tree.as_str());
+    for chunk in line.get(1..).unwrap_or_default().chunks(WAVE) {
+        let mut pairs = Vec::with_capacity(chunk.len());
+        for (_, tree) in chunk {
+            pairs.push((prev, Some(tree.as_str())));
+            prev = Some(tree.as_str());
+        }
+        let all_changes = trees.compare_many(&pairs, MOST_CHANGES)?;
+        for ((name, _), changes) in chunk.iter().zip(all_changes) {
+            size += changes.len() + 1;
+            // A directory without a file in it is no change, and takes as long.
+            goes_on(0)?;
+            steps.push((name.clone(), changes));
+            if size > MANY_CHANGES {
+                size = 0;
+                some(store, &mut steps)?;
+            }
         }
     }
     some(store, &mut steps)?;

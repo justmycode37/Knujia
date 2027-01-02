@@ -4,6 +4,7 @@ use crate::program::{Running, bounded, spawn};
 use knujia_core::objects::{Kind, MAX_FILE};
 use knujia_core::time::{Millis, now};
 use knujia_core::{Error, Result, err, fail};
+use std::cmp::Ordering as Cmp;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
@@ -42,6 +43,8 @@ pub struct Reader {
     ask: ChildStdin,
     answer: BufReader<ChildStdout>,
     until: Option<Until>,
+    buf: Vec<u8>,
+    line: String,
 }
 
 /// Git takes the memory for a content before it knows whether that will ever come. It keeps no larger ones
@@ -63,7 +66,7 @@ impl Reader {
     pub fn open(repo: &Path, until: Option<Until>) -> Result<Reader> {
         let mut child = spawn(bounded(repo, MOST).args(["cat-file", "--batch-command"]).envs([MEMORY]).stdin(Stdio::piped()).stderr(Stdio::null()))?;
         let (ask, answer) = (child.0.stdin.take().expect("it is piped"), child.0.stdout.take().expect("it is piped"));
-        Ok(Reader { _child: child, ask, answer: BufReader::with_capacity(1 << 16, answer), until })
+        Ok(Reader { _child: child, ask, answer: BufReader::with_capacity(1 << 16, answer), until, buf: Vec::with_capacity(AT_ONCE * 52), line: String::with_capacity(128) })
     }
 
     /// Calls `each` with the content of every object, in this order, or with `None` if it isn't there.
@@ -73,9 +76,14 @@ impl Reader {
     }
 
     fn up_to(&mut self, most: u64, names: &[&str], mut each: impl FnMut(&str, Option<Vec<u8>>) -> Result<()>) -> Result<()> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        let mut fit = Vec::with_capacity(AT_ONCE);
         for some in names.chunks(AT_ONCE) {
+            self.until.as_ref().map(Until::check).transpose()?;
             // A few bytes can stand for gigabytes, so it is asked first.
-            let mut fit = vec![];
+            fit.clear();
             self.ask("info", some)?;
             for name in some {
                 match self.head(name)? {
@@ -84,16 +92,20 @@ impl Reader {
                     Some(_) => {}
                 }
             }
+            if fit.is_empty() {
+                continue;
+            }
             self.ask("contents", &fit)?;
-            for name in fit {
+            for &name in &fit {
                 self.until.as_ref().map(Until::check).transpose()?;
                 match self.head(name)? {
                     None => each(name, None)?,
                     Some(size) => {
-                        // With the line break that follows.
-                        let mut data = vec![0; size + 1];
+                        let mut data = vec![0; size];
                         self.answer.read_exact(&mut data)?;
-                        data.truncate(size);
+                        // Trailing line break after object contents.
+                        let mut nl = [0u8; 1];
+                        self.answer.read_exact(&mut nl)?;
                         each(name, Some(data))?;
                     }
                 }
@@ -103,14 +115,21 @@ impl Reader {
     }
 
     fn ask(&mut self, what: &str, names: &[&str]) -> Result<()> {
-        Ok(self.ask.write_all(names.iter().flat_map(|name| [what, " ", name, "\n"]).collect::<String>().as_bytes())?)
+        self.buf.clear();
+        for name in names {
+            self.buf.extend_from_slice(what.as_bytes());
+            self.buf.push(b' ');
+            self.buf.extend_from_slice(name.as_bytes());
+            self.buf.push(b'\n');
+        }
+        Ok(self.ask.write_all(&self.buf)?)
     }
 
     /// How large the next one is, or `None` if it isn't there.
     fn head(&mut self, name: &str) -> Result<Option<usize>> {
-        let mut line = String::new();
-        self.answer.read_line(&mut line)?;
-        let mut words = line.split_ascii_whitespace().skip(1);
+        self.line.clear();
+        self.answer.read_line(&mut self.line)?;
+        let mut words = self.line.split_ascii_whitespace().skip(1);
         match (words.next(), words.next().and_then(|size| size.parse().ok())) {
             (Some("missing"), _) => Ok(None),
             (Some(_), Some(size)) => Ok(Some(size)),
@@ -202,120 +221,364 @@ impl RawChange {
 const MOST_COMPARED: usize = if cfg!(test) { 4 << 20 } else { 256 << 20 };
 /// Trees that are kept for the next comparison.
 const MOST_KEPT: usize = 32 << 20;
+/// Each generation holds up to half the cache budget so frontier trees survive rollover.
+const HALF_KEPT: usize = MOST_KEPT / 2;
 
 pub fn too_large(what: &str) -> Error {
     err!("git_too_large", "This history is too large: {what}.").next("git clone --depth 1000 <its address> makes a repository with only the newest part of it.")
 }
 
-/// What a directory holds: six digits and a name for each.
-type Tree = BTreeMap<Vec<u8>, (&'static str, String)>;
 const TREE: &str = "040000";
+const HEX: &[u8; 16] = b"0123456789abcdef";
 
 /// Compares commits. Git's own `diff-tree` collects everything before its first word, and nobody could stop
 /// it before it has taken all of the memory.
 pub struct Trees {
     reader: Reader,
-    kept: HashMap<String, Arc<Tree>>,
-    size: usize,
+    until: Until,
+    /// Two-generation cache of validated raw Git tree bytes. Frontier trees in `cold` are promoted into
+    /// `hot` on hit, so eviction never wipes active trees.
+    hot: HashMap<String, Arc<[u8]>>,
+    cold: HashMap<String, Arc<[u8]>>,
+    hot_size: usize,
+    cold_size: usize,
+    empty: Arc<[u8]>,
     /// How many entries it has found to differ since it was opened, directories too.
     pub looked: usize,
 }
 
 impl Trees {
     pub fn open(repo: &Path, until: &Until) -> Result<Trees> {
-        Ok(Trees { reader: Reader::open(repo, Some(until.clone()))?, kept: HashMap::new(), size: 0, looked: 0 })
+        Ok(Trees {
+            reader: Reader::open(repo, Some(until.clone()))?,
+            until: until.clone(),
+            hot: HashMap::new(),
+            cold: HashMap::new(),
+            hot_size: 0,
+            cold_size: 0,
+            empty: Arc::from(&[][..]),
+            looked: 0,
+        })
     }
 
     /// What differs between two trees. `None` is an empty one.
     pub fn compare(&mut self, before: Option<&str>, after: Option<&str>) -> Result<Vec<RawChange>> {
-        if self.size > MOST_KEPT {
-            self.kept.clear();
-            self.size = 0;
+        let mut results = self.compare_many(&[(before, after)], usize::MAX)?;
+        Ok(results.pop().unwrap_or_default())
+    }
+
+    /// Compares a wave of tree pairs level by level, deduplicating shared trees and filling `AT_ONCE`
+    /// batches per `git cat-file` round trip. Stops with `git_too_large` once `looked` exceeds `max_looked`.
+    pub fn compare_many(&mut self, pairs: &[(Option<&str>, Option<&str>)], max_looked: usize) -> Result<Vec<Vec<RawChange>>> {
+        if pairs.is_empty() {
+            return Ok(vec![]);
         }
-        let begun = self.size;
-        let mut changes = vec![];
-        let mut taken = 0;
-        let mut level = vec![(vec![], before.map(String::from), after.map(String::from))];
+        if self.hot_size >= HALF_KEPT {
+            self.cold = std::mem::take(&mut self.hot);
+            self.cold_size = std::mem::replace(&mut self.hot_size, 0);
+        }
+        let n = pairs.len();
+        let mut out: Vec<Vec<RawChange>> = (0..n).map(|_| Vec::new()).collect();
+        let mut taken: Vec<usize> = vec![0; n];
+        let mut wave_taken = 0usize;
+        let mut wave_looked = 0usize;
+        let mut loaded_bytes = 0usize;
+        let mut level: Vec<(usize, Vec<u8>, Option<String>, Option<String>)> = Vec::with_capacity(n);
+        for (idx, &(before, after)) in pairs.iter().enumerate() {
+            if before != after {
+                level.push((idx, Vec::new(), before.map(String::from), after.map(String::from)));
+            }
+        }
+
         while !level.is_empty() {
-            let mut next = vec![];
-            for some in level.chunks(AT_ONCE) {
-                self.load(some.iter().flat_map(|(_, before, after)| [before, after]).flatten())?;
-                for (dir, before, after) in some {
-                    let [old, new] = [before, after].map(|name| self.tree(name.as_deref()));
-                    let (old, new) = (old?, new?);
-                    for name in old.keys().chain(new.keys().filter(|name| !old.contains_key(*name))) {
-                        let (was, is) = (old.get(name), new.get(name));
-                        if was == is {
-                            continue;
+            self.until.check()?;
+            let mut next: Vec<(usize, Vec<u8>, Option<String>, Option<String>)> = Vec::new();
+            let mut pos = 0;
+            while pos < level.len() {
+                self.until.check()?;
+                let start = pos;
+                let mut to_load: Vec<String> = Vec::new();
+                let mut seen: HashSet<&str> = HashSet::new();
+                // Pack enough pairs to fill one `AT_ONCE` batch of uncached tree reads.
+                while pos < level.len() && pos - start < AT_ONCE * 4 {
+                    let (_, _, ref before, ref after) = level[pos];
+                    let mut need = 0usize;
+                    for opt in [before.as_deref(), after.as_deref()].into_iter().flatten() {
+                        if !self.is_hot_or_promote(opt) && !seen.contains(opt) {
+                            need += 1;
                         }
-                        let mut path = [dir.as_slice(), name].concat();
-                        taken += path.len() + 200;
-                        self.looked += 1;
-                        if taken + self.size.saturating_sub(begun) > MOST_COMPARED {
-                            return Err(too_large("one of its commits changes about a million files"));
+                    }
+                    if pos > start && to_load.len() + need > AT_ONCE {
+                        break;
+                    }
+                    for opt in [before.as_deref(), after.as_deref()].into_iter().flatten() {
+                        if !self.is_hot_or_promote(opt) && seen.insert(opt) {
+                            to_load.push(opt.to_string());
                         }
-                        let [was_dir, is_dir] = [was, is].map(|entry| entry.filter(|(mode, _)| *mode == TREE).map(|(_, name)| name.clone()));
-                        match (was.filter(|_| was_dir.is_none()), is.filter(|_| is_dir.is_none())) {
-                            (_, Some((mode, object))) => changes.push(RawChange { path: path.clone(), mode: Some(mode.to_string()), object: object.clone() }),
-                            (Some(_), None) => changes.push(RawChange { path: path.clone(), mode: None, object: String::new() }),
-                            _ => {}
+                    }
+                    pos += 1;
+                }
+                drop(seen);
+                if !to_load.is_empty() {
+                    loaded_bytes += self.load_oids(&to_load)?;
+                }
+                for &(idx, ref dir, ref before, ref after) in &level[start..pos] {
+                    let old = self.tree(before.as_deref())?;
+                    let new = self.tree(after.as_deref())?;
+                    if Arc::ptr_eq(&old, &new) {
+                        continue;
+                    }
+                    let mut old_rest = old.as_ref();
+                    let mut new_rest = new.as_ref();
+                    let mut old_cur = next_entry(&mut old_rest);
+                    let mut new_cur = next_entry(&mut new_rest);
+                    while old_cur.is_some() || new_cur.is_some() {
+                        let (was, is) = match (old_cur, new_cur) {
+                            (Some(a), Some(b)) => match git_entry_cmp(&a, &b) {
+                                Cmp::Equal => {
+                                    old_cur = next_entry(&mut old_rest);
+                                    new_cur = next_entry(&mut new_rest);
+                                    if a.mode == b.mode && a.oid == b.oid {
+                                        continue;
+                                    }
+                                    (Some(a), Some(b))
+                                }
+                                Cmp::Less => {
+                                    old_cur = next_entry(&mut old_rest);
+                                    (Some(a), None)
+                                }
+                                Cmp::Greater => {
+                                    new_cur = next_entry(&mut new_rest);
+                                    (None, Some(b))
+                                }
+                            },
+                            (Some(a), None) => {
+                                old_cur = next_entry(&mut old_rest);
+                                (Some(a), None)
+                            }
+                            (None, Some(b)) => {
+                                new_cur = next_entry(&mut new_rest);
+                                (None, Some(b))
+                            }
+                            (None, None) => break,
+                        };
+                        let name = was.or(is).expect("at least one side exists").name;
+                        let is_dir = was.is_some_and(Entry::is_dir) || is.is_some_and(Entry::is_dir);
+                        let cost = dir.len() + name.len() + 200;
+                        taken[idx] += cost;
+                        wave_taken += cost;
+                        wave_looked += 1;
+                        if self.looked + wave_looked > max_looked {
+                            return Err(too_large("its commits change files millions of times"));
                         }
-                        if was_dir.is_some() || is_dir.is_some() {
-                            path.push(b'/');
-                            next.push((path, was_dir, is_dir));
+                        if n == 1 {
+                            if taken[0] + loaded_bytes > MOST_COMPARED {
+                                return Err(too_large("one of its commits changes about a million files"));
+                            }
+                        } else {
+                            if taken[idx] > MOST_COMPARED {
+                                return Err(too_large("one of its commits changes about a million files"));
+                            }
+                            if wave_taken > MOST_COMPARED {
+                                // Wave accumulated too many changes at once; split so memory stays bounded.
+                                let mid = n / 2;
+                                let mut left = self.compare_many(&pairs[..mid], max_looked)?;
+                                let right = self.compare_many(&pairs[mid..], max_looked)?;
+                                left.extend(right);
+                                return Ok(left);
+                            }
+                        }
+                        if is_dir {
+                            let mut sub = Vec::with_capacity(dir.len() + name.len() + 1);
+                            sub.extend_from_slice(dir);
+                            sub.extend_from_slice(name);
+                            sub.push(b'/');
+                            next.push((idx, sub, was.map(|e| hex_oid(e.oid)), is.map(|e| hex_oid(e.oid))));
+                        } else {
+                            let mut path = Vec::with_capacity(dir.len() + name.len());
+                            path.extend_from_slice(dir);
+                            path.extend_from_slice(name);
+                            match is {
+                                Some(b) => out[idx].push(RawChange { path, mode: Some(b.mode.to_string()), object: hex_oid(b.oid) }),
+                                None => out[idx].push(RawChange { path, mode: None, object: String::new() }),
+                            }
                         }
                     }
                 }
             }
             level = next;
         }
-        Ok(changes)
+        self.looked += wave_looked;
+        Ok(out)
     }
 
-    fn load<'a>(&mut self, names: impl Iterator<Item = &'a String>) -> Result<()> {
-        let new: HashSet<&str> = names.map(String::as_str).filter(|name| !self.kept.contains_key(*name)).collect();
-        let (kept, size) = (&mut self.kept, &mut self.size);
-        self.reader.each(&new.into_iter().collect::<Vec<_>>(), |name, data| {
+    fn is_hot_or_promote(&mut self, name: &str) -> bool {
+        if self.hot.contains_key(name) {
+            return true;
+        }
+        if let Some((key, val)) = self.cold.remove_entry(name) {
+            let cost = entry_bytes(&key, &val);
+            self.cold_size = self.cold_size.saturating_sub(cost);
+            self.hot_size += cost;
+            self.hot.insert(key, val);
+            return true;
+        }
+        false
+    }
+
+    fn load_oids(&mut self, names: &[String]) -> Result<usize> {
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut added = 0usize;
+        let (hot, cold, hot_size, cold_size) = (&mut self.hot, &mut self.cold, &mut self.hot_size, &mut self.cold_size);
+        self.reader.each(&refs, |name, data| {
             let data = data.ok_or_else(|| missing(name))?;
-            *size += data.len() * 4;
-            if *size > MOST_KEPT + MOST_COMPARED {
-                return Err(too_large("its directories take too much memory"));
+            let bytes = validate_tree(data)?;
+            let cost = entry_bytes(name, &bytes);
+            *hot_size += cost;
+            added += cost;
+            if *hot_size + *cold_size > MOST_KEPT + MOST_COMPARED {
+                cold.clear();
+                *cold_size = 0;
+                if *hot_size > MOST_KEPT + MOST_COMPARED {
+                    return Err(too_large("its directories take too much memory"));
+                }
             }
-            kept.insert(name.into(), Arc::new(parse_tree(&data)?));
+            hot.insert(name.into(), bytes);
             Ok(())
-        })
+        })?;
+        Ok(added)
     }
 
-    fn tree(&self, name: Option<&str>) -> Result<Arc<Tree>> {
-        let Some(name) = name else { return Ok(Arc::default()) };
-        self.kept.get(name).cloned().ok_or_else(|| too_large("one of its directories has more than 64 MB"))
+    fn tree(&self, name: Option<&str>) -> Result<Arc<[u8]>> {
+        let Some(name) = name else { return Ok(self.empty.clone()) };
+        self.hot.get(name).or_else(|| self.cold.get(name)).cloned().ok_or_else(|| too_large("one of its directories has more than 64 MB"))
     }
 }
 
-/// "100644 a.txt", a zero, and twenty bytes, for every entry.
-fn parse_tree(mut data: &[u8]) -> Result<Tree> {
-    let mut all = Tree::new();
-    while !data.is_empty() {
-        let parts = || {
-            let end = data.iter().position(|c| *c == 0)?;
-            let (head, rest) = (&data[..end], &data[end + 1..]);
-            let space = head.iter().position(|c| *c == b' ')?;
-            let mode = u32::from_str_radix(std::str::from_utf8(&head[..space]).ok()?, 8).ok()?;
-            Some((mode, &head[space + 1..], rest.split_at_checked(20)?))
-        };
-        let Some((mode, name, (object, rest))) = parts() else { fail!("git_failed", "Git has a directory that can't be read.") };
-        // Old programs have written others, and Git takes them for these.
-        let mode = match mode & 0o170000 {
-            0o100000 if mode & 0o100 != 0 => "100755",
-            0o100000 => "100644",
-            0o120000 => "120000",
-            0o040000 => TREE,
-            _ => "160000",
-        };
-        all.insert(name.into(), (mode, object.iter().map(|byte| format!("{byte:02x}")).collect()));
-        data = rest;
+fn entry_bytes(name: &str, data: &[u8]) -> usize {
+    data.len() + name.len() + 128
+}
+
+#[derive(Clone, Copy)]
+struct Entry<'a> {
+    mode: &'static str,
+    name: &'a [u8],
+    oid: &'a [u8; 20],
+}
+
+impl Entry<'_> {
+    fn is_dir(self) -> bool {
+        self.mode == TREE
     }
-    Ok(all)
+}
+
+/// Old programs have written other octal modes; Git normalizes them to these five.
+fn parse_mode(bytes: &[u8]) -> Option<&'static str> {
+    match bytes {
+        b"100644" => Some("100644"),
+        b"40000" | b"040000" => Some(TREE),
+        b"100755" => Some("100755"),
+        b"120000" => Some("120000"),
+        b"160000" => Some("160000"),
+        _ => {
+            if bytes.is_empty() {
+                return None;
+            }
+            let mut mode = 0u32;
+            for &b in bytes {
+                if !(b'0'..=b'7').contains(&b) {
+                    return None;
+                }
+                mode = mode.checked_mul(8)?.checked_add((b - b'0') as u32)?;
+            }
+            Some(match mode & 0o170000 {
+                0o100000 if mode & 0o100 != 0 => "100755",
+                0o100000 => "100644",
+                0o120000 => "120000",
+                0o040000 => TREE,
+                _ => "160000",
+            })
+        }
+    }
+}
+
+/// Reads one entry ("100644 a.txt\0<20-byte sha1>") from raw Git tree bytes without allocating.
+fn next_entry<'a>(data: &mut &'a [u8]) -> Option<Entry<'a>> {
+    if data.is_empty() {
+        return None;
+    }
+    let space = data.iter().position(|&b| b == b' ')?;
+    let mode = parse_mode(&data[..space])?;
+    let after_space = &data[space + 1..];
+    let nul = after_space.iter().position(|&b| b == 0)?;
+    let name = &after_space[..nul];
+    let rest = &after_space[nul + 1..];
+    let (oid_slice, tail) = rest.split_at_checked(20)?;
+    let oid: &'a [u8; 20] = oid_slice.try_into().ok()?;
+    *data = tail;
+    Some(Entry { mode, name, oid })
+}
+
+/// Git's tree sort order: directories compare as if followed by `'/'`. Tie-breaks on `is_dir`
+/// so the order stays strictly total even on malformed names containing `'/'`.
+fn git_entry_cmp(a: &Entry<'_>, b: &Entry<'_>) -> Cmp {
+    let min = a.name.len().min(b.name.len());
+    match a.name[..min].cmp(&b.name[..min]) {
+        Cmp::Equal if a.name.len() == b.name.len() => a.is_dir().cmp(&b.is_dir()),
+        Cmp::Equal => {
+            let ia = a.name[min..].iter().copied().chain(a.is_dir().then_some(b'/'));
+            let ib = b.name[min..].iter().copied().chain(b.is_dir().then_some(b'/'));
+            ia.cmp(ib).then_with(|| a.is_dir().cmp(&b.is_dir()))
+        }
+        ord => ord,
+    }
+}
+
+fn hex_oid(oid: &[u8; 20]) -> String {
+    let mut buf = [0u8; 40];
+    for (i, &b) in oid.iter().enumerate() {
+        buf[i * 2] = HEX[(b >> 4) as usize];
+        buf[i * 2 + 1] = HEX[(b & 0xf) as usize];
+    }
+    String::from_utf8(buf.to_vec()).expect("HEX table is pure ASCII")
+}
+
+/// Validates raw Git tree bytes once on load. Valid sorted trees (the normal case) are kept as-is
+/// without per-entry allocations; hand-made unsorted trees are canonicalized once so two-pointer diff is exact.
+fn validate_tree(data: Vec<u8>) -> Result<Arc<[u8]>> {
+    let mut rest = data.as_slice();
+    let mut prev: Option<Entry<'_>> = None;
+    let mut sorted = true;
+    while !rest.is_empty() {
+        let Some(entry) = next_entry(&mut rest) else {
+            fail!("git_failed", "Git has a directory that can't be read.");
+        };
+        if let Some(p) = &prev
+            && (git_entry_cmp(p, &entry) != Cmp::Less || p.name == entry.name)
+        {
+            sorted = false;
+        }
+        prev = Some(entry);
+    }
+    if sorted {
+        return Ok(Arc::from(data));
+    }
+    let mut by_name: BTreeMap<&[u8], (&'static str, &[u8; 20])> = BTreeMap::new();
+    let mut rest = data.as_slice();
+    while let Some(entry) = next_entry(&mut rest) {
+        by_name.insert(entry.name, (entry.mode, entry.oid));
+    }
+    let mut entries: Vec<Entry<'_>> = by_name.into_iter().map(|(name, (mode, oid))| Entry { mode, name, oid }).collect();
+    entries.sort_by(git_entry_cmp);
+    let mut out = Vec::with_capacity(data.len());
+    for e in entries {
+        out.extend_from_slice(e.mode.as_bytes());
+        out.push(b' ');
+        out.extend_from_slice(e.name);
+        out.push(0);
+        out.extend_from_slice(e.oid);
+    }
+    Ok(Arc::from(out))
 }
 
 /// The commits on the main line up to `head` with their trees, oldest first, at most so many. What was merged
@@ -349,5 +612,117 @@ mod tests {
         assert_eq!(at("0 +999999999999"), (0, 840));
         let latest = at("99999999999999999 -9999").0;
         assert!((1..=now()).contains(&latest));
+    }
+
+    #[test]
+    fn random_raw_trees_diff_identically_to_reference_map() {
+        let names: &[&[u8]] = &[b"a", b"a-1", b"a.txt", b"a0", b"b", b"foo", b"foo-bar", b"foo.rs", b"foo0", b"z", b"\xff"];
+        let modes = [b"100644".as_slice(), b"100755", b"120000", b"40000", b"040000", b"160000", b"100664"];
+        let encode = |entries: &[(usize, usize, u8)]| {
+            let mut raw = Vec::new();
+            for &(ni, mi, oid_byte) in entries {
+                raw.extend_from_slice(modes[mi]);
+                raw.push(b' ');
+                raw.extend_from_slice(names[ni]);
+                raw.push(0);
+                raw.extend_from_slice(&[oid_byte; 20]);
+            }
+            raw
+        };
+        let to_map = |mut data: &[u8]| {
+            let mut map: BTreeMap<Vec<u8>, (&'static str, String)> = BTreeMap::new();
+            while let Some(e) = next_entry(&mut data) {
+                map.insert(e.name.to_vec(), (e.mode, hex_oid(e.oid)));
+            }
+            map
+        };
+
+        for seed in 0..100u64 {
+            let mut s = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut rand = |n: usize| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                (s as usize) % n
+            };
+            let mut gen_tree = || {
+                let count = rand(names.len() + 4);
+                let entries: Vec<_> = (0..count).map(|_| (rand(names.len()), rand(modes.len()), rand(4) as u8)).collect();
+                encode(&entries)
+            };
+            let raw_a = gen_tree();
+            let raw_b = gen_tree();
+            let map_a = to_map(&raw_a);
+            let map_b = to_map(&raw_b);
+            let val_a = validate_tree(raw_a).unwrap();
+            let val_b = validate_tree(raw_b).unwrap();
+
+            // Two-pointer diff on validated raw trees.
+            let mut got_files: BTreeMap<Vec<u8>, (Option<&'static str>, String)> = BTreeMap::new();
+            let mut got_dirs: BTreeMap<Vec<u8>, (Option<String>, Option<String>)> = BTreeMap::new();
+            let (mut ra, mut rb) = (val_a.as_ref(), val_b.as_ref());
+            let (mut ca, mut cb) = (next_entry(&mut ra), next_entry(&mut rb));
+            while ca.is_some() || cb.is_some() {
+                let (was, is) = match (ca, cb) {
+                    (Some(a), Some(b)) => match git_entry_cmp(&a, &b) {
+                        Cmp::Equal => {
+                            ca = next_entry(&mut ra);
+                            cb = next_entry(&mut rb);
+                            if a.mode == b.mode && a.oid == b.oid {
+                                continue;
+                            }
+                            (Some(a), Some(b))
+                        }
+                        Cmp::Less => {
+                            ca = next_entry(&mut ra);
+                            (Some(a), None)
+                        }
+                        Cmp::Greater => {
+                            cb = next_entry(&mut rb);
+                            (None, Some(b))
+                        }
+                    },
+                    (Some(a), None) => {
+                        ca = next_entry(&mut ra);
+                        (Some(a), None)
+                    }
+                    (None, Some(b)) => {
+                        cb = next_entry(&mut rb);
+                        (None, Some(b))
+                    }
+                    (None, None) => break,
+                };
+                let name = was.or(is).unwrap().name.to_vec();
+                if was.is_some_and(Entry::is_dir) || is.is_some_and(Entry::is_dir) {
+                    got_dirs.insert(name, (was.map(|e| hex_oid(e.oid)), is.map(|e| hex_oid(e.oid))));
+                } else {
+                    match is {
+                        Some(b) => got_files.insert(name, (Some(b.mode), hex_oid(b.oid))),
+                        None => got_files.insert(name, (None, String::new())),
+                    };
+                }
+            }
+
+            // Reference BTreeMap diff (exact original algorithm).
+            let mut ref_files: BTreeMap<Vec<u8>, (Option<&'static str>, String)> = BTreeMap::new();
+            let mut ref_dirs: BTreeMap<Vec<u8>, (Option<String>, Option<String>)> = BTreeMap::new();
+            for name in map_a.keys().chain(map_b.keys().filter(|k| !map_a.contains_key(*k))) {
+                let (was, is) = (map_a.get(name), map_b.get(name));
+                if was == is {
+                    continue;
+                }
+                let [was_dir, is_dir] = [was, is].map(|e| e.filter(|(m, _)| *m == TREE).map(|(_, o)| o.clone()));
+                match (was.filter(|_| was_dir.is_none()), is.filter(|_| is_dir.is_none())) {
+                    (_, Some((m, o))) => _ = ref_files.insert(name.clone(), (Some(*m), o.clone())),
+                    (Some(_), None) => _ = ref_files.insert(name.clone(), (None, String::new())),
+                    _ => {}
+                }
+                if was_dir.is_some() || is_dir.is_some() {
+                    ref_dirs.insert(name.clone(), (was_dir, is_dir));
+                }
+            }
+            assert_eq!(got_files, ref_files, "file diff mismatch on seed {seed}");
+            assert_eq!(got_dirs, ref_dirs, "dir diff mismatch on seed {seed}");
+        }
     }
 }

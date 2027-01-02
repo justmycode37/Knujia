@@ -138,6 +138,26 @@ fn bench_all() {
             },
             |_, total| assert_eq!(total, 900 + 1999 * 2),
         );
+
+        run_bench(
+            "1b. Trees::compare_many wave (2000 commits, 300/dir)",
+            reps,
+            |_| Trees::open(&repo, &until).unwrap(),
+            |trees| {
+                let mut total = trees.compare_many(&[(None, Some(line[0].1.as_str()))], usize::MAX).unwrap()[0].len();
+                let mut prev = Some(line[0].1.as_str());
+                for chunk in line[1..].chunks(500) {
+                    let mut pairs = Vec::with_capacity(chunk.len());
+                    for (_, tree) in chunk {
+                        pairs.push((prev, Some(tree.as_str())));
+                        prev = Some(tree.as_str());
+                    }
+                    total += trees.compare_many(&pairs, usize::MAX).unwrap().iter().map(Vec::len).sum::<usize>();
+                }
+                total
+            },
+            |_, total| assert_eq!(total, 900 + 1999 * 2),
+        );
     }
 
     // 2. Full import::history on a 3,000-commit repo with 200 files/dir (3 dirs = 600 files).
