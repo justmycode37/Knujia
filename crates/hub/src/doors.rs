@@ -24,24 +24,59 @@ pub struct Door {
     /// and `{*name}` is all that is left of it.
     pub path: &'static str,
     pub open: For,
+    /// Whether the person has to touch for it, on a hub for others. Their token isn't enough: every agent on their
+    /// computers gets at it. For whatever takes something from others, or shows it to them, and can't be taken back.
+    pub touch: bool,
 }
 
 const fn get(path: &'static str, open: For) -> Door {
-    Door { method: "GET", path, open }
+    Door { method: "GET", path, open, touch: false }
 }
 
 const fn post(path: &'static str, open: For) -> Door {
-    Door { method: "POST", path, open }
+    Door { method: "POST", path, open, touch: false }
+}
+
+const fn touch(path: &'static str, open: For) -> Door {
+    Door { touch: true, ..post(path, open) }
+}
+
+/// How a Git asks that clones. No request can have a method with a space in it.
+pub const CLONE: &str = "git clone";
+
+const fn clone(path: &'static str) -> Door {
+    Door { method: CLONE, ..get(path, For::Project(Need::See)) }
 }
 
 /// The first one that fits counts.
 pub const DOORS: &[Door] = &[
     get("/", For::People),
+    get("/live", For::People),
+    get("/projects", For::People),
+    get("/notifications", For::People),
+    post("/notifications", For::People),
+    get("/new", For::People),
+    get("/new/github", For::People),
+    post("/new/github", For::People),
+    post("/new/github/yes", For::People),
+    post("/new/github/no", For::People),
+    post("/new", For::People),
+    post("/kiwi", For::People),
+    post("/kiwi/key", For::People),
     get("/in", For::Everybody),
     get("/in/{code}", For::Everybody),
+    get("/account", For::People),
+    // How somebody comes in to a hub for others. One's own has none of it.
+    get("/join/{code}", For::Everybody),
+    get("/join/{code}/sh", For::Everybody),
+    get("/get/{code}", For::Everybody),
+    get("/program/{kind}", For::Everybody),
+    // Some of it asks for a touch by itself: see `Server::touched`.
+    post("/api/door/{what}", For::Everybody),
     get("/assets/{version}/{name}", For::Everybody),
     get("/favicon.svg", For::Everybody),
     get("/icon.png", For::Everybody),
+    get("/knujia.png", For::Everybody),
     get("/explore", For::Everybody),
     get("/api", For::Everybody),
     post("/api/login", For::Everybody),
@@ -59,17 +94,41 @@ pub const DOORS: &[Door] = &[
     // Whoever isn't signed in sees what is public.
     get("/{owner}", For::Everybody),
     post("/{owner}/{project}/heart", For::Project(Need::See)),
-    // Pages of a project show what only its team may see.
-    get("/{owner}/{project}", For::Project(Need::Work)),
+    // What landed in a public project is for everybody: what it says about itself as a page, all of it as a text.
+    get("/{owner}/{project}", For::Project(Need::See)),
     get("/{owner}/{project}/live", For::Project(Need::Work)),
-    get("/{owner}/{project}/proof/{change}/{which}", For::Project(Need::Work)),
-    get("/{owner}/{project}/about/{*path}", For::Project(Need::Work)),
-    get("/{owner}/{project}/{*place}", For::Project(Need::Work)),
-    post("/{owner}/{project}/back", For::Project(Need::Own)),
+    get("/{owner}/{project}/proof", For::Project(Need::Work)),
+    get("/{owner}/{project}/shown", For::Project(Need::Work)),
+    get("/{owner}/{project}/about/{*path}", For::Project(Need::See)),
+    // The first that fits counts.
+    get("/{owner}/{project}/public", For::Project(Need::Own)),
+    get("/{owner}/{project}/rules", For::Project(Need::Work)),
+    get("/{owner}/{project}/forget", For::Project(Need::Own)),
+    get("/{owner}/{project}/off", For::Project(Need::Own)),
+    get("/{owner}/{project}/{*place}", For::Project(Need::See)),
+    touch("/{owner}/{project}/forget", For::Project(Need::Own)),
+    touch("/{owner}/{project}/back", For::Project(Need::Own)),
+    touch("/{owner}/{project}/public", For::Project(Need::Own)),
+    // One in somebody's own words is for agents to read, like a message to all of them.
+    post("/{owner}/{project}/rule", For::Project(Need::Work)),
+    // What would change, and then the change: a check is a command that runs on other people's computers.
+    post("/{owner}/{project}/rules/ahead", For::Project(Need::Own)),
+    touch("/{owner}/{project}/rules", For::Project(Need::Own)),
+    // Hiding it again has to work at once, also for whoever has lost their passkey.
+    post("/{owner}/{project}/private", For::Project(Need::Own)),
+    // It lets somebody back in who was sent away.
+    touch("/{owner}/{project}/looked", For::Project(Need::Own)),
     post("/{owner}/{project}/say", For::Project(Need::Work)),
     post("/{owner}/{project}/undo", For::Project(Need::Work)),
-    // Everybody can leave. Who may send others away is for `Hub::send_away`.
-    post("/{owner}/{project}/away", For::Project(Need::Work)),
+    touch("/{owner}/{project}/leave", For::Project(Need::Work)),
+    touch("/{owner}/{project}/away", For::Project(Need::Own)),
+    // Whoever clones hasn't said who they are, and finds what everybody can see. Nobody can push.
+    clone("/{owner}/{project}/info/refs"),
+    clone("/{owner}/{project}/git-upload-pack"),
+    clone("/{owner}/{project}/git-receive-pack"),
+    touch("/{owner}/{project}/off", For::Project(Need::Own)),
+    post("/{owner}/{project}/on", For::Project(Need::Own)),
+    touch("/{owner}/{project}/delete", For::Project(Need::Own)),
 ];
 
 impl Door {
@@ -106,7 +165,7 @@ pub fn enter(people: &People, method: &str, path: &str, who: Option<&Caller>, on
         (None | Some((For::People, _)), None) => Err(stranger()),
         (None, _) => Err(nothing_here()),
         (Some((For::People, _)), Some(who)) if who.person => Ok(None),
-        (Some((For::People, _)), _) => Err(err!("only_people", "This needs the token of a person.").status(403)),
+        (Some((For::People, _)), _) => Err(only_people()),
         (Some((For::Project(need), address)), who) => {
             let found = people.find(&address, who.map(|who| &*who.owner)).map(|place| match who {
                 // What is for the owner is not for their agents.
@@ -121,20 +180,39 @@ pub fn enter(people: &People, method: &str, path: &str, who: Option<&Caller>, on
             if let Some(only) = only
                 && !place.as_ref().is_ok_and(|place| place.id == only)
             {
-                return Err(stranger());
+                // But what became of its own it may know.
+                return Err(people.is_there(only).err().filter(|e| e.is("taken_off")).unwrap_or_else(stranger));
             }
-            Ok(Some(place?))
+            let place = place?;
+            if place.unsure && who.is_none_or(|who| who.owner != place.owner) {
+                return Err(unsure(&place));
+            }
+            Ok(Some(place))
         }
     }
+}
+
+/// See [`Door::touch`].
+pub fn needs_touch(method: &str, path: &str) -> bool {
+    DOORS.iter().find(|door| door.fits(method, path).is_some()).is_some_and(|door| door.touch)
 }
 
 /// What a command needs.
 pub fn need(call: &Call) -> Need {
     match call {
-        Call::Import(_) => Need::Own,
+        Call::Import(_) | Call::TakeOver(_) | Call::Forget(_) => Need::Own,
         Call::Policy(policy) if policy.set.is_some() => Need::Own,
         _ => Need::Work,
     }
+}
+
+pub(crate) fn only_people() -> Error {
+    err!("only_people", "This needs the token of a person.").status(403)
+}
+
+/// The hub has gone back in time: see [`People::went_back`].
+fn unsure(place: &Place) -> Error {
+    err!("unsure", "This hub has lost its last minutes, so {} has to say first who may still be in {}.", place.owner, place.address()).status(409).next(format!("Go on in your directory: nothing in it is lost, and it arrives as soon as {} has looked at the page of the project.", place.owner))
 }
 
 pub fn nothing_here() -> Error {

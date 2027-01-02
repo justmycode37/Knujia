@@ -55,9 +55,28 @@ pub fn home() -> Result<PathBuf> {
     }
 }
 
+pub fn quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// How any shell of this person starts this program.
+pub fn program() -> String {
+    match std::env::var("KNUJIA_HOME") {
+        Ok(home) => format!("KNUJIA_HOME={0} {0}/bin/knujia", quoted(&home)),
+        Err(_) => "~/.knujia/bin/knujia".into(),
+    }
+}
+
+/// What to type for it here. Nobody has put it into the PATH for them, so its name alone may say nothing to a shell.
+pub fn typed() -> String {
+    let is_known = std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join("knujia").is_file()));
+    let is_there = home().is_ok_and(|home| home.join("bin/knujia").is_file());
+    if is_known || !is_there { "knujia".into() } else { program() }
+}
+
 // --- Files that are whole or not there ---
 
-fn read<T: DeserializeOwned>(file: &Path) -> Result<Option<T>> {
+pub(crate) fn read<T: DeserializeOwned>(file: &Path) -> Result<Option<T>> {
     parse(file, fs::read(file))
 }
 
@@ -72,6 +91,11 @@ fn parse<T: DeserializeOwned>(file: &Path, text: io::Result<Vec<u8>>) -> Result<
 /// Makes a directory that only its owner can look into.
 pub fn private_dir(dir: &Path) -> Result<()> {
     Ok(DirBuilder::new().recursive(true).mode(0o700).create(dir)?)
+}
+
+/// Whether something new can be made in a directory.
+pub fn may_write(dir: &Path) -> io::Result<()> {
+    Ok(rustix::fs::access(dir, rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK)?)
 }
 
 /// Writes a file that only its owner can read, in one step.
@@ -186,6 +210,12 @@ fn key() -> Result<Option<String>> {
 
 const KEY: &str = "mark.json";
 
+/// The random part of the token that this computer gets for a code. It is the same if it has to ask again.
+pub fn mine(code: &str) -> Result<String> {
+    make_key()?;
+    Ok(Hash::of_parts(&[key()?.unwrap_or_else(new_id).as_bytes(), b" comes in with ", code.as_bytes()]).to_string()[..48].into())
+}
+
 /// Makes the key if there is none. What was looked after before that is the person's, and gets its mark.
 pub fn make_key() -> Result<()> {
     let home = home()?;
@@ -267,7 +297,17 @@ pub fn person_token(hub: &str) -> Result<Option<String>> {
 }
 
 pub fn save_token(hub: &str, token: &str) -> Result<()> {
-    change(&home()?.join("credentials.json"), |all| _ = all.insert(hub.into(), token.into()))
+    save_moved(hub, hub, token)
+}
+
+/// The same for the hub of this home, which was somewhere else before.
+pub fn save_moved(was: &str, hub: &str, token: &str) -> Result<()> {
+    change(&home()?.join("credentials.json"), |all| {
+        if was != hub {
+            all.shift_remove(was);
+        }
+        all.insert(hub.into(), token.into());
+    })
 }
 
 /// Which agent each conversation is.
@@ -314,6 +354,12 @@ pub fn known_hub() -> Result<Option<String>> {
     Ok(known.keys().find(|hub| is_local(hub)).cloned())
 }
 
+/// The hubs on other computers on which this person has an account.
+pub fn hubs_elsewhere() -> Result<Vec<String>> {
+    let known = read::<Map<String, Value>>(&home()?.join("credentials.json"))?.unwrap_or_default();
+    Ok(known.keys().filter(|hub| !is_local(hub)).cloned().collect())
+}
+
 fn address(hub: &str) -> &str {
     hub.strip_prefix("http://").unwrap_or(hub).split('/').next().unwrap_or_default()
 }
@@ -328,7 +374,8 @@ pub fn is_local(hub: &str) -> bool {
 struct About {
     /// Its version.
     knujia: String,
-    pid: u32,
+    /// A hub for others doesn't say it.
+    pid: Option<u32>,
 }
 
 /// How long the hub may take to accept a connection. It does nothing else in that place.
@@ -415,11 +462,18 @@ const SLOW: Duration = Duration::from_secs(if cfg!(debug_assertions) { 300 } els
 
 /// Makes sure that a hub on this computer runs, and isn't older than we are.
 pub fn ensure(hub: &str) -> Result<()> {
-    if about(hub).is_some_and(|there| !is_older(&there.knujia, VERSION) || there.pid == std::process::id()) {
+    if about(hub).is_some_and(|there| !is_older(&there.knujia, VERSION) || there.pid == Some(std::process::id())) {
         return Ok(());
     }
-    begin(Some(hub)).map(drop)
+    let there = begin(Some(hub))?;
+    if there != hub {
+        return Err(err!("hub_moved", "The hub of this computer is at {there} now, because another program has the port that it had.").status(503).next("Do the same again."));
+    }
+    Ok(())
 }
+
+/// Something is in the way of this home's hub.
+pub const STUCK: &str = "hub_stuck";
 
 /// Starts this home's hub, unless somebody else has done so meanwhile. The first time there is no address yet: the
 /// hub writes it down as soon as it has one.
@@ -441,35 +495,43 @@ fn begin(hub: Option<&str>) -> Result<String> {
         lock => lock?,
     };
     lock.lock()?;
-    let mut hub = hub.map_or_else(known_hub, |hub| Ok(Some(hub.into())))?;
-    // Somebody else may have done it while we waited.
-    if let Some(there) = hub.as_deref().and_then(about) {
-        if !is_older(&there.knujia, VERSION) {
-            return Ok(hub.unwrap_or_default());
+    let known = known_hub()?;
+    let mut hub = hub.map(String::from).or(known.clone());
+    // Somebody else may have done it while we waited, and it may have moved.
+    for hub in [&hub, &known].into_iter().flatten() {
+        match about(hub) {
+            Some(there) if !is_older(&there.knujia, VERSION) => return Ok(hub.clone()),
+            Some(_) => _ = stop()?,
+            None => {}
         }
-        stop()?;
     }
+    let is_known = hub == known;
     let mut log = OpenOptions::new().create(true).read(true).append(true).mode(0o600).open(data.join("hub.log"))?;
     let (mut begin, mut begins, mut tries) = (0, None, 0);
     let until = Instant::now() + SLOW;
     while Instant::now() < until {
-        if hub.is_none() {
-            hub = known_hub()?;
-        }
-        if let Some(hub) = hub.take_if(|hub| about(hub).is_some()) {
-            return Ok(hub);
-        }
-        match begins.as_mut().map(|says: &mut PipeReader| says.read(&mut [0])) {
-            Some(Err(e)) if e.kind() == ErrorKind::WouldBlock => {}
+        // It says something as soon as it has its address. Before that, somebody else may be at the one that it had.
+        let is_coming = match begins.as_mut().map(|says: &mut PipeReader| says.read(&mut [0])) {
+            Some(Err(e)) if e.kind() == ErrorKind::WouldBlock => true,
             // It has ended, and says why. If it doesn't, somebody has stopped it, which says nothing about the next one.
             Some(Ok(0)) if running(&home).is_none() && log.metadata()?.len() > begin => break,
-            Some(_) => begins = None,
+            _ => false,
+        };
+        if !is_coming {
+            begins = None;
+            if is_known {
+                hub = known_hub()?;
+            }
+            if let Some(hub) = hub.take_if(|hub| about(hub).is_some()) {
+                return Ok(hub);
+            }
             // On a busy computer one can be there, and take long to answer. Another one would only fail.
-            None if running(&home).is_some() => {}
-            None if tries == 3 => break,
-            None => {
+            if running(&home).is_none() {
+                if tries == 3 {
+                    break;
+                }
                 (begin, tries) = (log.metadata()?.len(), tries + 1);
-                begins = Some(start(&home, hub.as_deref(), &log)?);
+                begins = Some(start(&home, hub.as_deref().filter(|_| !is_known), &log)?);
             }
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -478,7 +540,7 @@ fn begin(hub: Option<&str>) -> Result<String> {
     let mut said = String::new();
     log.seek(SeekFrom::Start(begin))?;
     _ = log.take(4000).read_to_string(&mut said);
-    Err(err!("hub_down", "The hub on this computer did not start{ended}. {}", said.split_whitespace().collect::<Vec<_>>().join(" ")).status(503).next(format!("See {}.", data.join("hub.log").display())))
+    Err(err!(STUCK, "The hub on this computer did not start{ended}. {}", said.split_whitespace().collect::<Vec<_>>().join(" ")).status(503).next(format!("See {}.", data.join("hub.log").display())))
 }
 
 /// Starts the hub as nobody's child. The programs of agents end what their conversations have started, with all

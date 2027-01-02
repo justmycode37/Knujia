@@ -54,20 +54,21 @@ impl Story {
         root
     }
 
-    /// A project with these files in it, by path.
+    /// Puts these files into the project, by path. A `.env` is sealed.
     pub fn holds(&self, files: &[(&str, &[u8])]) -> ChangeId {
-        let id = self.made("opus-1", "It has files", Value::Null, now());
         self.project
             .write(|tx| {
                 let mut draft = Draft::new(&**tx);
-                let edits = files.iter().map(|(path, data)| (path.to_string(), Some(FileRef { kind: Kind::File, hash: draft.put_blob(*data) }))).collect();
-                let tree = draft.apply(*EMPTY_TREE, &edits)?.tree;
+                let edits = files.iter().map(|(path, data)| (path.to_string(), Some(FileRef { kind: if path.ends_with(".env") { Kind::Sealed } else { Kind::File }, hash: draft.put_blob(*data) }))).collect();
+                let tree = draft.apply(tx.head()?.tree, &edits)?.tree;
                 let new = draft.new;
                 tx.put(&tx.pack(new)?)?;
-                tx.run("UPDATE changes SET tree = ?1, files = NULL WHERE id = ?2", (tree, id))
+                let id = tx.add_change(Change { agent: "opus-1".into(), summary: "It has files".into(), why: "They asked for it.".into(), ..Change::new(ChangeKind::Land, tree) })?.id;
+                // Counted later, so a test can still say whose agent that is.
+                tx.run("UPDATE changes SET files = NULL WHERE id = ?1", (id,))?;
+                Ok(id)
             })
-            .unwrap();
-        id
+            .unwrap()
     }
 
     /// `says` is its title, and what else there is to say in the next lines.
@@ -111,7 +112,7 @@ impl Story {
 
 /// A night's work: some of it can be seen, four are at work, and one looks at what another made.
 pub fn night(hub: &Hub, name: &str) -> Story {
-    let s = Story::new(hub, name, &["Chili", "Fig", "Kiwi", "Mochi", "Nacho", "Papaya", "Tuna"]);
+    let s = Story::new(hub, name, &["Chili", "Fig", "Mango", "Mochi", "Nacho", "Papaya", "Tuna"]);
     let (evening, night) = (now() - 18 * HOUR, now() - 3 * HOUR);
     for (who, says) in [
         ("Fig", "Everything is asked once\nIt was asked twice before."),
@@ -128,8 +129,8 @@ pub fn night(hub: &Hub, name: &str) -> Story {
     s.made("Nacho", "GitHub catches up by itself when it was down", mirror, night + 2);
 
     let [quick, backup, start, undo] = ["Keep the store open between commands", "A backup, every night", "The start page lists all projects", "Undo in the list"].map(|title| s.task(title));
-    let w = s.work("Kiwi", Some(quick), None);
-    s.handed_in("Kiwi", w, quick, "failed");
+    let w = s.work("Mango", Some(quick), None);
+    s.handed_in("Mango", w, quick, "failed");
     s.work("Fig", Some(backup), None);
     s.work("Chili", Some(start), None);
     let w = s.work("Nacho", Some(undo), None);

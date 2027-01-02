@@ -44,6 +44,8 @@ pub enum Mark {
     Reads,
     /// Works on the agent's directory: the client sends its edits along and puts in place what comes back.
     Desk,
+    /// Only tells the hub something. If the hub is away, an agent's client keeps it and brings it later.
+    Tells,
     /// Only for people. Agents must not loosen the rules they are checked against.
     Person,
     /// Only for the client itself. Nobody else sees it.
@@ -177,6 +179,19 @@ object! {
     }
 }
 
+object! {
+    /// Something that is open where a project came from: see `take_over`.
+    OpenThere {
+        title: String,
+        /// Who wrote it, what, and its link.
+        spec: String,
+        /// Its page there. Whatever has this in its text is here already.
+        link: String,
+        /// The number of the pull request, if it is one.
+        pull: Option<String>,
+    }
+}
+
 commands! {
     /// Start work and get your workspace.
     start [Desk] Start {
@@ -185,13 +200,13 @@ commands! {
     }
 
     /// Merge newest trunk and set a checkpoint.
-    save [Desk] Save {
+    save [Desk Tells] Save {
         /// Files/functions you will change next; nearby agents hear this.
         note: Option<String>,
     }
 
     /// Submit work to trunk (merges, checks, reviews, closes task).
-    land [Desk] Land {
+    land [Desk Tells] Land {
         /// One sentence that non-programmers understand too.
         summary: String,
         /// Reason.
@@ -212,16 +227,18 @@ commands! {
         at: Option<String>,
     }
 
-    /// Write in the project's chat, which all its agents and people can read.
-    say Say {
-        /// An agent or person (or write @name in text), M7 to answer it (replaces a path's note), or what it is about: T4, S12, C12, a path (stays there as a note). Omit: for all.
+    /// Write in the project's chat, for everybody.
+    say [Desk Tells] Say {
+        /// An agent or person (or @name in text), M7 to answer (replaces a path's note), or what it is about: T4, S12, C12, a path (stays there). Omit: for all.
         to: Option<String>,
         text: String,
+        /// Files: pictures, pages, logs.
+        show: Vec<String>,
     }
 
     /// Add, split, or update tasks.
-    task [Desk] Task {
-        /// Task ID (T4) to edit; omit to add or change current task's state.
+    task [Desk Tells] Task {
+        /// T4 to edit; omit to add or change current task's state.
         task: Option<TaskId>,
         title: Option<String>,
         spec: Option<String>,
@@ -230,21 +247,21 @@ commands! {
         /// open=give back, done=close without code, cancelled; omit task for current.
         state: Option<TaskWord>,
         note: Option<String>,
-        /// Subtasks (title, spec, first, needs) that parent waits on.
+        /// Subtasks that parent waits on.
         tasks: Vec<NewTask>,
     }
 
     /// Submit review verdict; workspace edits land on approve.
-    review [Desk] Review {
+    review [Desk Tells] Review {
         verdict: Verdict,
         /// S5, to say changes without starting it.
         what: Option<SubmissionId>,
         text: String,
     }
 
-    /// Inspect project, agents, symbols, files, history, or search.
+    /// Inspect the project, its history, or search.
     show [Reads Desk] Show {
-        /// Omit for project overview; "me"/agent, symbol, file:lines, path, T4/C6/C3..C9/S5/M7, or search.
+        /// Omit: overview; "team", "me"/agent, symbol, file:lines, path, T4/C6/C3..C9/S5/M7, or search.
         what: Option<String>,
         /// Other version of a path/symbol (agent, S5, C6, trunk); not for diffs/ranges.
         at: Option<String>,
@@ -252,10 +269,21 @@ commands! {
         path: Option<String>,
     }
 
-    /// See or change the project's rules: checks, approvals, mirror.
+    /// See or change what holds before work lands: checks, approvals, mirror. A rule in your own words: on the page Rules.
     policy [Person] Policy {
         /// Settings to change.
         set: Option<Map<String, Value>>,
+    }
+
+    /// Take what a file held before out of the project for good, such as a password: out of every version
+    /// and every copy that the hub has. Only its owner can.
+    forget [Person] Forget {
+        /// The file. What it holds now stays.
+        path: String,
+        /// Other files that held the same. Without this, what they have stays there.
+        also: Vec<String>,
+        /// Do it. Without this, it only says what would be gone.
+        for_good: bool,
     }
 
     /// Saves a directory while its agent works, and says nothing, unless a hook asks. A person's
@@ -271,10 +299,25 @@ commands! {
     /// Brings in the history of a Git repository, as the beginning of a project. What the person's
     /// folder holds goes on top of it.
     import [Internal Person Desk] Import {
-        /// Its address, or its path on the computer that the hub runs on.
-        from: String,
+        /// Its folder, if the hub runs on the same computer. Otherwise all of it was sent before.
+        from: Option<String>,
+        /// What `.knujia/slip` in that folder says. Whoever can write there may read there.
+        slip: Option<String>,
+        /// Of what was sent: the newest commit, and those before which there is nothing.
+        head: Option<String>,
+        shallow: Vec<String>,
+        /// The addresses that the person commits with. They tell which commits are theirs, and nobody keeps them.
+        addresses: Vec<String>,
         /// Files whose line endings Git changes on their way into the folder. Everybody else has them without.
         other_ends: Vec<String>,
+    }
+
+    /// What is open where the project came from becomes tasks here. Whoever starts one that is a pull request goes
+    /// on from its edits.
+    take_over [Internal Person] TakeOver {
+        /// The address of the repository, for Git.
+        from: Option<String>,
+        open: Vec<OpenThere>,
     }
 }
 
@@ -313,7 +356,9 @@ pub fn find(name: &str) -> Result<&'static Command> {
 }
 
 pub fn unknown(name: &str) -> Error {
-    err!("unknown_command", "There is no command \"{name}\".").status(404)
+    let error = err!("unknown_command", "There is no command \"{name}\".").status(404);
+    // Somebody was asked to delete the project, and no agent can.
+    if name == "delete" { error.next("A project is taken off the hub by its owner alone, at the end of its page About. This shows it to them: knujia open") } else { error }
 }
 
 /// Reads what an agent gave a command.

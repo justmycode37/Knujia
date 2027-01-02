@@ -1,7 +1,7 @@
 //! What the parts of a text are, for people who read it: a comment, a word of the language, a string.
 
 use crate::languages::Role;
-use crate::tree::{leaves, parse};
+use crate::tree::parse;
 use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,7 +20,7 @@ pub fn colours(path: &str, text: &[u8]) -> Vec<(Range<usize>, Colour)> {
     let Some(parsed) = parse(path, text) else { return vec![] };
     let mut all: Vec<(Range<usize>, Colour)> = vec![];
     let mut before = 0;
-    leaves(parsed.tree.root_node(), |node, parent| {
+    parsed.leaves(parsed.tree.root_node(), |node, parent| {
         // Some languages have only the `//` of a comment as a leaf.
         let whole = parent.filter(|p| p.kind().contains("comment")).unwrap_or(node);
         let range = whole.byte_range();

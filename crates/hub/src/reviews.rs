@@ -3,20 +3,21 @@
 //! can't influence each other.
 
 use crate::hub::{Caller, Ctx};
-use crate::models::{self, Past, Ran};
 use crate::project::{Tx, View};
 use crate::rows::{Agent, Json, Landing, MADE_ON, Review as Given, Submission, TaskState, WorkState, Workspace};
 use crate::show::edits;
-use crate::{Topic, chat, checking, landing, merging, taken, talk, work};
+use crate::{Topic, called, chat, checking, landing, merging, models, taken, talk, work};
 use knujia_core::commands::{Review, Verdict};
-use knujia_core::ids::{ChangeId, SubmissionId};
-use knujia_core::objects::{Draft, Source, diff_trees, find};
+use knujia_core::ids::{ChangeId, SubmissionId, WorkspaceId};
+use knujia_core::objects::{Delta, Draft, FileRef, Source, diff_trees, find};
 use knujia_core::reply::{Reply, short, some};
-use knujia_core::time::{Millis, now};
+use knujia_core::time::now;
 use knujia_core::{Error, Hash, Result, err, reply};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+use std::sync::Arc;
 
 fn all(view: &View, s: SubmissionId) -> Result<Vec<Given>> {
     view.all("WHERE submission = ?1 ORDER BY at", (s,))
@@ -25,29 +26,61 @@ fn all(view: &View, s: SubmissionId) -> Result<Vec<Given>> {
 /// Why an agent's word about a submission doesn't count.
 enum Unfit {
     Author,
-    /// Two names in one conversation are one author.
-    SameTalk,
-    /// Somebody is here who runs on another model than the author, and nobody can say that of this one.
-    Model { mine: Ran, authors: Ran },
+    /// This one has written a part of it. Two names in one conversation are one author.
+    Wrote(String),
+    /// This one has said yes already, under that name.
+    Said(String),
+    /// Somebody is here who [`is_other`], and this one isn't. What both run on is empty if nobody knows.
+    Alike { mine: String, author: String, theirs: String },
+    /// It is a guest's work, and this one is that guest or one of their agents.
+    Guests { guest: String, host: String },
 }
 
-/// Who may judge a submission. Only this decides it, and what counts is the answer at the verdict:
-/// when a review is opened, it is only given earlier. What the submission was made on is what its
-/// author ran on from the beginning of the work until it was handed in, which nothing changes later.
+/// Who may judge a submission: whoever [`is_other`] than its author, or if nobody here is, anybody. But never
+/// somebody who has written any of it. Only this decides it, and what counts is the answer at the verdict:
+/// when a review is opened, it is only given earlier.
 struct Judges {
-    author: String,
-    session: String,
-    began: Millis,
-    made_on: Ran,
-    /// Everybody who is here, except those in the author's conversation, who are the author.
-    here: Vec<(String, Ran)>,
+    /// Nobody for what came from Git: anybody can write any name into a commit.
+    author: Option<Agent>,
+    /// Who else has written something in it.
+    writers: Vec<Agent>,
+    /// Who has said yes. The author's own is only for what others have added, so it isn't one.
+    given: Vec<Agent>,
+    /// Those who are here and may.
+    here: Vec<Agent>,
+    /// Only for a guest's work: see [`host`].
+    host: Option<String>,
+    /// Whether somebody of them [`is_other`] and hasn't said yes yet.
+    are_others: bool,
+    /// Whether nobody is here but the author.
+    is_alone: bool,
     author_is_here: bool,
-    /// Whether one of them is another model than all of the author's.
-    another_is_here: bool,
-    /// Each model of the author that one of them could judge.
-    each: Vec<Ran>,
     /// Whoever was the last to change something in it as a reviewer, and nobody else has seen it yet.
     unseen: Option<String>,
+}
+
+/// Another person wants something else, and another model finds other mistakes. That isn't enough for the work
+/// of a guest: somebody of the project has to have seen it.
+fn is_other(who: &Agent, author: &Agent, is_guests: bool) -> bool {
+    let (mine, theirs) = (person_of(who), person_of(author));
+    mine != theirs && (is_guests || !mine.is_empty() && !theirs.is_empty()) || !is_guests && models::differ(who, author)
+}
+
+/// Two names in one conversation are one agent.
+fn is_one(a: &Agent, b: &Agent) -> bool {
+    a.name == b.name || !a.session.is_empty() && a.session == b.session
+}
+
+fn person_of(a: &Agent) -> &str {
+    if a.person { &a.name } else { &a.owner }
+}
+
+/// Whose project it is, if this is the work of somebody whom they have let in, or of an agent of theirs.
+pub(crate) fn host(view: &View, s: &Submission) -> Result<Option<String>> {
+    let Some(author) = called::maker(view, &s.agent, &s.detail)? else { return Ok(None) };
+    let mut people = view.project.people()?.into_iter();
+    let owner = people.next();
+    Ok(owner.filter(|_| people.any(|guest| guest == person_of(&author))))
 }
 
 impl Judges {
@@ -55,70 +88,151 @@ impl Judges {
         Judges::among(view, &here(view)?, s)
     }
 
-    fn among(view: &View, team: &[(Agent, Past)], s: &Submission) -> Result<Judges> {
-        // Somebody else may have taken the work over since.
-        let began = view.value(
-            "SELECT min(at) FROM (SELECT at FROM workspaces WHERE id = ?1 UNION ALL SELECT at FROM workspaces WHERE task = ?2 AND agent = ?3)",
-            (s.workspace, s.task, &s.agent),
-        )?;
-        let began = began.unwrap_or(s.at);
-        let session = view.agent(&s.agent)?.map(|a| a.session).unwrap_or_default();
-        let others = team.iter().filter(|(a, _)| a.name != s.agent && (session.is_empty() || a.session != session));
-        let here: Vec<(String, Ran)> = others.map(|(a, past)| (a.name.clone(), past.between(began, Millis::MAX))).collect();
-        // Anybody can write any name into a commit.
-        let author_is_here = !s.detail.contains_key("origin") && team.iter().any(|(a, _)| a.name == s.agent);
-        let made_on = models::between(view, &s.agent, began, s.at)?;
-        let is_here = |one: &Ran| here.iter().any(|(_, ran)| differ(ran, one));
-        let (another_is_here, each) = (is_here(&made_on), made_on.each().filter(is_here).collect());
-        Ok(Judges { author: s.agent.clone(), session, began, made_on, here, author_is_here, another_is_here, each, unseen: unseen(view, s)? })
+    fn among(view: &View, team: &[Agent], s: &Submission) -> Result<Judges> {
+        let is_pushed = s.detail.contains_key("origin");
+        // It stays what it was handed in with, whatever they name later.
+        let named = |a: Agent| if s.model.is_empty() { a } else { Agent { model: s.model.clone(), ..a } };
+        let author = view.agent(&s.agent)?.filter(|_| !is_pushed).map(named);
+        let mut judges = Judges {
+            writers: view.all("WHERE name IN (SELECT value FROM json_each(?1))", (Json(names(s)),))?,
+            given: given_by(view, s)?,
+            here: vec![],
+            host: host(view, s)?,
+            are_others: false,
+            is_alone: team.iter().all(|a| author.as_ref().map_or(a.name == s.agent, |author| is_one(a, author))),
+            author_is_here: !is_pushed && team.iter().any(|a| a.name == s.agent),
+            unseen: unseen(view, s)?,
+            author,
+        };
+        let may: Vec<&Agent> = team.iter().filter(|a| a.name != s.agent && judges.wrote(a).is_none()).collect();
+        let others: Vec<&Agent> = may.iter().filter(|a| judges.author.as_ref().is_some_and(|author| is_other(a, author, judges.host.is_some()))).copied().collect();
+        let are_others = others.iter().any(|a| !judges.has_said_yes(a));
+        let here = if are_others || judges.host.is_some() { others } else { may }.into_iter().cloned().collect();
+        (judges.are_others, judges.here) = (are_others, here);
+        Ok(judges)
+    }
+
+    /// Whom this one is or talks as, of those who have written it.
+    fn wrote(&self, who: &Agent) -> Option<&Agent> {
+        self.author.iter().chain(&self.writers).find(|a| is_one(a, who))
+    }
+
+    fn has_said_yes(&self, who: &Agent) -> bool {
+        self.given.iter().any(|a| is_one(a, who))
+    }
+
+    /// How many approve. `None` if a person is among them. Whoever gave one was allowed to, and that stays so
+    /// whoever joins the team later.
+    fn approvals(&self) -> Option<usize> {
+        (!self.given.iter().any(|a| a.person)).then(|| count(&self.given))
     }
 
     fn unfit(&self, view: &View, who: &Caller) -> Result<Option<Unfit>> {
-        let me = view.agent(&who.name)?;
-        if me.as_ref().is_some_and(|me| me.person) {
+        let Some(mine) = view.agent(&who.name)? else { return Ok(None) };
+        let host = self.host.as_ref().filter(|_| self.author.as_ref().is_some_and(|author| !is_other(&mine, author, true)));
+        if mine.person && host.is_none() {
             return Ok(None);
         }
-        if who.name == self.author {
+        Ok(match (self.wrote(&mine), &self.author) {
             // What a reviewer has added isn't their own.
-            return Ok(self.unseen.is_none().then_some(Unfit::Author));
-        }
-        if me.is_some_and(|me| !me.session.is_empty() && me.session == self.session) {
-            return Ok(Some(Unfit::SameTalk));
-        }
-        let mine = models::since(view, who, self.began)?;
-        Ok((!self.can_judge(&mine)).then(|| Unfit::Model { mine, authors: self.made_on.clone() }))
-    }
-
-    /// Another model finds other mistakes. A team of one model still has to be able to land, so only
-    /// what somebody here is can be asked for.
-    fn can_judge(&self, mine: &Ran) -> bool {
-        if self.another_is_here {
-            return differ(mine, &self.made_on);
-        }
-        // Whoever names many models must not get rid of everybody that way: each still needs another one.
-        self.each.is_empty() || self.each.iter().any(|one| differ(mine, one))
-    }
-
-    /// Those of the author's models that none of these reviewers could judge. Whoever was let in when nobody could has
-    /// judged them all.
-    fn unjudged(&self, reviewers: &[Ran]) -> Vec<Ran> {
-        if self.made_on.on.len() < 2 || reviewers.iter().any(|r| !self.made_on.each().any(|one| differ(r, &one))) {
-            return vec![];
-        }
-        self.each.iter().filter(|one| !reviewers.iter().any(|r| differ(r, one))).cloned().collect()
+            (_, Some(author)) if author.name == mine.name => self.unseen.is_none().then_some(Unfit::Author),
+            (Some(wrote), _) => Some(Unfit::Wrote(wrote.name.clone())),
+            _ if let Some(said) = self.given.iter().find(|a| a.name != mine.name && is_one(a, &mine)) => Some(Unfit::Said(said.name.clone())),
+            _ if let Some(host) = host => Some(Unfit::Guests { guest: person_of(&mine).into(), host: host.clone() }),
+            (None, Some(author)) if self.are_others && !is_other(&mine, author, false) => {
+                let runs_on = if mine.model.is_empty() { mine.program } else { mine.model };
+                Some(Unfit::Alike { mine: runs_on, author: author.name.clone(), theirs: author.model.clone() })
+            }
+            _ => None,
+        })
     }
 }
 
 /// The agents who are here.
-fn here(view: &View) -> Result<Vec<(Agent, Past)>> {
-    let mut team = vec![];
-    for a in view.all::<Agent>("WHERE NOT person", ())? {
-        if view.project.is_here(&a.name) {
-            let past = Past::of(view, &a.name)?;
-            team.push((a, past));
+fn here(view: &View) -> Result<Vec<Agent>> {
+    Ok(view.all::<Agent>("WHERE NOT person", ())?.into_iter().filter(|a| view.project.is_here(&a.name)).collect())
+}
+
+/// Who else has written something in it, by name. What is proposed to its author after that isn't in it.
+pub const WRITERS: &str = "writers";
+
+/// Finds that out when it is handed in, from this snapshot to that one, or when a reviewer's repair joins it.
+pub fn note_writers(tx: &Tx, s: &mut Submission, w: &Workspace, edits: [Hash; 2]) -> Result<()> {
+    let mut all = writers(tx, w, &if w.id == s.workspace { s.taken.0.clone() } else { vec![] }, edits)?;
+    all.remove(&s.agent);
+    if all.is_empty() {
+        return Ok(());
+    }
+    all.extend(names(s));
+    s.detail.insert(WRITERS.into(), all.into_iter().collect());
+    tx.run("UPDATE submissions SET detail = ?1 WHERE id = ?2", (&s.detail, s.id)).map(drop)
+}
+
+fn names(s: &Submission) -> Vec<String> {
+    s.detail.get(WRITERS).and_then(|all| serde_json::from_value(all.clone()).ok()).unwrap_or_default()
+}
+
+/// Whoever else has written something in these edits. Wherever edits of others get into some work, [`taken::along`]
+/// notes it, a task that somebody goes on with knows what it began with, and what people or those who are gone had
+/// left is in `taken`. In all of these there may be edits of others again.
+fn writers(view: &View, w: &Workspace, taken: &[i64], [from, to]: [Hash; 2]) -> Result<BTreeSet<String>> {
+    let mut parts: HashMap<WorkspaceId, Vec<Delta>> = HashMap::new();
+    for t in taken::those(view, taken)?.into_iter().filter(|t| t.landed.is_none()) {
+        parts.entry(t.work).or_default().extend(diff_trees(view, t.base_tree, t.tree)?);
+    }
+    let mut left: Vec<WorkspaceId> = parts.keys().copied().chain([w.id]).collect();
+    let mut looked_at = HashSet::new();
+    while let Some(id) = left.pop() {
+        if !looked_at.insert(id) {
+            continue;
+        }
+        for (other, edit) in taken::along_in(view, id)? {
+            parts.entry(other).or_default().push(edit);
+            left.push(other);
+        }
+        if let Some(begun) = view.value::<Option<WorkspaceId>>("SELECT began_with FROM workspaces WHERE id = ?1", (id,))?.flatten() {
+            let w = view.workspace(begun)?;
+            parts.entry(begun).or_default().extend(diff_trees(view, w.base_tree, w.tree)?);
+            left.push(begun);
         }
     }
-    Ok(team)
+    if parts.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    // What was put back, or came along for a step before this one, isn't in this one.
+    let mut here = HashSet::new();
+    for d in diff_trees(view, from, to)? {
+        here.extend(written(view, &d)?.into_iter().chain([mark(&d.path)]));
+    }
+    let mut names = BTreeSet::new();
+    for (work, edits) in parts {
+        for d in edits {
+            if !written(view, &d)?.is_disjoint(&here) {
+                names.insert(view.workspace(work)?.agent);
+                break;
+            }
+        }
+    }
+    names.remove(&w.agent);
+    Ok(names)
+}
+
+/// The lines that an edit adds or takes away, wherever they are by now: others move them, and rename the file. Of
+/// what can't be read, or is no text that anybody writes, it is the path.
+fn written(view: &View, d: &Delta) -> Result<HashSet<u64>> {
+    let text = |file: Option<FileRef>| match file {
+        None => Some(Arc::from([])),
+        Some(f) => view.size(f.hash).is_ok_and(|size| size <= knujia_code::MAX_TEXT as u64).then(|| view.blob(f.hash).ok()).flatten(),
+    };
+    let (Some(before), Some(after)) = (text(d.before), text(d.after)) else { return Ok([mark(&d.path)].into()) };
+    let lines = |text: &[u8]| text.split(|b| *b == b'\n').map(|line| line.trim_ascii().to_vec()).filter(|line| line.iter().any(|b| b.is_ascii_alphanumeric() || !b.is_ascii())).collect::<HashSet<_>>();
+    let (before, after) = (lines(&before), lines(&after));
+    let found: HashSet<u64> = after.difference(&before).map(|line| mark(&(true, line))).chain(before.difference(&after).map(|line| mark(&(false, line)))).collect();
+    Ok(if found.is_empty() { [mark(&d.path)].into() } else { found })
+}
+
+fn mark(of: &impl std::hash::Hash) -> u64 {
+    BuildHasherDefault::<DefaultHasher>::default().hash_one(of)
 }
 
 /// Every line that lands was seen by somebody who hasn't written it. So whoever adds something in a
@@ -139,42 +253,59 @@ fn unseen(view: &View, s: &Submission) -> Result<Option<String>> {
 /// Which reviewers have changed what in it, in the order they did.
 pub const ADDED: &str = "changed_in_review";
 
-fn differ(who: &Ran, author: &Ran) -> bool {
-    who.differs(author) == Some(true)
-}
-
 impl Unfit {
-    fn error(self, id: SubmissionId, who: &Caller, author: &str) -> Error {
+    fn error(self, id: SubmissionId, who: &Caller) -> Error {
         let cannot = |why: String| err!("cannot_review", "You can't review {id}. {why}").status(403);
-        let wants = "this project wants another model than the author's, and one is here";
+        let wants = "this project wants an agent of another person, or another model than the author's, and one is here";
         let error = match self {
             Unfit::Author => return cannot("It is your own work.".into()).next("Call start for the next thing.").next(format!("To take it out of the line: undo {id}.")),
-            Unfit::SameTalk => cannot(format!("{author} has made it in the conversation that you are in, so it is your own work.")),
-            Unfit::Model { mine, .. } if mine.on.is_empty() => {
+            Unfit::Guests { guest, host } => cannot(format!("It is {guest}'s work, and so are you: in {host}'s project that needs a yes from somebody of another person. {host} has been asked.")),
+            Unfit::Said(name) => cannot(format!("{name} has said yes to it in the conversation that you are in, and that is one yes.")),
+            Unfit::Wrote(name) if name == who.name => cannot("You have written a part of it.".into()),
+            Unfit::Wrote(name) => cannot(format!("{name} has worked on it in the conversation that you are in, so it is your own work.")),
+            Unfit::Alike { mine, .. } if mine.is_empty() => {
                 return cannot(format!("Nobody knows which model you run on, and {wants}."))
                     .next(format!("Say it once, in a shell: knujia --as {} --model <its full name> start {id}", who.name))
                     .next("Or call start for the next thing.");
             }
-            Unfit::Model { authors, .. } if authors.on.is_empty() => cannot(format!("Nobody knows which model {author} runs on, so it may be yours, and {wants}.")),
-            Unfit::Model { mine, authors } => cannot(format!("Since the work on it began, you have run on {}, {author} on {}, and {wants}.", some(mine.on, 3), some(authors.on, 3))),
+            Unfit::Alike { author, theirs, .. } if theirs.is_empty() => cannot(format!("Nobody knows which model {author} runs on, so it may be yours, and {wants}.")),
+            Unfit::Alike { mine, author, theirs } => cannot(format!("You run on {mine}, {author} on {theirs}, and {wants}.")),
         };
         error.next("Call start for the next thing.").next(format!("If it must not land: review --verdict changes --what {id} --text <why>."))
     }
 }
 
-/// How many approvals it needs. Whoever makes the checks weaker needs one in any project, if there
-/// is anybody who could give it.
+/// How many approvals it needs. Whoever makes the checks weaker needs one in any project, if anybody
+/// is here but the author. If all of those have written something in it, it waits for somebody else, and a
+/// guest's work always does.
 fn wanted(view: &View, s: &Submission, judges: &Judges) -> usize {
     let wanted = view.project.policy().approvals as usize;
     if wanted > 0 || !s.detail.contains_key(WEAKER) {
         return wanted;
     }
-    judges.here.iter().any(|(_, ran)| judges.can_judge(ran)) as usize
+    (judges.host.is_some() || !judges.is_alone) as usize
 }
 
 /// Whether it has all the approvals that it needs. The word of a person is enough.
 pub fn approved(view: &View, s: &Submission) -> Result<bool> {
     Ok(needs_none(view, s)? || approved_by(view, s, &Judges::of(view, s)?)?)
+}
+
+/// What is still missing, for whoever asks why it waits.
+pub fn gate(view: &View, s: &Submission) -> Result<Option<String>> {
+    if needs_none(view, s)? {
+        return Ok(None);
+    }
+    let judges = Judges::of(view, s)?;
+    if approved_by(view, s, &judges)? {
+        return Ok(None);
+    }
+    let is_for_author = is_for_author(view, s, &judges)?;
+    if let Some(host) = judges.host.as_ref().filter(|_| !is_for_author) {
+        return Ok(Some(format!("a review by somebody of another person: {host} has been asked")));
+    }
+    let is_anybody_left = is_for_author || judges.here.iter().any(|a| !judges.has_said_yes(a));
+    Ok(Some(if is_anybody_left { "a review" } else { "a review, and nobody here can give it: it counts from a person, or from an agent who hasn't written any of it" }.into()))
 }
 
 fn needs_none(view: &View, s: &Submission) -> Result<bool> {
@@ -183,41 +314,48 @@ fn needs_none(view: &View, s: &Submission) -> Result<bool> {
 
 fn approved_by(view: &View, s: &Submission, judges: &Judges) -> Result<bool> {
     let wanted = wanted(view, s, judges);
-    let Some(given) = approvals(view, s, judges)? else { return Ok(true) };
+    let Some(given) = judges.approvals() else { return Ok(true) };
     // Where only weaker checks need a yes, nobody waits for somebody who isn't there.
-    let is_seen = |by: &String| {
-        let others = judges.here.iter().any(|(name, ran)| name != by && view.project.is_here(name) && judges.can_judge(ran));
-        view.project.policy().approvals == 0 && !judges.author_is_here && !others
-    };
-    Ok(wanted == 0 || given.len() >= wanted && judges.unjudged(&given).is_empty() && judges.unseen.as_ref().is_none_or(is_seen))
+    let is_seen = |by: &String| view.project.policy().approvals == 0 && !judges.author_is_here && judges.here.iter().all(|a| a.name == *by);
+    Ok(wanted == 0 || given >= wanted && judges.unseen.as_ref().is_none_or(is_seen))
 }
 
 /// Whether only the author's yes to what a reviewer has changed is missing. As long as it needs another
 /// review anyway, that one is for all of it.
 fn is_for_author(view: &View, s: &Submission, judges: &Judges) -> Result<bool> {
     let wanted = wanted(view, s, judges);
-    Ok(judges.unseen.is_some() && judges.author_is_here && approvals(view, s, judges)?.is_none_or(|given| given.len() >= wanted))
+    Ok(judges.unseen.is_some() && judges.author_is_here && judges.approvals().is_none_or(|given| given >= wanted))
 }
 
-/// What those who approve ran on, up to their verdict. `None` if a person is among them. Whoever gave
-/// one was allowed to, and that stays so whoever joins the team later.
-fn approvals(view: &View, s: &Submission, judges: &Judges) -> Result<Option<Vec<Ran>>> {
-    let mut given = vec![];
-    for r in all(view, s.id)?.iter().filter(|r| r.verdict == Verdict::Approve) {
-        if is_person(view, &r.agent)? {
-            return Ok(None);
-        }
-        // Hers is only for what others have added.
-        if r.agent != s.agent {
-            given.push(models::between(view, &r.agent, judges.began, r.at)?);
-        }
-    }
-    Ok(Some(given))
+/// Who has said yes, except for the author.
+fn given_by(view: &View, s: &Submission) -> Result<Vec<Agent>> {
+    view.all("WHERE name IN (SELECT agent FROM reviews WHERE submission = ?1 AND verdict = ?2) AND name <> ?3", (s.id, Verdict::Approve, &s.agent))
 }
 
-/// Anybody can write any name into a commit.
+/// How many they are, by conversation.
+fn count(all: &[Agent]) -> usize {
+    all.iter().enumerate().filter(|(i, a)| !all[..*i].iter().any(|b| is_one(a, b))).count()
+}
+
+/// A person has made it, and no guest.
 fn by_person(view: &View, s: &Submission) -> Result<bool> {
-    Ok(!s.detail.contains_key("origin") && is_person(view, &s.agent)?)
+    Ok(called::maker(view, &s.agent, &s.detail)?.is_some_and(|a| a.person) && host(view, s)?.is_none())
+}
+
+/// Nobody of the guest's own can say yes, so the host hears of it, by the first of their agents who does something.
+pub fn ask_host(tx: &Tx, s: &Submission) -> Result<()> {
+    let Some(host) = host(tx, s)? else { return Ok(()) };
+    if approved(tx, s)? {
+        return Ok(());
+    }
+    let text = format!("{} \"{}\" by {} is a guest's work and waits for a yes of yours: start {} gives it to an agent.", s.id, short(&s.summary, 80), s.agent, s.id);
+    talk::update(tx, &[talk::any_of(&host)], s.id, &text, s.task)
+}
+
+/// What guests have handed in and somebody of the project has to look at.
+pub fn of_guests(view: &View) -> Result<Vec<Submission>> {
+    let open = view.all::<Submission>("WHERE state = 'open' ORDER BY id", ())?;
+    open.into_iter().filter_map(|s| host(view, &s).and_then(|host| Ok(host.is_some() && !approved(view, &s)?)).map(|waits| waits.then_some(s)).transpose()).collect()
 }
 
 fn is_person(view: &View, name: &str) -> Result<bool> {
@@ -239,14 +377,12 @@ pub fn next(view: &View, who: &Caller) -> Result<Option<SubmissionId>> {
         if judges.unfit(view, who)?.is_some() || approved_by(view, &s, &judges)? {
             continue;
         }
-        let mut reviewers = approvals(view, &s, &judges)?.unwrap_or_default();
+        let mut reviewers = judges.given.clone();
         let mut unseen = judges.unseen.is_some();
         // Whoever has gone silent, or does something else, isn't at it any more.
         for name in view.column::<String>("SELECT agent FROM workspaces WHERE review = ?1 AND id IN (SELECT workspace FROM agents)", (s.id,))? {
             unseen &= judges.unseen.as_ref() == Some(&name);
-            if name != s.agent {
-                reviewers.push(models::between(view, &name, judges.began, Millis::MAX)?);
-            }
+            reviewers.extend(view.agent(&name)?.filter(|a| a.name != s.agent));
         }
         if who.name == s.agent {
             if unseen && is_for_author(view, &s, &judges)? {
@@ -254,11 +390,7 @@ pub fn next(view: &View, who: &Caller) -> Result<Option<SubmissionId>> {
             }
             continue;
         }
-        if unseen && !judges.author_is_here {
-            return Ok(Some(s.id));
-        }
-        let mine = models::since(view, who, judges.began)?;
-        if reviewers.len() < wanted(view, &s, &judges) || judges.unjudged(&reviewers).iter().any(|one| differ(&mine, one)) {
+        if unseen && !judges.author_is_here || count(&reviewers) < wanted(view, &s, &judges) {
             return Ok(Some(s.id));
         }
     }
@@ -268,12 +400,15 @@ pub fn next(view: &View, who: &Caller) -> Result<Option<SubmissionId>> {
 /// What a reviewer looks at. Others go on meanwhile: the step before it lands, somebody else repairs
 /// something, the checks find something out.
 #[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 struct Seen {
     /// The submission goes from this snapshot to that one, and its result stands on the third: trunk
     /// with the steps before it.
     snapshots: Option<[Hash; 3]>,
     /// What it takes away from the checks.
     weaker: Value,
+    /// Nobody who [`is_other`] was here when it was opened, so this reviewer may judge it whoever comes now.
+    anybody: bool,
 }
 
 impl Seen {
@@ -300,11 +435,13 @@ pub fn open(tx: &Tx, who: &Caller, id: SubmissionId) -> Result<Workspace> {
     if s.state != Landing::Open {
         return Err(err!("over", "{id} doesn't wait for a review: it is {}.", s.state).status(409).next("Call start for the next thing."));
     }
-    if let Some(unfit) = Judges::of(tx, &s)?.unfit(tx, who)? {
-        return Err(unfit.error(id, who, &s.agent));
-    }
+    // Whether it counts is said at the verdict, and by then somebody else may have come or gone.
     if let Some(w) = tx.first("WHERE review = ?1 AND agent = ?2 AND state = 'active'", (id, &who.name))? {
         return Ok(w);
+    }
+    let judges = Judges::of(tx, &s)?;
+    if let Some(unfit) = judges.unfit(tx, who)? {
+        return Err(unfit.error(id, who));
     }
     let mut draft = Draft::new(&**tx);
     let head = tx.head()?;
@@ -319,7 +456,7 @@ pub fn open(tx: &Tx, who: &Caller, id: SubmissionId) -> Result<Workspace> {
         (w.base, w.base_tree, w.tree) = (s.base, s.tree, s.tree);
     }
     work::open(tx, &mut w)?;
-    sees(tx, &w, Seen { snapshots: Some([s.base_tree, s.tree, before]), weaker: s.detail.get(WEAKER).cloned().unwrap_or_default() })?;
+    sees(tx, &w, Seen { snapshots: Some([s.base_tree, s.tree, before]), weaker: s.detail.get(WEAKER).cloned().unwrap_or_default(), anybody: !judges.are_others })?;
     tx.event("reviewing", &who.name, id, &s.summary)?;
     Ok(w)
 }
@@ -403,6 +540,7 @@ pub fn note_fewer(tx: &Tx, s: &mut Submission, fewer: &[String]) -> Result<()> {
     tx.run("DELETE FROM reviews WHERE submission = ?1", (s.id,))?;
     if !approved(tx, s)? {
         talk::update(tx, &[&s.agent], s.id, &format!("{} waits for a review: {}.", s.id, some(fewer, 3)), s.task)?;
+        ask_host(tx, s)?;
     }
     tx.ring(Topic::Landing);
     Ok(())
@@ -432,14 +570,14 @@ pub fn describe(view: &View, w: &Workspace, id: SubmissionId) -> Result<Reply> {
     if edits.len() > FILES {
         changed.push(format!("and {} more files", edits.len() - FILES));
     }
-    let known = checking::results(view, trunk, w.base_tree)?;
+    let known = checking::results(view, view, trunk, w.base_tree)?;
     let checks: Vec<String> = known.get("checks").and_then(|c| c.as_array()).into_iter().flatten().filter_map(|c| {
         Some(format!("{} {}", c.get("name")?.as_str()?, if c.get("failed").is_some() { "failed" } else { "passed" }))
     }).collect();
     let undone = s.undoes.map(|id| view.get_change(id)).transpose()?;
     let read = format!("Diff: show {} --path .", s.id);
     Ok(reply! {
-        "review": format!("{} by {}: {}", s.id, s.agent, s.summary),
+        "review": format!("{} {}: {}", s.id, called::author(view, &s.agent, &s.detail)?, s.summary),
         "stands_on": landing::stands_on(view, &s)?.map(|before| format!("{before}, lands first (also in your dir, reviewed separately).")),
         "checked_differently": s.detail.get(WEAKER),
         "changed_in_review": s.detail.get(ADDED),
@@ -448,7 +586,7 @@ pub fn describe(view: &View, w: &Workspace, id: SubmissionId) -> Result<Reply> {
         "spec": task.as_ref().map(|t| &t.spec),
         "why": &s.why,
         "ruled_out": &s.ruled_out,
-        "takes_back": undone.map(|c| format!("{} by {}: {}. {}", c.id, c.agent, c.summary, short(&c.why, 200))),
+        "takes_back": undone.map(|c| called::author(view, &c.agent, &c.detail).map(|by| format!("{} {by}: {}. {}", c.id, c.summary, short(&c.why, 200)))).transpose()?,
         "your_last_review": mine.map(|r| format!("{}: {}", r.verdict, r.text)),
         "changed": changed,
         "checks": some(checks, 20),
@@ -510,18 +648,23 @@ pub fn review(ctx: &Ctx, a: &Review) -> Result<Reply> {
             _ => return Err(err!("not_reviewing", "You are on no review.").status(409).next("start <submission> begins a certain one. Or call start for the best next thing.")),
         };
         let s = tx.submission(id)?;
-        merging::check_settled(tx, &w)?;
+        merging::check_settled(tx, &w, text)?;
         let seen = seen(tx, &w)?;
         let repaired = work::edited(tx, &w)?;
         if a.verdict == Verdict::Approve {
-            // Since it was opened, either of the two may have named another model.
-            if let Some(unfit) = Judges::of(tx, &s)?.unfit(tx, ctx.who)? {
-                let error = unfit.error(id, ctx.who, &s.agent);
+            let anybody = seen.anybody;
+            let before = seen.of(&s).map(|[_, _, before]| before);
+            // Since it was opened, either of the two may have named another model. But nobody has read it for
+            // nothing because somebody else has come.
+            let mut judges = Judges::of(tx, &s)?;
+            judges.are_others &= !(anybody && before.is_some());
+            if let Some(unfit) = judges.unfit(tx, ctx.who)? {
+                let error = unfit.error(id, ctx.who);
                 let repair = if repaired.is_empty() { String::new() } else { goes_back(tx, &s, &w)? };
                 work::close(tx, &w, WorkState::Closed)?;
                 return Ok(reply! { "not_given": &error.message, "your_repair": repair, "next": &error.next });
             }
-            let Some([_, _, before]) = seen.of(&s) else { return look_again(tx, ctx.who, &s, &w) };
+            let Some(before) = before else { return look_again(tx, ctx.who, &s, &w) };
             if !repaired.is_empty() {
                 check_repair(tx, ctx.who, &s, &w)?;
                 join(tx, &s, &w, before)?;
@@ -613,7 +756,7 @@ fn after_all(tx: &Tx, who: &Caller, text: &str, s: &Submission) -> Result<Reply>
     talk::update(tx, &[&s.agent], id, &format!("{id} \"{}\" is in line again, where it was. {}: {text}", short(&s.summary, 80), who.name), s.task)?;
     tx.ring(Topic::Landing);
     let missing = match approved(tx, &s)? {
-        false if !is_fit => " For a yes it needs another model than the author's.".into(),
+        false if !is_fit => " Your own yes can't count for it.".into(),
         false if !has_seen => format!(" For your yes you have to see it: start {id}."),
         _ => String::new(),
     };
@@ -635,7 +778,7 @@ fn asked(view: &View, who: &str) -> Result<Option<Submission>> {
             "SELECT ifnull(r.read, r.given) IS NOT NULL FROM receipts r JOIN messages m ON m.id = r.message WHERE r.agent = ?1 AND m.sender = '' AND m.target = ?2 ORDER BY m.id DESC LIMIT 1",
             (who, s.id.to_string()),
         )?;
-        if has_heard == Some(true) && !s.detail.contains_key("origin") && unseen(view, &s)?.is_some() {
+        if has_heard == Some(true) && called::maker(view, &s.agent, &s.detail)?.is_some() && unseen(view, &s)?.is_some() {
             return Ok(Some(s));
         }
     }
@@ -718,7 +861,11 @@ fn join(tx: &Tx, s: &Submission, w: &Workspace, before: Hash) -> Result<()> {
     tx.run("UPDATE submissions SET base = ?1, base_tree = ?2, tree = ?3, detail = ?4, updated = ?5 WHERE id = ?6", (w.base, before, w.tree, detail, now(), s.id))?;
     tx.run("UPDATE workspaces SET joined = 1 WHERE id = ?1", (w.id,))?;
     tx.run("DELETE FROM reviews WHERE submission = ?1", (s.id,))?;
-    note_weaker(tx, &mut tx.submission(s.id)?)
+    // What failed before may be what is repaired now.
+    tx.run("UPDATE check_runs SET forgotten = 1 WHERE (worse OR NOT passed) AND EXISTS (SELECT 1 FROM json_each(work) WHERE value = ?1)", (s.id,))?;
+    let mut s = tx.submission(s.id)?;
+    note_writers(tx, &mut s, w, [w.base_tree, w.tree])?;
+    note_weaker(tx, &mut s)
 }
 
 /// Puts what a reviewer would change into the work it is about, and whoever is on that can undo it. `false` if that
@@ -740,6 +887,7 @@ fn propose(tx: &Tx, s: &Submission, from: &Workspace) -> Result<bool> {
     tx.run("UPDATE checkpoints SET by_hand = 1, note = ?1 WHERE id = ?2", (format!("before the proposal of {}", from.agent), before.checkpoint))?;
     let mut w = Workspace { tree, ..before.clone() };
     work::store(tx, Some(&before), &mut w, &format!("with the proposal of {}", from.agent), true)?;
+    taken::along(tx, w.id, from.id, from.base_tree, &diff_trees(&**tx, from.base_tree, from.tree)?.into_iter().map(|d| (d.path, d.after)).collect())?;
     Ok(true)
 }
 
@@ -765,6 +913,9 @@ fn goes_back(tx: &Tx, s: &Submission, from: &Workspace) -> Result<String> {
 /// A submission is decided, so whoever is still at it can do something else. What they have
 /// repaired goes to its author, or if it has landed, it is work of their own now.
 pub fn over(tx: &Tx, s: &Submission, how: &str) -> Result<()> {
+    if let Some(host) = host(tx, s)? {
+        talk::settled(tx, &talk::any_of(&host), s.id)?;
+    }
     let landed = tx.submission(s.id)?.state == Landing::Landed;
     if !landed {
         // What is a part of it is nowhere else yet.

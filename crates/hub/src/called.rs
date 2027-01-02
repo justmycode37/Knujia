@@ -1,16 +1,19 @@
 //! What agents are called. Each has one name for as long as there is the project, a thing to eat: short, and
 //! nobody mixes two of them up. Next to it others read what it is and what it is on right now, so
-//! nothing of that has to be in the name: Kiwi (opus_fix_trunk).
+//! nothing of that has to be in the name: Basil (opus_fix_trunk).
 
+use crate::mirror::ORIGIN;
 use crate::project::View;
 use crate::rows::{Agent, Workspace};
-use crate::{team, work};
+use crate::{talk, team, work};
 use knujia_core::Result;
+use knujia_core::reply::short;
+use serde_json::{Map, Value};
 
 /// The names in one line have the 14 colours of the site, in the order of its `marks.rs`: a plum is purple and
-/// a kiwi green. The shortest that everybody knows are in the first ones.
+/// a caper green. Kiwi is who answers on Home, so nobody here is called that any more. The shortest that everybody knows are in the first ones.
 const FOOD: [&str; 9 * COLOURS] = [
-    "Chili", "Fig", "Nacho", "Kiwi", "Mochi", "Papaya", "Tuna", "Acai", "Ube", "Dill", "Waffle", "Garlic", "Lime", "Beet",
+    "Chili", "Fig", "Nacho", "Caper", "Mochi", "Papaya", "Tuna", "Acai", "Ube", "Dill", "Waffle", "Garlic", "Lime", "Beet",
     "Crab", "Plum", "Honey", "Basil", "Jelly", "Mango", "Nori", "Sloe", "Onion", "Endive", "Taco", "Feta", "Leek", "Ragu",
     "Goji", "Grape", "Lemon", "Kale", "Taffy", "Tikka", "Eel", "Haskap", "Boba", "Melon", "Miso", "Brie", "Chive", "Sumac",
     "Salsa", "Raisin", "Yuzu", "Okra", "Gummy", "Carrot", "Maki", "Borage", "Turnip", "Cress", "Flan", "Kefir", "Sprout", "Rhubarb",
@@ -44,16 +47,54 @@ fn kind(agent: &Agent) -> Option<String> {
 fn nickname(model: &str) -> Option<String> {
     let makers = ["anthropic", "claude", "google", "gemini", "openai", "gpt", "models"];
     let model = model.to_lowercase();
-    // Anybody can say that they run on "your", take a task that is called "Person", and be Kiwi (your_person).
+    // Anybody can say that they run on "your", take a task that is called "Person", and be Basil (your_person).
     let is_one = |w: &&str| w.starts_with(|c: char| c.is_ascii_alphabetic()) && !w[1..].bytes().all(|c| c.is_ascii_digit()) && !says_nothing(w);
     let words = || model.split(|c: char| !c.is_ascii_alphanumeric()).filter(is_one);
     let word = words().find(|w| !makers.contains(w)).or_else(|| words().next_back())?;
     team::good_name(word).ok().map(String::from)
 }
 
-/// Kiwi (opus), for where it stands anyway what it is on.
+/// Basil (opus), for where it stands anyway what it is on, and Basil (opus, ben's) where several people have agents.
 pub fn with_kind(view: &View, name: &str) -> Result<String> {
-    Ok(view.agent(name)?.as_ref().and_then(kind).map_or_else(|| name.into(), |kind| format!("{name} ({kind})")))
+    Ok(with(name, view.agent(name)?.as_ref().and_then(kind).into_iter().chain(whose(view, name)?)))
+}
+
+/// Basil, and Basil (ben's) where several people have agents.
+pub fn by(view: &View, name: &str) -> Result<String> {
+    Ok(with(name, whose(view, name)?))
+}
+
+/// Who made a change or a submission: `by Basil (ben's)`. `detail` is what is known about it.
+pub fn author(view: &View, name: &str, detail: &Map<String, Value>) -> Result<String> {
+    from_git(name, detail).map_or_else(|| Ok(format!("by {}", by(view, name)?)), Ok)
+}
+
+/// Anybody can write any name into a commit, also "ann (pat's)". So it is quoted and says nothing else.
+pub fn from_git(name: &str, detail: &Map<String, Value>) -> Option<String> {
+    detail.contains_key(ORIGIN).then(|| {
+        // Some of these turn around what stands behind them.
+        let is_plain = |c: &char| !c.is_control() && !"()[]{}<>\"“”„«»\u{200e}\u{200f}\u{2028}\u{2029}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}".contains(*c);
+        format!("from Git, by \"{}\"", short(name.chars().filter(is_plain).collect::<String>().trim(), 80))
+    })
+}
+
+/// Whoever made it, if it is somebody here. Nobody who is only named in a commit is.
+pub fn maker(view: &View, name: &str, detail: &Map<String, Value>) -> Result<Option<Agent>> {
+    if detail.contains_key(ORIGIN) { Ok(None) } else { view.agent(name) }
+}
+
+/// The person whose agent made it, or who made it themselves, if that was written down.
+pub fn person_behind(view: &View, name: &str, detail: &Map<String, Value>) -> Result<Option<String>> {
+    Ok(maker(view, name, detail)?.map(|agent| agent.owner).filter(|owner| !owner.is_empty()))
+}
+
+fn whose(view: &View, name: &str) -> Result<Option<String>> {
+    Ok(if talk::has_strangers(view)? { talk::owner(view, name)?.map(|owner| format!("{owner}'s")) } else { None })
+}
+
+fn with(name: &str, known: impl IntoIterator<Item = String>) -> String {
+    let known: Vec<String> = known.into_iter().collect();
+    if known.is_empty() { name.into() } else { format!("{name} ({})", known.join(", ")) }
 }
 
 /// What it is and what it is on, in one word that finds it too: opus_fix_trunk. When its work changes, so does this.
@@ -109,10 +150,10 @@ mod tests {
     #[test]
     fn a_name_that_is_taken_leaves_another_of_its_colour() {
         let name = |n, taken: &[&str]| new_name(n, |name| Ok(!taken.contains(&name))).unwrap();
-        assert_eq!([name(0, &[]), name(3, &[]), name(3 + COLOURS, &[]), name(3 + FOOD.len(), &["Kiwi"])], ["Chili", "Kiwi", "Basil", "Basil"]);
-        assert_eq!([name(3, &["Kiwi"]), name(3 + 8 * COLOURS, &["Spinach"])], ["Basil", "Kiwi"]);
+        assert_eq!([name(0, &[]), name(3, &[]), name(3 + COLOURS, &[]), name(3 + FOOD.len(), &["Caper"])], ["Chili", "Caper", "Basil", "Basil"]);
+        assert_eq!([name(3, &["Caper"]), name(3 + 8 * COLOURS, &["Spinach"])], ["Basil", "Caper"]);
         let green: Vec<&str> = FOOD.iter().skip(3).step_by(COLOURS).copied().collect();
-        assert_eq!(name(3, &green), "Kiwi-2");
+        assert_eq!(name(3, &green), "Caper-2");
     }
 
     #[test]

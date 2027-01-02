@@ -1,7 +1,7 @@
 //! What is in a file, and what changed in it.
 
 use crate::languages::{Public, Role};
-use crate::tree::{MAX_DEPTH, Parsed, children, leaves, parse};
+use crate::tree::{MAX_DEPTH, Parsed, parse};
 use crate::{Change, Kind, Symbol, SymbolChange, last};
 use knujia_core::reply::short;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -10,6 +10,10 @@ use tree_sitter::Node;
 
 /// A signature is one line. What is longer has to be looked up.
 const MAX_SIGNATURE: usize = 240;
+
+/// Names in what has a longer one leave that out. Else every name holds all of those around it, and a
+/// small file takes as much room as a thousand others.
+const MAX_AROUND: usize = 400;
 
 pub struct Item<'t> {
     pub symbol: Symbol,
@@ -20,7 +24,7 @@ pub struct Item<'t> {
 pub fn walk<'t>(parsed: &'t Parsed) -> Vec<Item<'t>> {
     let root = parsed.tree.root_node();
     let mut walk = Walk { parsed, exported: exported(parsed, root), out: vec![] };
-    walk.inside(root, &Place { prefix: String::new(), level: 1, depth: 0, public: true, says: true }, None);
+    walk.inside(root, Place { prefix: "", level: 1, depth: 0, public: true, says: true }, None);
     walk.out
 }
 
@@ -47,17 +51,22 @@ struct Walk<'t, 'a> {
 
 /// Names that a script exports in a line of their own. `None` if it doesn't export like that at all.
 fn exported<'t>(p: &'t Parsed, root: Node) -> Option<HashSet<&'t [u8]>> {
-    let exports: Vec<Node> = children(root).into_iter().filter(|n| n.kind() == "export_statement").collect();
     let mut names = HashSet::new();
-    for alone in exports.iter().filter(|n| n.child_by_field_name("declaration").is_none()) {
-        leaves(*alone, |leaf, _| _ = names.insert(&p.text[leaf.byte_range()]));
+    let mut any = false;
+    let mut cursor = root.walk();
+    for n in root.children(&mut cursor).filter(|n| n.kind() == "export_statement") {
+        any = true;
+        if n.child_by_field_name("declaration").is_none() {
+            p.leaves(n, |leaf, _| _ = names.insert(&p.text[leaf.byte_range()]));
+        }
     }
-    (!exports.is_empty()).then_some(names)
+    any.then_some(names)
 }
 
-struct Place {
+#[derive(Clone, Copy)]
+struct Place<'s> {
     /// What the names in here start with.
-    prefix: String,
+    prefix: &'s str,
     /// Counts the items around, for languages whose outline has an end.
     level: usize,
     /// Counts the nodes around.
@@ -68,18 +77,24 @@ struct Place {
     says: bool,
 }
 
+/// What the names in an item start with.
+fn around(full: &str, place: Place<'_>) -> String {
+    if full.len() > MAX_AROUND { place.prefix.into() } else { format!("{full}::") }
+}
+
 impl<'t> Walk<'t, '_> {
     /// Finds the items among the children of a node. `outer` is where the text begins that belongs
     /// to the first of them, such as its `export`.
-    fn inside(&mut self, node: Node<'t>, place: &Place, outer: Option<(usize, usize)>) {
-        if place.depth > MAX_DEPTH {
+    fn inside(&mut self, node: Node<'t>, place: Place<'_>, outer: Option<(usize, usize)>) {
+        if place.depth > MAX_DEPTH || node.child_count() == 0 {
             return;
         }
         let mut outer = outer;
         // Comments and attributes that stand right before the next item.
         let mut before: Option<(usize, usize)> = None;
-        let deeper = Place { prefix: place.prefix.clone(), depth: place.depth + 1, ..*place };
-        for kid in children(node) {
+        let deeper = Place { depth: place.depth + 1, ..place };
+        let mut cursor = node.walk();
+        for kid in node.children(&mut cursor) {
             let start = before.or(outer).map_or(kid.start_byte(), |(first, _)| first);
             match self.parsed.role(kid) {
                 Role::Comment | Role::Attribute => {
@@ -90,10 +105,10 @@ impl<'t> Walk<'t, '_> {
                     before = own_line.then(|| (first, self.parsed.range(kid).end));
                     continue;
                 }
-                Role::Wrap => self.inside(kid, &deeper, Some((start, outer.map_or(kid.start_byte(), |(_, head)| head)))),
+                Role::Wrap => self.inside(kid, deeper, Some((start, outer.map_or(kid.start_byte(), |(_, head)| head)))),
                 Role::Space | Role::Members => {
                     // Its own body first, or a node further inside.
-                    self.inside(kid, &deeper, None);
+                    self.inside(kid, deeper, None);
                 }
                 Role::Item(kind) => {
                     let head = outer.map_or(kid.start_byte(), |(_, head)| head);
@@ -109,7 +124,7 @@ impl<'t> Walk<'t, '_> {
         }
     }
 
-    fn item(&mut self, node: Node<'t>, kind: Kind, start: usize, head: usize, place: &Place) {
+    fn item(&mut self, node: Node<'t>, kind: Kind, start: usize, head: usize, place: Place<'_>) {
         let p = self.parsed;
         let kind = p.kind(node, kind);
         if node.kind() == "assignment_expression" && kind != Kind::Function || node.kind() == "declaration" && place.level > p.language.depth {
@@ -120,22 +135,25 @@ impl<'t> Walk<'t, '_> {
         // A value has nothing to hide: what it is, is what one has to know.
         let body = p.body(node).filter(|_| kind != Kind::Value);
         let end = p.range(node).end;
-        let mut prefix = place.prefix.clone();
         // Blocks that add to a type that is somewhere else.
         let extends = node.kind() == "impl_item" || p.text[node.byte_range()].starts_with(b"extension ") || node.child(0).is_some_and(|c| c.kind() == "extension");
-        if let Some(receiver) = node.child_by_field_name("receiver") {
+        let full = if let Some(receiver) = node.child_by_field_name("receiver") {
             let text = p.flat(receiver.byte_range());
             let of = text.trim_matches(['(', ')']).rsplit([' ', '*']).next().map(bare).unwrap_or_default();
-            prefix = format!("{prefix}{of}::");
-        }
-        let full = format!("{prefix}{name}");
+            format!("{}{of}::{name}", place.prefix)
+        } else if place.prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{}{name}", place.prefix)
+        };
         let comment = head;
         // In `type ( A int; B int )` what goes around is not about one of them.
         let head = if p.text[head..node.start_byte()].contains(&b'(') && !p.text[head..node.start_byte()].starts_with(b"@") { node.start_byte() } else { head };
         let signature = signature(p, node, body, head..end, kind);
         if node.kind() == "impl_item" && node.child_by_field_name("trait").is_none() {
             // A plain `impl Queue` says nothing that its functions don't say.
-            return self.members(node, body, Place { prefix: format!("{full}::"), ..*place });
+            let next_prefix = around(&full, place);
+            return self.members(node, body, Place { prefix: &next_prefix, ..place });
         }
         let shown = if extends { signature.clone() } else { full.clone() };
         let about = about(&p.str(start..comment.max(start))).or_else(|| docstring(p, body)).unwrap_or_default();
@@ -147,11 +165,12 @@ impl<'t> Walk<'t, '_> {
         });
         if matches!(kind, Kind::Type | Kind::Section) && place.level < p.language.depth {
             let says = matches!(node.kind(), "struct_item" | "union_item" | "mod_item" | "internal_module" | "module");
-            self.members(node, body, Place { prefix: format!("{full}::"), level: place.level + 1, depth: place.depth, public, says });
+            let next_prefix = around(&full, place);
+            self.members(node, body, Place { prefix: &next_prefix, level: place.level + 1, depth: place.depth, public, says });
         }
     }
 
-    fn public(&self, node: Node, signature: &str, full: &str, place: &Place) -> bool {
+    fn public(&self, node: Node, signature: &str, full: &str, place: Place<'_>) -> bool {
         let name = last(full);
         let says = |word: &str| signature.split(name).next().unwrap_or_default().split(|c: char| !c.is_alphanumeric()).any(|w| w == word);
         match self.parsed.language.public {
@@ -167,11 +186,11 @@ impl<'t> Walk<'t, '_> {
         }
     }
 
-    fn members(&mut self, node: Node<'t>, body: Option<Node<'t>>, place: Place) {
+    fn members(&mut self, node: Node<'t>, body: Option<Node<'t>>, place: Place<'_>) {
         let place = Place { depth: place.depth + 1, ..place };
         // In TOML and YAML the members are not in a body of their own.
         let holder = body.or_else(|| node.child_by_field_name("value")).unwrap_or(node);
-        self.inside(holder, &place, None);
+        self.inside(holder, place, None);
     }
 }
 
@@ -296,7 +315,7 @@ fn hash_all(parsed: &Parsed, items: &mut [Item], mut uses: Option<&mut HashMap<S
     let mut owners: Vec<(usize, usize, usize)> = items.iter().enumerate().map(|(i, item)| (item.node.start_byte(), item.node.end_byte(), i)).collect();
     owners.sort_by_key(|(start, end, _)| (*start, std::cmp::Reverse(*end)));
     let (mut next, mut open): (usize, Vec<usize>) = (0, vec![]);
-    leaves(parsed.tree.root_node(), |leaf, above| {
+    parsed.leaves(parsed.tree.root_node(), |leaf, above| {
         if let Some(uses) = uses.as_deref_mut() {
             crate::read::collect(parsed, leaf, above, uses);
         }

@@ -1,17 +1,21 @@
 //! Against real repositories, with the `git` that is installed.
 
 use knujia_core::ids::{ChangeId, TaskId};
-use knujia_core::objects::{Draft, EMPTY_TREE, Edits, FileRef, Kind, MemoryStore, NewObjects, Source, Tree, walk};
-use knujia_core::Hash;
-use knujia_git::{Change, Commit, Mirror, Past, place, repository, shared, with_other_ends, without_password};
-use std::collections::BTreeMap;
-use std::io::{BufRead, Write};
+use knujia_core::objects::{Draft, EMPTY_TREE, Edits, FileRef, Kind, MemoryStore, NewObjects, Source, Tree, find, walk};
+use knujia_core::sealed::Keys;
+use knujia_core::{Hash, Result};
+use knujia_git::{Came, Change, Commit, Mirror, Past, addresses, hooks, is_all_in, left_out, pack, place, repository, shared, with_other_ends, without_password};
+use std::collections::{BTreeMap, HashSet};
+use std::io::{BufRead, Read, Write};
+use std::net::TcpListener;
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::time::Duration;
 use tempfile::TempDir;
 
-fn git_bytes(dir: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
+fn git_bytes(dir: &Path, args: &[&str], input: &[u8]) -> std::result::Result<Vec<u8>, String> {
     let mut child = Command::new("git")
         .args(["-c", "user.name=Ann Lee", "-c", "user.email=ann@example.org", "-c", "init.defaultBranch=main", "-c", "protocol.file.allow=always", "-c", "gc.auto=0", "-c", "core.ignoreCase=false"])
         .arg("-C")
@@ -28,7 +32,7 @@ fn git_bytes(dir: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String>
     if out.status.success() { Ok(out.stdout) } else { Err(String::from_utf8_lossy(&out.stderr).into()) }
 }
 
-fn git_with(dir: &Path, args: &[&str], input: &[u8]) -> Result<String, String> {
+fn git_with(dir: &Path, args: &[&str], input: &[u8]) -> std::result::Result<String, String> {
     git_bytes(dir, args, input).map(|out| String::from_utf8_lossy(&out).trim_end().to_string())
 }
 
@@ -97,21 +101,36 @@ impl Project {
     }
 
     fn import(&mut self, from: &Path) {
+        self.take_in(Came::Folder(from)).unwrap();
+    }
+
+    /// The same without looking into the folder. Each piece comes twice, as if nobody had heard of the first.
+    fn receive(&mut self, from: &Path) -> Result<()> {
+        let mut packed = pack(from)?;
+        let head = packed.head.clone();
+        packed.each(1000, |at, piece| {
+            self.mirror.receive(&head, at, &piece)?;
+            self.mirror.receive(&head, at, &piece)
+        })?;
+        self.take_in(Came::Sent { head: &packed.head, shallow: &packed.shallow })
+    }
+
+    fn take_in(&mut self, from: Came) -> Result<()> {
         let (mut commits, mut in_git) = (vec![], vec![]);
         self.mirror
-            .import(from.to_str().unwrap(), &mut self.store, |store: &mut MemoryStore, mut new: NewObjects, commit| {
+            .import(from, Duration::from_secs(300), &mut self.store, |store: &mut MemoryStore, mut new: NewObjects, commit| {
                 in_git.extend(std::mem::take(&mut new.in_git));
                 store.keep(new);
                 commits.extend(commit);
                 Ok(())
-            })
-            .unwrap();
+            })?;
         for (hash, (size, name)) in in_git {
             let data = self.past.content(&name).unwrap();
             assert_eq!((Hash::of(&data), data.len()), (hash, size));
             self.store.0.blobs.insert(hash, data.into());
         }
         commits.into_iter().for_each(|c| self.land_commit(c.tree, c));
+        Ok(())
     }
 
     fn add(&self) {
@@ -197,6 +216,26 @@ impl Person {
 fn bare(dir: &TempDir, name: &str) -> PathBuf {
     git(dir.path(), &["init", "-q", "--bare", "-b", "main", name]);
     dir.path().join(name)
+}
+
+/// An address of the repositories in this directory, as if they were on another computer.
+fn far(dir: &TempDir) -> String {
+    let (listener, root) = (TcpListener::bind("127.0.0.1:0").unwrap(), dir.path().to_path_buf());
+    let address = format!("git://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            // "003agit-upload-pack /there\0host=127.0.0.1\0"
+            let mut line = [0; 4];
+            (&stream).read_exact(&mut line).unwrap();
+            let mut line = vec![0; usize::from_str_radix(std::str::from_utf8(&line).unwrap(), 16).unwrap() - 4];
+            (&stream).read_exact(&mut line).unwrap();
+            let line = String::from_utf8(line).unwrap();
+            let (what, path) = line.split('\0').next().unwrap().split_once(" /").unwrap();
+            let [input, output] = [stream.try_clone().unwrap(), stream].map(|end| Stdio::from(OwnedFd::from(end)));
+            _ = Command::new("git").arg(what.trim_start_matches("git-")).arg(root.join(path)).stdin(input).stdout(output).stderr(Stdio::null()).status();
+        }
+    });
+    address
 }
 
 fn random(seed: u64) -> impl FnMut(usize) -> usize {
@@ -443,6 +482,13 @@ fn a_history_comes_in_however_git_keeps_it() {
         p.add();
         assert_eq!(p.head(), git(&at(name), &["rev-parse", "HEAD"]), "{name}");
         assert_eq!(p.in_git("main"), p.in_knujia(p.tree()), "{name}");
+        let mut sent = Project::new(at(&format!("{name}-sent.git")), None);
+        sent.receive(&at(name)).unwrap();
+        let all = |p: &Project| p.trunk.iter().map(|c| (c.tree, c.at, c.origin.clone())).collect::<Vec<_>>();
+        assert_eq!(all(&sent), all(&p), "{name}");
+        sent.add();
+        assert_eq!(sent.head(), p.head(), "{name}");
+        git(&sent.dir, &["fsck", "--full"]);
         // Nothing of ours needs the place that it came from.
         std::fs::remove_dir_all(&p.dir).unwrap();
         p.mirror = Mirror::open(&p.dir, "main", None).unwrap();
@@ -453,16 +499,221 @@ fn a_history_comes_in_however_git_keeps_it() {
 }
 
 #[test]
+fn a_piece_of_a_history_does_not_wait_for_a_remote_that_says_nothing() {
+    let dir = TempDir::new().unwrap();
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("git://{}/there.git", silent.local_addr().unwrap());
+    let mirror = Mirror::open(&dir.path().join("m.git"), "main", Some(&address)).unwrap();
+    std::thread::scope(|scope| {
+        let talks = scope.spawn(|| mirror.exchange());
+        let line = silent.accept().unwrap();
+        mirror.receive(&"a".repeat(40), 0, b"x").unwrap();
+        mirror.forget_sent();
+        assert!(!talks.is_finished());
+        mirror.stop();
+        assert!(talks.join().unwrap().is_err());
+        drop(line);
+    });
+}
+
+/// Git passes on all of it, and it would be in our memory several times.
+#[test]
+fn a_server_that_does_not_stop_talking_is_left() {
+    let line = |text: &str| format!("{:04x}{text}", text.len() + 4);
+    let name = "a".repeat(40);
+    let refs = |more: usize| {
+        let more: String = (0..more).map(|n| line(&format!("{name} refs/heads/{n}/refs/heads/main\n"))).collect();
+        line(&format!("{name} refs/heads/main\0side-band-64k\n")) + &more + "0000"
+    };
+    let messages = line("NAK\n") + &line(&format!("\u{2}{}\n", "x".repeat(1000))).repeat(2000) + "0000";
+    for (names, messages) in [(refs(30_000), String::new()), (refs(0), messages)] {
+        let dir = TempDir::new().unwrap();
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("git://{}/there.git", server.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in server.incoming().flatten() {
+                _ = (&stream).read(&mut [0; 1000]);
+                _ = (&stream).write_all(names.as_bytes());
+                // Whoever only wanted the names says so, and everybody else what they want.
+                let mut wants = vec![];
+                while wants != b"0000" && !wants.ends_with(b"0009done\n") && matches!((&stream).take(1).read_to_end(&mut wants), Ok(1)) {}
+                if wants.ends_with(b"done\n") {
+                    _ = (&stream).write_all(messages.as_bytes());
+                }
+            }
+        });
+        let mirror = Mirror::open(&dir.path().join("m.git"), "main", Some(&address)).unwrap();
+        let error = mirror.exchange().unwrap_err();
+        assert!(error.message.contains("doesn't stop talking"), "{error:?}");
+        assert!(["answer", "said"].iter().all(|file| !dir.path().join("m.git/knujia").with_extension(file).exists()));
+    }
+}
+
+/// Whoever sends a history can make it by hand, small on its way and endless to read.
+#[test]
+fn a_hostile_history_ends_before_it_takes_everything() {
+    let dir = TempDir::new().unwrap();
+    let repo = bare(&dir, "r");
+    let commit = |tree: &str| git(&repo, &["commit-tree", tree, "-m", "x"]);
+    let mktree = |entries: String| git_with(&repo, &["mktree"], entries.as_bytes()).unwrap();
+    let blob = |data: &[u8]| git_with(&repo, &["hash-object", "-w", "--stdin"], data).unwrap();
+    let import = |head: &str, name: &str| {
+        git(&repo, &["update-ref", "refs/heads/main", head]);
+        let mut p = Project::new(dir.path().join(name), None);
+        let done = p.receive(&repo);
+        (p, done)
+    };
+    let one = blob(b"1\n");
+    // Ten entries in six levels: a million files in a few hundred bytes. More would be no better test,
+    // and a mistake would take the memory of whoever runs it.
+    let ten = |kind: &str, of: &str| (0..10).map(|n| format!("{kind} {of}\t{n}\n")).collect::<String>();
+    let trees = (0..5).fold(mktree(ten("100644 blob", &one)), |tree, _| mktree(ten("040000 tree", &tree)));
+    assert!(import(&commit(&trees), "trees").1.unwrap_err().is("git_too_large"));
+    // Also if they are only in the past.
+    let after = git(&repo, &["commit-tree", &mktree(format!("100644 blob {one}\ta\n")), "-p", &commit(&trees), "-m", "y"]);
+    assert!(import(&after, "past").1.unwrap_err().is("git_too_large"));
+    // Directories without a file in them, there and gone again.
+    let empty = mktree(String::new());
+    let trees = (0..4).fold(empty.clone(), |tree, _| mktree(ten("040000 tree", &tree)));
+    let head = (0..12).fold(commit(&empty), |before, n| git(&repo, &["commit-tree", if n % 2 == 0 { &trees } else { &empty }, "-p", &before, "-m", "x"]));
+    assert!(import(&head, "nothing").1.unwrap_err().is("git_too_large"));
+    // A message that nobody has written by hand.
+    let long = git_with(&repo, &["commit-tree", &mktree(String::new())], "x".repeat(101 << 10).as_bytes()).unwrap();
+    assert!(import(&long, "long").1.unwrap_err().is("git_too_large"));
+    // One that is too large for any file stays in Git, and the others come.
+    let large = blob(&vec![0; (1 << 20) + 1]);
+    let (p, done) = import(&commit(&mktree(format!("100644 blob {one}\ta\n100644 blob {large}\tb\n"))), "large");
+    done.unwrap();
+    p.add();
+    assert_eq!(p.in_knujia(p.tree()).into_keys().collect::<Vec<_>>(), ["a"]);
+    assert_eq!(p.head(), git(&repo, &["rev-parse", "main"]));
+}
+
+/// Each of them costs memory, and how often a file moves or a directory changes does not.
+#[test]
+fn a_history_from_elsewhere_has_only_so_many_different_contents() {
+    let dir = TempDir::new().unwrap();
+    for (name, contents, fits) in [("many", 101, false), ("often", 100, true)] {
+        let repo = bare(&dir, name);
+        // Each commit has one more file, in a directory in a directory, and all of them in another place.
+        let commit = |n: usize| format!("commit refs/heads/main\ncommitter a <a> {n} +0000\ndata 1\nx\nR a{}/b a{n}/b\nM 100644 inline a{n}/b/{n}\ndata 3\n{n:03}\n", n - 1);
+        let first = "commit refs/heads/main\ncommitter a <a> 0 +0000\ndata 1\nx\nM 100644 inline a0/b/0\ndata 3\n000\n".to_string();
+        git_with(&repo, &["fast-import", "--quiet"], (first + &(1..contents).map(commit).collect::<String>()).as_bytes()).unwrap();
+        let mut packed = pack(&repo).unwrap();
+        let mirror = Mirror::open_for(true, &dir.path().join(format!("{name}.m")), "main", None).unwrap();
+        let head = packed.head.clone();
+        packed.each(100_000, |at, piece| mirror.receive(&head, at, &piece)).unwrap();
+        let store = &mut MemoryStore::default();
+        let done = mirror.import(Came::Sent { head: &head, shallow: &[] }, Duration::from_secs(300), store, |store, new, _| {
+            store.keep(new);
+            Ok(())
+        });
+        assert_eq!(done.as_ref().err().map(|error| &*error.code), (!fits).then_some("git_too_large"), "{name}: {done:?}");
+    }
+}
+
+#[test]
+fn reading_a_history_ends_when_its_time_is_up_and_the_next_try_brings_all_of_it() {
+    let dir = TempDir::new().unwrap();
+    let whole = odd_repository(&dir);
+    git(dir.path(), &["clone", "-q", "--no-checkout", "--depth=1", &format!("file://{}", whole.display()), "short"]);
+    let short = dir.path().join("short");
+    let mut p = Project::new(dir.path().join("m"), None);
+    for from in [Came::Folder(&whole), Came::Folder(&short)] {
+        let done = p.mirror.import(from, Duration::ZERO, &mut MemoryStore::default(), |_, _, _| Ok(()));
+        assert!(done.unwrap_err().is("git_too_large"));
+    }
+    // This one was all here, and then something else went wrong.
+    p.mirror.import(Came::Folder(&short), Duration::from_secs(300), &mut MemoryStore::default(), |store: &mut MemoryStore, new, _| { store.keep(new); Ok(()) }).unwrap();
+    p.mirror.forget().unwrap();
+    p.receive(&whole).unwrap();
+    p.add();
+    assert_eq!(git(&p.dir, &["rev-list", "main"]), git(&whole, &["rev-list", "HEAD"]));
+}
+
+#[test]
+fn nothing_in_a_folder_leads_to_a_repository_elsewhere() {
+    let dir = TempDir::new().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    git(dir.path(), &["init", "-q", "-b", "main", "whole"]);
+    let whole = Person(at("whole"));
+    whole.commit("a", "1", "Begin");
+    whole.git(&["worktree", "add", "-q", "../beside"]);
+    git(dir.path(), &["clone", "-q", "--shared", "whole", "borrows"]);
+    std::fs::create_dir(at("says")).unwrap();
+    std::fs::write(at("says/.git"), format!("gitdir: {}\n", at("whole/.git").display())).unwrap();
+    for (name, what) in [("link", ".git"), ("objects", ".git/objects"), ("packs", ".git/objects/pack")] {
+        git(dir.path(), &["clone", "-q", "--no-hardlinks", "whole", name]);
+        let inside = at(name).join(what);
+        std::fs::remove_dir_all(&inside).unwrap();
+        std::os::unix::fs::symlink(at("whole").join(what), inside).unwrap();
+    }
+    assert!(is_all_in(&whole.0));
+    for name in ["beside", "borrows", "says", "link", "objects", "packs", "nothing"] {
+        assert!(!is_all_in(&at(name)), "{name}");
+    }
+}
+
+#[test]
+fn a_pack_that_is_none_brings_nothing_in() {
+    let dir = TempDir::new().unwrap();
+    let repo = bare(&dir, "r");
+    let person = Person::clone(&repo, dir.path().join("person"));
+    person.commit("a", "1", "One");
+    let mut packed = pack(&dir.path().join("person")).unwrap();
+    let mut whole = vec![];
+    packed
+        .each(1 << 20, |_, piece| {
+            whole.extend(piece);
+            Ok(())
+        })
+        .unwrap();
+    let mut other = whole.clone();
+    other[20] ^= 1;
+    let mut p = Project::new(dir.path().join("m"), None);
+    let nobody = "1".repeat(40);
+    let mut send = |data: &[u8], head: &str, shallow: &[String]| {
+        p.mirror.receive(&"2".repeat(40), 0, b"of another computer")?;
+        p.mirror.receive(if head.len() == 40 { head } else { &nobody }, 0, data)?;
+        p.take_in(Came::Sent { head, shallow })
+    };
+    for data in [&whole[..whole.len() - 30], &other, b"PACK", b""] {
+        assert!(send(data, &packed.head, &[]).unwrap_err().is("git_failed"), "{}", data.len());
+    }
+    assert!(send(&whole, &nobody, &[]).is_err());
+    for bad in ["HEAD", "--all", "../../x"] {
+        assert!(send(&whole, bad, &[]).unwrap_err().is("bad_input"));
+        assert!(send(&whole, &packed.head, &[bad.into()]).unwrap_err().is("bad_input"));
+    }
+    send(&whole, &packed.head, &[]).unwrap();
+    assert!(p.mirror.receive(&packed.head, 1, b"x").unwrap_err().is("bad_input"), "a piece is missing");
+    assert!(p.take_in(Came::Sent { head: &packed.head, shallow: &[] }).unwrap_err().is("bad_input"), "nothing was sent");
+}
+
+#[test]
+fn the_addresses_of_a_person_are_all_that_their_git_knows() {
+    let dir = TempDir::new().unwrap();
+    let repo = bare(&dir, "r");
+    git(&repo, &["config", "user.email", "Ann@Example.org"]);
+    git(&repo, &["config", "--add", "user.email", "ann@work"]);
+    git(&repo, &["config", "author.email", "ann@example.org"]);
+    let all = addresses(&repo);
+    // Whoever runs this has their own, too.
+    assert!(all.contains(&"ann@example.org".into()) && all.contains(&"ann@work".into()));
+    assert_eq!(all.iter().filter(|address| *address == "ann@example.org").count(), 1);
+}
+
+#[test]
 fn an_empty_repository_has_no_history() {
     let dir = TempDir::new().unwrap();
     let repo = bare(&dir, "r");
     let mut p = Project::new(dir.path().join("m"), None);
     p.import(&repo);
     assert!(p.trunk.is_empty());
-    let nowhere = p.mirror.import("/does/not/exist", &mut p.store, |_: &mut MemoryStore, _, _| Ok(())).unwrap_err();
+    let nowhere = p.take_in(Came::Folder(Path::new("/does/not/exist"))).unwrap_err();
     assert!(nowhere.is("git_failed"), "{nowhere:?}");
     for bad in ["--upload-pack=touch x", "", "a\nb"] {
-        assert!(p.mirror.import(bad, &mut p.store, |_: &mut MemoryStore, _, _| Ok(())).unwrap_err().is("bad_address"));
+        assert!(p.take_in(Came::Folder(Path::new(bad))).unwrap_err().is("bad_input"));
         assert!(Mirror::open(&dir.path().join("n"), "main", Some(bad)).is_err());
     }
     for bad in ["", "-x", "a..b", "a b"] {
@@ -726,11 +977,14 @@ fn a_repository_is_shared_if_its_person_can_push_what_they_have_in_front_of_them
     assert_eq!(shared(&r.0), None);
     r.git(&["config", "user.name", "Pat"]);
     r.git(&["config", "user.email", "pat@example.org"]);
-    // An address that only holds from here, and a place where nothing is yet.
+    // A place where nothing is yet. In a folder it could have come along with this one.
     r.git(&["remote", "add", "origin", "../there"]);
+    assert_eq!((shared(&r.0), repository(&r.0).unwrap().remote), (None, None));
+    let address = format!("{}/there", far(&dir));
+    r.git(&["remote", "set-url", "origin", &address]);
     let found = shared(&r.0).unwrap();
     assert_eq!((&*found.branch, found.person.as_deref()), ("main", Some("Pat <pat@example.org>")));
-    assert_eq!(Path::new(&found.remote), there.canonicalize().unwrap());
+    assert_eq!(found.remote, address);
     assert_eq!(git(&there, &["for-each-ref"]), "", "it has only asked");
     r.git(&["push", "-q", "origin", "main"]);
     assert_eq!(shared(&r.0), Some(found));
@@ -748,6 +1002,63 @@ fn a_repository_is_shared_if_its_person_can_push_what_they_have_in_front_of_them
     assert_eq!((with_other_ends(&r.0), shared(&r.0)), (vec!["a".to_string()], None));
     r.git(&["remote", "set-url", "origin", "https://127.0.0.1:1/x.git"]);
     assert_eq!(shared(&r.0), None);
+}
+
+/// Whoever looks at somebody else's repository runs nothing that it names, whatever it lacks and wherever it is from.
+#[test]
+fn a_hostile_repository_runs_no_program() {
+    let dir = TempDir::new().unwrap();
+    git(dir.path(), &["init", "-q", "-b", "main", "r"]);
+    let r = Person(dir.path().join("r"));
+    r.commit("a", "1", "Begin");
+    r.git(&["config", "user.name", "Pat"]);
+    r.git(&["config", "user.email", "pat@example.org"]);
+    let ran = dir.path().join("ran");
+    let evil = dir.path().join("evil");
+    std::fs::write(&evil, format!("#!/bin/sh\ntouch '{}'\nexit 1\n", ran.display())).unwrap();
+    std::fs::set_permissions(&evil, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let evil = evil.to_str().unwrap();
+    for (key, value) in [
+        ("core.sshCommand", evil), ("core.fsmonitor", evil), ("core.hooksPath", dir.path().to_str().unwrap()), ("core.gitProxy", evil), ("core.alternateRefsCommand", evil), ("credential.helper", &format!("!{evil}")),
+        ("push.gpgSign", "if-asked"), ("gpg.program", evil), ("protocol.allow", "always"), ("protocol.ext.allow", "always"),
+        ("core.repositoryFormatVersion", "1"), ("extensions.partialClone", "evil"), ("remote.evil.promisor", "true"),
+    ] {
+        r.git(&["config", key, value]);
+    }
+    // Nobody else's repository is asked for what this one lacks.
+    let blob = r.git(&["rev-parse", "HEAD:a"]);
+    let missing = r.0.join(format!(".git/objects/{}/{}", &blob[..2], &blob[2..]));
+    let content = std::fs::read(&missing).unwrap();
+    std::fs::remove_file(&missing).unwrap();
+    for from in ["ssh://127.0.0.1/y".to_string(), format!("ext::{evil}"), "git://127.0.0.1/y".into()] {
+        r.git(&["config", "remote.evil.url", &from]);
+        _ = git_with(&r.0, &["ls-files", "--eol"], b"");
+        assert!(ran.exists(), "this would prove nothing: {from}");
+        std::fs::remove_file(&ran).unwrap();
+        assert!(repository(&r.0).is_some());
+        assert_eq!(with_other_ends(&r.0), [""; 0]);
+        (_, _, _) = (hooks(&r.0), left_out(&r.0), addresses(&r.0));
+        for sent in [true, false] {
+            let mut p = Project::new(dir.path().join("hub.git"), None);
+            let came = if sent { p.receive(&r.0) } else { p.take_in(Came::Folder(&r.0)) };
+            assert!(came.unwrap_err().is("partial_clone"), "{sent}: {from}");
+        }
+        assert!(!ran.exists(), "{from}");
+    }
+    // Nor does what it says about its origin run, when that is asked.
+    std::fs::write(&missing, content).unwrap();
+    let other = bare(&dir, "other");
+    std::fs::write(other.join("objects/info/alternates"), r.0.join(".git/objects").to_str().unwrap()).unwrap();
+    git(&other, &["config", "core.alternateRefsCommand", evil]);
+    // Git opens the second one for the name of the first.
+    std::fs::create_dir(r.0.join("inner")).unwrap();
+    std::fs::rename(&other, r.0.join("inner.git")).unwrap();
+    std::os::unix::fs::symlink(r.0.join("inner.git"), &other).unwrap();
+    for origin in ["./inner".to_string(), "inner".into(), "ssh://127.0.0.1/y".into(), format!("ext::{evil}"), "git://127.0.0.1/y".into(), "https://127.0.0.1:1/y".into(), "../other".into(), other.display().to_string(), format!("file://{}", other.display())] {
+        r.git(&["config", "remote.origin.url", &origin]);
+        assert_eq!(shared(&r.0), None, "{origin}");
+        assert!(!ran.exists(), "{origin}");
+    }
 }
 
 #[test]
@@ -782,4 +1093,144 @@ fn a_place_is_called_what_people_call_it() {
     ] {
         assert_eq!(place(remote), name, "{remote}");
     }
+}
+
+#[test]
+fn a_content_can_be_taken_out_of_all_commits_and_git_goes_on() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    git(dir.path(), &["init", "-q", "-b", "main", "repo"]);
+    let kim = Person(repo.clone());
+    kim.commit("old.txt", "old secret", "Begin");
+    kim.commit("old.txt", "nothing", "Without it");
+    let far = bare(&dir, "far.git");
+    let mut p = Project::new(dir.path().join("m"), Some(&far));
+    p.import(&repo);
+    p.write("key.txt", "secret");
+    p.add();
+    p.write("key.txt", "none");
+    p.exchange();
+    let ann = Person::clone(&far, dir.path().join("ann"));
+    let before = p.head();
+    // One came in with the history, and one was made here.
+    let old = git(&repo, &["rev-parse", "main~1:old.txt"]);
+    let key = git(&p.dir, &["rev-parse", "main~1:key.txt"]);
+    let gone = HashSet::from([old.clone(), key.clone()]);
+    let packs = [&p.dir, &p.dir.with_extension("past")].map(|dir| dir.join("objects/pack"));
+    let before_that = packs.each_ref().map(|dir| std::fs::read_dir(dir).unwrap().map(|file| file.unwrap().path()).map(|file| (std::fs::read(&file).unwrap(), file)).collect::<Vec<_>>());
+    p.mirror.without(&gone).unwrap();
+    // It ended before the old ones were gone, and is done once more.
+    before_that.iter().flatten().for_each(|(data, file)| std::fs::write(file, data).unwrap());
+    p.mirror.without(&gone).unwrap();
+    p.past.renew();
+    assert!(packs.iter().all(|dir| std::fs::read_dir(dir).unwrap().count() > 0));
+
+    assert!(p.past.content(&old).is_err());
+    for name in [&key, &old] {
+        assert!(git_bytes(&p.dir, &["cat-file", "-e", name], b"").is_err());
+    }
+    assert_eq!(p.head(), before);
+    assert_eq!(git(&p.dir, &["show", "main:key.txt"]), "none");
+    ann.commit("ann.txt", "ann", "From Ann");
+    ann.git(&["push", "-q", "origin", "main"]);
+    p.exchange();
+    p.write("more.txt", "more");
+    p.exchange();
+    ann.git(&["pull", "-q"]);
+    assert_eq!(ann.git(&["rev-parse", "main"]), p.head());
+    assert_eq!(ann.git(&["show", "main:more.txt"]), "more");
+    // Whoever does it twice has done it.
+    p.mirror.without(&gone).unwrap();
+}
+
+/// Whoever clones it fills it in.
+#[test]
+fn git_keeps_a_template_when_somebody_has_filled_it_in_here() {
+    let dir = TempDir::new().unwrap();
+    let mut p = Project::new(dir.path().join("m"), Some(&bare(&dir, "remote")));
+    let keys = Keys::new(&[[1; 32]]);
+    let (template, ports) = ("KEY=\nOTHER=your-key-here\n", "KEY=\nPORT=1\n");
+    p.write(".env", template);
+    p.write("web/.env", ports);
+    p.exchange();
+    for plain in ["KEY=hunter2\nOTHER=your-key-here\n", "KEY=hunter2\nOTHER=hunter3\nMORE=\n"] {
+        let sealed = |before: &str| keys.seal(true, plain.as_bytes(), before.as_bytes()).unwrap();
+        let tree = p.edit(&[(".env", Some((Kind::Sealed, &sealed(template)))), ("web/.env", Some((Kind::Sealed, &sealed(ports)))), ("new/.env", Some((Kind::Sealed, &sealed(""))))]);
+        p.land(tree, "Keys");
+        p.exchange();
+        assert_eq!(p.in_git("main").into_iter().map(|(path, file)| (path, String::from_utf8(file.1).unwrap())).collect::<Vec<_>>(), [(".env".to_string(), template.to_string())]);
+    }
+    let tree = p.edit(&[(".env", None)]);
+    p.land(tree, "None");
+    p.exchange();
+    assert!(p.in_git("main").is_empty());
+}
+
+#[test]
+fn git_has_only_what_stands_in_the_open_of_a_sealed_file() {
+    let dir = TempDir::new().unwrap();
+    let remote = bare(&dir, "remote");
+    let mut p = Project::new(dir.path().join("m"), Some(&remote));
+    let keys = Keys::new(&[[1; 32]]);
+    let write = |p: &mut Project, path: &str, plain: &str| {
+        let before = find(&p.store, p.tree(), path).unwrap().map(|file| p.store.blob(file.hash).unwrap()).unwrap_or_default();
+        let sealed = keys.seal(path == ".env", plain.as_bytes(), &before).unwrap();
+        let tree = p.edit(&[(path, Some((Kind::Sealed, &sealed)))]);
+        p.land(tree, "Keys");
+        p.exchange();
+    };
+    let read = |p: &Project| {
+        let file = find(&p.store, p.tree(), ".env").unwrap().unwrap();
+        assert_eq!(file.kind, Kind::Sealed);
+        String::from_utf8(keys.open(&p.store.blob(file.hash).unwrap(), b"").unwrap()).unwrap()
+    };
+    p.write("a.txt", "a");
+    write(&mut p, ".env", "KEY=hunter2\n");
+    write(&mut p, "a.pem", "hunter2");
+    assert_eq!(p.in_git("main").into_keys().collect::<Vec<_>>(), ["a.txt"]);
+    write(&mut p, ".env", "KEY=hunter2\nPORT=1\n# public: PORT=1\n");
+    assert_eq!(p.in_git("main")[".env"].1, b"PORT=1\n# public: PORT=1\n");
+
+    // What somebody changes there is changed here, and nothing else.
+    let ann = Person::clone(&remote, dir.path().join("ann"));
+    ann.commit(".env", "PORT=2\n# public: PORT=2\nVITE_A=1\n", "Another port");
+    ann.git(&["push", "-q"]);
+    p.exchange();
+    assert_eq!(read(&p), "KEY=hunter2\nPORT=2\n# public: PORT=2\nVITE_A=1\n");
+    assert_eq!(p.head(), ann.git(&["rev-parse", "HEAD"]));
+    ann.git(&["rm", "-q", ".env"]);
+    ann.git(&["commit", "-q", "-m", "No env"]);
+    ann.git(&["push", "-q"]);
+    p.exchange();
+    assert_eq!(read(&p), "KEY=hunter2\n");
+    // Nor does a new one replace it.
+    ann.commit(".env", "KEY=mine\nVITE_B=1\n", "An env");
+    ann.git(&["push", "-q"]);
+    p.exchange();
+    assert!(read(&p).starts_with("KEY=hunter2\n"), "{}", read(&p));
+    p.write("b.txt", "b");
+    p.exchange();
+    let all = git(&p.dir, &["log", "--all", "-p", "--format=%B"]);
+    assert!(!all.contains("hunter") && !all.contains("sealed:"), "{all}");
+}
+
+#[test]
+fn what_is_too_large_is_not_brought_in_from_elsewhere() {
+    let dir = TempDir::new().unwrap();
+    let from = dir.path().join("from");
+    std::fs::create_dir(&from).unwrap();
+    git(&from, &["init", "--quiet"]);
+    // It doesn't get smaller when it is packed.
+    let mut dice = 7_u64;
+    let data: Vec<u8> = (0..300_000).map(|_| { dice = dice.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (dice >> 56) as u8 }).collect();
+    std::fs::write(from.join("film"), data).unwrap();
+    git(&from, &["add", "."]);
+    git(&from, &["commit", "--quiet", "-m", "A film"]);
+    let address = format!("file://{}", from.display());
+    let q = Project::new(dir.path().join("q.git"), Some(Path::new(&address)));
+    let commit = q.mirror.exchange().unwrap().unwrap();
+    assert_eq!(q.mirror.incoming(&commit, &q.store).unwrap().objects.blobs.len(), 1);
+    // What comes out of a pack can be much larger than the pack.
+    q.mirror.may_take(200_000);
+    assert!(q.mirror.incoming(&commit, &q.store).unwrap_err().is("no_room"));
 }

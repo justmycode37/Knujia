@@ -3,7 +3,7 @@
 
 use crate::line::{Address, Line};
 use crate::local;
-use knujia_core::{Error, Result, VERSION, err, plug};
+use knujia_core::{Error, Hash, Result, VERSION, err, plug};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -28,6 +28,14 @@ const STAYS: Duration = Duration::from_secs(300);
 const ENDS: u32 = 20;
 /// How long the hub may think about something, on top of what the call wants to wait.
 const THINK: Duration = Duration::from_secs(180);
+/// The header of a call that nobody has asked for. The hub neither wakes up nor stays awake for it.
+pub const QUIET: &str = "knujia-quiet: 1\r\n";
+/// The header of a call that was made while the hub was away. Nobody waits for its answer.
+pub const LATE: &str = "x-knujia-late: 1\r\n";
+/// The hub sleeps, and this is no reason to wake it up. No socket says this.
+const ASLEEP: ErrorKind = ErrorKind::ResourceBusy;
+/// Where the hub stands, no more is free for now. This passes by itself, and nobody can do anything about it.
+const USED_UP: ErrorKind = ErrorKind::QuotaExceeded;
 /// The first pause before we ask again.
 const SHORT: Duration = Duration::from_millis(5);
 /// Longer lines than this are no HTTP.
@@ -47,7 +55,13 @@ pub struct Connection {
     is_checked: AtomicBool,
     /// What the hub said last.
     version: Mutex<String>,
+    /// Which project it is used for, if anybody knows that yet: see [`crate::desk::first`]. The hub refuses whoever means
+    /// another one that had the same name.
+    pub(crate) project: Mutex<Option<Hash>>,
 }
+
+/// Its status, its body, and the version of the hub that it is from.
+type Answer = (u16, Vec<u8>, Option<String>);
 
 /// How long to wait for somebody who wants an answer at once: an agent's program stands still
 /// meanwhile. Tests have more time, because there a busy computer must not look like silence.
@@ -64,13 +78,17 @@ impl Connection {
         }
         Ok(Connection {
             hub: hub.into(), address: Address::of(hub)?, now_at: Mutex::default(), token: token.into(), is_persons: false, idle: Mutex::default(),
-            is_checked: AtomicBool::new(false), version: Mutex::default(),
+            is_checked: AtomicBool::new(false), version: Mutex::default(), project: Mutex::default(),
         })
     }
 
     /// With the token of the person.
     pub fn of_person(hub: &str, token: &str) -> Result<Connection> {
         Ok(Connection { is_persons: true, ..Connection::new(hub, token)? })
+    }
+
+    pub fn hub(&self) -> &str {
+        &self.hub
     }
 
     /// Asks until there is an answer. `wait` is how long the call itself may take to answer.
@@ -103,7 +121,7 @@ impl Connection {
             if error.kind() == ErrorKind::NotConnected && !begins {
                 (begins, until) = (true, Instant::now() + BEGINS);
             }
-            if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::PermissionDenied) || Instant::now() > until {
+            if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::PermissionDenied | ASLEEP | USED_UP) || Instant::now() > until {
                 return Err(self.down(&error));
             }
             if is_local {
@@ -123,13 +141,30 @@ impl Connection {
         self.read(status, answer, version)
     }
 
-    /// Asks for one field of an answer.
+    /// Asks one time, and starts no hub, for somebody who goes on asking anyway.
+    pub fn once(&self, path: &str, headers: &str, body: &[u8], patience: Duration) -> Result<Vec<u8>> {
+        let (status, answer, version) = self.send(path, headers, body, patience).map_err(|e| self.down(&e))?;
+        self.read(status, answer, version)
+    }
+
+    /// Asks for one field of an answer, or for all of it if that has no name.
     pub fn ask<T: DeserializeOwned>(&self, what: &str, body: Value, field: &str) -> Result<T> {
-        let mut answer: Value = serde_json::from_slice(&self.post(what, "", &serde_json::to_vec(&body)?, Duration::ZERO)?)?;
-        Ok(serde_json::from_value(answer.get_mut(field).map(Value::take).unwrap_or_default())?)
+        self.ask_with(what, "", body, field)
+    }
+
+    pub fn ask_with<T: DeserializeOwned>(&self, what: &str, headers: &str, body: Value, field: &str) -> Result<T> {
+        let mut answer: Value = serde_json::from_slice(&self.post(what, headers, &serde_json::to_vec(&body)?, Duration::ZERO)?)?;
+        Ok(serde_json::from_value(if field.is_empty() { answer } else { answer.get_mut(field).map(Value::take).unwrap_or_default() })?)
     }
 
     fn down(&self, error: &io::Error) -> Error {
+        if error.kind() == ASLEEP {
+            return err!("asleep", "The hub at {} sleeps, because nothing happens there.", self.hub).status(503).next("Any command wakes it up.");
+        }
+        if error.kind() == USED_UP {
+            // The same as `front/` says as long as it can.
+            return err!("used_up", "The hub at {} has used what is free this month. It is back within 30 days.", self.hub).status(503).next("Go on in your directory. Everything is saved there, and lands when the hub is back.");
+        }
         let next = if local::is_local(&self.hub) {
             "Try again. Your files are safe, and nothing is done twice."
         } else if !self.address.is_safe {
@@ -137,18 +172,31 @@ impl Connection {
         } else {
             "Ask the person whether this computer is online. What you edit meanwhile is safe, and gets there by itself."
         };
-        err!("hub_down", "The hub at {} does not answer: {error}.", self.hub).status(503).next(next)
+        // What a library says about this is for whoever wrote it.
+        let why = match (error.kind(), error.get_ref().and_then(|inner| inner.downcast_ref::<rustls::Error>())) {
+            (_, Some(rustls::Error::InvalidCertificate(_))) => "what answers there can't prove that it is the hub".into(),
+            (_, Some(_)) => "no safe connection to it comes about".into(),
+            (ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe, _) => "the connection broke off".into(),
+            (ErrorKind::WouldBlock | ErrorKind::TimedOut, _) if error.raw_os_error().is_some() => "it took too long".into(),
+            _ => error.to_string(),
+        };
+        err!("hub_down", "The hub at {} does not answer: {why}.", self.hub).status(503).next(next)
     }
 
     fn read(&self, status: u16, answer: Vec<u8>, version: Option<String>) -> Result<Vec<u8>> {
+        // Anybody can have the port that a tunnel had, and whatever they say isn't an answer.
+        if version.is_none() && !self.address.is_safe && !local::is_local(&self.hub) {
+            return Err(err!("not_a_hub", "Something else than the hub answers at {}.", self.hub).status(502).next("Ask the person to end that program, and to open the tunnel to the hub again. Your files are safe."));
+        }
         *self.version.lock().unwrap_or_else(PoisonError::into_inner) = version.unwrap_or_default();
         if status < 300 {
             return Ok(answer);
         }
-        if status == 401 {
+        let error = Error::from_json(status, serde_json::from_slice(&answer).unwrap_or_default());
+        // A keeper says it about the hub that it has asked, and what to do about that.
+        if status == 401 && error.next.is_empty() {
             return Err(no_access(&self.hub));
         }
-        let error = Error::from_json(status, serde_json::from_slice(&answer).unwrap_or_default());
         let is_misunderstood = ["bad_input", "unknown_command", "not_found", "internal"].iter().any(|code| error.is(code));
         Err(if is_misunderstood { self.explain(error) } else { error })
     }
@@ -162,40 +210,62 @@ impl Connection {
         error.next(format!("Its hub has Knujia {theirs}, and this computer has {VERSION}. Ask the person to install the same on both."))
     }
 
-    fn send(&self, path: &str, headers: &str, body: &[u8], patience: Duration) -> io::Result<(u16, Vec<u8>, Option<String>)> {
+    fn send(&self, path: &str, headers: &str, body: &[u8], patience: Duration) -> io::Result<Answer> {
         if !self.address.is_safe {
             return self.send_to(&self.address, "POST", path, headers, body, patience);
         }
         // What stands in front of it lets people in. The rest goes the short way.
         let is_short = path.starts_with("p/");
-        let to = if is_short { self.place()? } else { self.address.clone() };
+        let to = match is_short.then(|| self.place(headers.contains(QUIET))).transpose()? {
+            None => self.address.clone(),
+            Some(Ok(at)) => at,
+            // It says why it takes nothing. To send it all the same would cost a lot, and hide that.
+            Some(Err(refusal)) => return Ok(refusal),
+        };
         let answer = self.send_to(&to, "POST", path, headers, body, patience).and_then(is_from_hub);
         if is_short {
-            *self.now_at.lock().unwrap_or_else(PoisonError::into_inner) = answer.is_ok().then(|| (to, SystemTime::now()));
+            let mut now_at = self.now_at.lock().unwrap_or_else(PoisonError::into_inner);
+            *now_at = now_at.take().filter(|_| answer.is_ok()).map(|(at, _)| (at, SystemTime::now()));
         }
         answer
     }
 
-    /// Where the hub is now. Its own address says so, and starts it if it sleeps, and only what that says gets the token.
-    fn place(&self) -> io::Result<Address> {
+    /// Where the hub is now, or the answer of what stands in front of it if nobody gets there. Its own address says so,
+    /// and starts it if it sleeps, and only what that says gets the token.
+    fn place(&self, is_quiet: bool) -> io::Result<std::result::Result<Address, Answer>> {
         let mut now_at = self.now_at.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((at, _)) = now_at.as_ref().filter(|(_, since)| since.elapsed().is_ok_and(|since| since < STAYS)) {
-            return Ok(at.clone());
+            return Ok(Ok(at.clone()));
         }
         #[derive(Deserialize)]
         struct About {
             at: Option<String>,
+            #[serde(default)]
+            asleep: bool,
         }
-        let (_, answer, _) = self.send_to(&self.address, "GET", "", "", b"", BEGINS).and_then(is_from_hub)?;
-        let about: About = serde_json::from_slice(&answer).map_err(|_| no_hub())?;
+        let asked = self.send_to(&self.address, "GET", if is_quiet { "?quiet" } else { "" }, "", b"", BEGINS).and_then(is_from_hub)?;
+        if asked.0 >= 300 {
+            return Ok(Err(asked));
+        }
+        let about: About = serde_json::from_slice(&asked.1).map_err(|_| no_hub())?;
+        if about.asleep {
+            return Err(io::Error::new(ASLEEP, "it sleeps"));
+        }
         let at = about.at.map_or(Ok(self.address.clone()), |at| Address::of(&at).ok().filter(|at| at.is_safe).ok_or_else(no_hub))?;
-        Ok(now_at.insert((at, SystemTime::now())).0.clone())
+        Ok(Ok(now_at.insert((at, SystemTime::now())).0.clone()))
     }
 
-    fn send_to(&self, to: &Address, method: &str, path: &str, headers: &str, body: &[u8], patience: Duration) -> io::Result<(u16, Vec<u8>, Option<String>)> {
+    /// The end of a token from a hub elsewhere. It opens nothing, and only says that we may wake that hub up.
+    fn wakes(&self) -> String {
+        self.token.splitn(3, '_').nth(2).map_or_else(String::new, |pass| format!("knujia-wakes: {pass}\r\n"))
+    }
+
+    fn send_to(&self, to: &Address, method: &str, path: &str, headers: &str, body: &[u8], patience: Duration) -> io::Result<Answer> {
         // Whoever asks where the hub is needn't say who they are.
-        let token = if method == "GET" { String::new() } else { format!("authorization: Bearer {}\r\n", self.token) };
-        let head = format!("{method} /api/{path} HTTP/1.1\r\nhost: {}\r\n{token}content-type: application/octet-stream\r\n{headers}content-length: {}\r\n\r\n", to.host(), body.len());
+        let token = if method == "GET" { self.wakes() } else { format!("authorization: Bearer {}\r\n", self.token) };
+        let project = self.project.lock().unwrap_or_else(PoisonError::into_inner).map_or_else(String::new, |first| format!("x-knujia-project: {first}\r\n"));
+        let slash = if path.is_empty() || path.starts_with('?') { "" } else { "/" };
+        let head = format!("{method} /api{slash}{path} HTTP/1.1\r\nhost: {}\r\n{token}{project}content-type: application/octet-stream\r\n{headers}content-length: {}\r\n\r\n", to.host(), body.len());
         let idle = {
             let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
             idle.retain(|(at, since, _)| !at.is_safe || since.elapsed().is_ok_and(|since| since < FRESH));
@@ -224,14 +294,14 @@ impl Connection {
         }
     }
 
-    fn exchange(&self, to: &Address, mut stream: BufReader<Line>, head: &str, body: &[u8], patience: Duration) -> io::Result<(u16, Vec<u8>, Option<String>)> {
+    fn exchange(&self, to: &Address, mut stream: BufReader<Line>, head: &str, body: &[u8], patience: Duration) -> io::Result<Answer> {
         stream.get_ref().socket().set_read_timeout(Some(patience))?;
         stream.get_ref().socket().set_write_timeout(Some(patience))?;
         let out = stream.get_mut();
         // The hub may refuse a body before it has all of it. Then its answer says why.
         let sent = out.write_all(head.as_bytes()).and_then(|()| out.write_all(body)).and_then(|()| out.flush());
         plug::moment();
-        let (status, answer, stays_open, version) = match receive(&mut stream) {
+        let (status, answer, stays_open, version) = match receive(&mut stream, patience) {
             Err(e) => return Err(sent.err().unwrap_or(e)),
             Ok(answer) => answer,
         };
@@ -243,13 +313,32 @@ impl Connection {
     }
 }
 
+/// The hub hasn't answered, for whatever reason, or it waits for what it has lost. For an agent they are all the
+/// same: it goes on.
+pub fn is_away(error: &Error) -> bool {
+    ["hub_down", "asleep", "used_up", "broken", "too_often", "behind"].iter().any(|code| error.is(code))
+}
+
+/// Whether a hub answers, asked once, or at least something that can wake it up.
+pub fn is_there(hub: &str) -> bool {
+    match Connection::new(hub, "") {
+        Ok(link) if link.address.is_safe => link.place(true).map_or_else(|e| e.kind() == ASLEEP, |_| true),
+        _ => local::is_there(hub),
+    }
+}
+
 fn no_hub() -> io::Error {
     io::Error::new(ErrorKind::NotConnected, "something else answers there")
 }
 
 /// What stands in front of a hub elsewhere answers itself as long as the hub isn't there.
-fn is_from_hub(answer: (u16, Vec<u8>, Option<String>)) -> io::Result<(u16, Vec<u8>, Option<String>)> {
-    if answer.2.is_some() { Ok(answer) } else { Err(no_hub()) }
+fn is_from_hub(answer: Answer) -> io::Result<Answer> {
+    match answer {
+        (.., Some(_)) => Ok(answer),
+        // To go on asking would only make it longer.
+        (429, ..) => Err(io::Error::new(ErrorKind::WouldBlock, "too much was asked from this network, and that is over within ten minutes")),
+        _ => Err(no_hub()),
+    }
 }
 
 /// Nobody here has a token that the hub knows. One on this computer lets its person in when it starts.
@@ -259,8 +348,44 @@ pub(crate) fn no_access(hub: &str) -> Error {
     error.next("The person can type knujia login where they have access. It says what to type here.")
 }
 
+/// No true answer is larger. The first one for a new directory names every file there is, which is 140 bytes each,
+/// and has contents with it.
+const ANSWER: u64 = 256 << 20;
+
+/// Whoever sends less than this in a second would be quicker on another day.
+const SLOW: f64 = 32_000.0;
+
+/// Reads until a moment that only contents put off. A read has a limit of its own, but whoever has taken a hub over
+/// can send a little just before it, again and again.
+struct Patient<R> {
+    from: R,
+    until: Instant,
+}
+
+impl<R: BufRead> BufRead for Patient<R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if Instant::now() > self.until {
+            return Err(io::Error::new(ErrorKind::TimedOut, "it took too long"));
+        }
+        self.from.fill_buf()
+    }
+
+    fn consume(&mut self, size: usize) {
+        self.from.consume(size);
+    }
+}
+
+impl<R: BufRead> Read for Patient<R> {
+    fn read(&mut self, to: &mut [u8]) -> io::Result<usize> {
+        let size = self.fill_buf()?.read(to)?;
+        self.consume(size);
+        Ok(size)
+    }
+}
+
 /// Reads an answer: its status, its body, and whether the connection can be used again.
-fn receive(stream: &mut impl BufRead) -> io::Result<(u16, Vec<u8>, bool, Option<String>)> {
+fn receive(from: impl BufRead, patience: Duration) -> io::Result<(u16, Vec<u8>, bool, Option<String>)> {
+    let stream = &mut Patient { from, until: Instant::now() + patience };
     let bad = || io::Error::new(ErrorKind::InvalidData, "that is no hub");
     let status = line(stream)?.split(' ').nth(1).and_then(|s| s.parse().ok()).ok_or_else(bad)?;
     let (mut length, mut chunked, mut stays_open, mut version) = (None, false, true, None);
@@ -276,13 +401,26 @@ fn receive(stream: &mut impl BufRead) -> io::Result<(u16, Vec<u8>, bool, Option<
             "transfer-encoding" => chunked = value.eq_ignore_ascii_case("chunked"),
             "connection" => stays_open = !value.eq_ignore_ascii_case("close"),
             "x-knujia-version" => version = Some(value.into()),
+            // Then nothing of ours can answer there any more, and Vercel does.
+            "x-vercel-error" if value == "DEPLOYMENT_PAUSED" => return Err(io::Error::new(USED_UP, "it is paused")),
             _ => {}
         }
     }
     let mut body = vec![];
-    let mut take = |stream: &mut dyn BufRead, size: u64| match stream.take(size).read_to_end(&mut body)? as u64 {
-        read if read < size => Err(io::Error::from(ErrorKind::UnexpectedEof)),
-        _ => Ok(()),
+    let mut take = |stream: &mut Patient<_>, mut size: u64| {
+        // Whoever has taken a hub over may never come to an end.
+        if size > ANSWER - body.len() as u64 {
+            return Err(bad());
+        }
+        while size > 0 {
+            let read = stream.by_ref().take(size.min(64 << 10)).read_to_end(&mut body)?;
+            if read == 0 {
+                return Err(io::Error::from(ErrorKind::UnexpectedEof));
+            }
+            size -= read as u64;
+            stream.until += Duration::from_secs_f64(read as f64 / SLOW);
+        }
+        Ok(())
     };
     if chunked {
         // Our hub doesn't do this, but what stands between us and it may.
@@ -328,7 +466,7 @@ mod tests {
     use super::*;
 
     fn got(text: &str) -> io::Result<(u16, Vec<u8>, bool)> {
-        receive(&mut text.as_bytes()).map(|(s, b, o, _)| (s, b, o))
+        receive(text.as_bytes(), THINK).map(|(s, b, o, _)| (s, b, o))
     }
 
     #[test]
@@ -346,6 +484,22 @@ mod tests {
         let long = format!("HTTP/1.1 200 OK\r\nx: {}\r\n\r\n", "y".repeat(100_000));
         for text in ["SSH-2.0-OpenSSH\r\n", "HTTP/1.1 200 OK\r\n\r\n", "HTTP/1.1 200 OK\r\ncontent-length: -1\r\n\r\n", "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\nxyz\r\n", &long] {
             assert!(got(text).is_err(), "{}", &text[..40.min(text.len())]);
+        }
+        // One without an end is given up before any of it is read, all at once or piece by piece.
+        let most = format!("{ANSWER:x}\r\n");
+        for end in ["content-length: 99999999999\r\n\r\n".into(), format!("transfer-encoding: chunked\r\n\r\n1\r\nx\r\n{most}x")] {
+            assert_eq!(got(&format!("HTTP/1.1 200 OK\r\n{end}")).unwrap_err().kind(), ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    fn an_answer_without_an_end_is_given_up() {
+        for (begin, more) in [("", "a: b\r\n"), ("transfer-encoding: chunked\r\n\r\n0\r\n", "a: b\r\n"), ("transfer-encoding: chunked\r\n\r\n", "1\r\nx\r\n")] {
+            let text = format!("HTTP/1.1 200 OK\r\n{begin}{}", more.repeat(200_000));
+            // However much still comes, its time is over.
+            assert_eq!(receive(text.as_bytes(), Duration::ZERO).unwrap_err().kind(), ErrorKind::TimedOut, "{begin}");
+            let all_read = receive(text.as_bytes(), THINK).unwrap_err();
+            assert_eq!(all_read.kind(), ErrorKind::UnexpectedEof, "{begin}");
         }
     }
 
@@ -367,7 +521,7 @@ mod tests {
             drop(first);
             let (mut next, _) = hub.accept().unwrap();
             heard(&next);
-            next.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nhi").unwrap();
+            next.write_all(b"HTTP/1.1 200 OK\r\nx-knujia-version: 1\r\ncontent-length: 2\r\n\r\nhi").unwrap();
         });
         assert_eq!(link.post("p/x/start", "", b"", Duration::from_secs(50)).unwrap(), b"hi");
         ends.join().unwrap();

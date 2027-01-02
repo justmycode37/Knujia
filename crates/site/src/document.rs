@@ -6,35 +6,37 @@
 use knujia_hub::view::about::{Document, is_document, picture};
 use maud::{Html, html};
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
-use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd};
-use std::collections::{HashMap, HashSet};
+use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd, TextMergeWithOffset};
+use std::collections::HashMap;
 
 /// Nobody writes deeper lists, and a browser gives up at some depth.
 const DEEP: usize = 24;
 /// A few lines can make a table without an end. No page is that long.
 const LONG: usize = 4 << 20;
 
-/// Draws a document of the project whose pages are below `base`. If it has no headline, `title` is it.
+/// Draws a document of the project whose pages are below `base`. If it has no headline, `title` is it, unless
+/// that is empty.
 pub fn draw(base: &str, title: &str, Document { path, text }: &Document) -> Html {
     let mut page = Drawing { base, path, ..Drawing::default() };
     page.read(text);
-    html! { @if !page.title { h1 { (title) } } (Html::from_already_escaped(page.out)) }
+    html! { @if !page.title && !title.is_empty() { h1 { (title) } } (Html::from_already_escaped(page.out)) }
 }
 
 /// A message, where a line is a line, and nothing is a headline. Whatever stands in `said`, such as
-/// "@ben", is shown as what stands beside it the first time, but not in code.
+/// "@ben" or "land.rs:12", is shown as what stands beside it, but only one of the same words: the number says which, from
+/// 0 on. In code nobody is addressed.
 ///
 /// Agents read the text itself, so it must not tell them anything that no person sees. Markdown has many
 /// ways to leave something out. If one letter or digit isn't drawn, or in another order, the whole message
 /// stands there as it was written.
-pub fn words(base: &str, text: &str, said: &[(String, Html)]) -> Html {
+pub fn words(base: &str, text: &str, said: &[(String, usize, Html)]) -> Html {
     let new = || Drawing { base, said: Some(said), ..Drawing::default() };
     let mut page = new();
     page.read(text);
     if !letters(&page.seen).eq(letters(text)) {
         page = new();
         page.begin("<p class=\"written\">", "</p>");
-        page.words(text);
+        page.words(text, false);
         page.end();
     }
     Html::from_already_escaped(page.out)
@@ -72,10 +74,10 @@ struct Drawing<'a> {
     alt: Option<Alt>,
     /// HTML that isn't over yet, or something that nobody reads.
     raw: Option<String>,
-    /// This is a message, and that is who can be addressed in it.
-    said: Option<&'a [(String, Html)]>,
-    /// Who has had their face in it already. A thousand times the same one is a page of megabytes.
-    faced: HashSet<usize>,
+    /// This is a message, and these are the words in it that mean somebody or something.
+    said: Option<&'a [(String, usize, Html)]>,
+    /// How often each was there already. A thousand times the same face is a page of megabytes.
+    times: HashMap<String, usize>,
     /// All the words of a message that a person sees.
     seen: String,
     /// Where a link in a message leads. One wouldn't see it.
@@ -95,7 +97,8 @@ struct Drawing<'a> {
 impl Drawing<'_> {
     fn read(&mut self, text: &str) {
         let options = if self.said.is_some() { OPTIONS } else { OPTIONS | Options::ENABLE_GFM | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS };
-        for (event, span) in Parser::new_ext(text, options).into_offset_iter() {
+        // Otherwise wait_s comes in pieces.
+        for (event, span) in TextMergeWithOffset::new(Parser::new_ext(text, options).into_offset_iter()) {
             if self.out.len() > LONG {
                 break;
             }
@@ -141,7 +144,7 @@ impl Drawing<'_> {
             Event::Html(text) | Event::InlineHtml(text) if self.said.is_some() => {
                 for (i, line) in text.split('\n').enumerate() {
                     self.out.push_str(if i > 0 { "<br>" } else { "" });
-                    self.words(line);
+                    self.words(line, false);
                 }
             }
             Event::End(TagEnd::Link) if self.leads.is_some() => {
@@ -153,10 +156,10 @@ impl Drawing<'_> {
             Event::End(TagEnd::Heading(_)) => self.end_heading(),
             Event::End(_) => self.end(),
             Event::Text(text) if self.open.last().is_some_and(|open| open.close == "</code></pre>") => self.plain(&text),
-            Event::Text(text) => self.words(&text),
+            Event::Text(text) => self.words(&text, false),
             Event::Code(text) => {
                 self.begin("<code>", "</code>");
-                self.plain(&text);
+                self.words(&text, true);
                 self.end();
             }
             Event::SoftBreak if self.said.is_some() => self.out.push_str("<br>"),
@@ -203,7 +206,7 @@ impl Drawing<'_> {
             Tag::HtmlBlock | Tag::MetadataBlock(_) => self.raw = Some(String::new()),
             Tag::List(Some(first)) => self.begin(&format!("<ol start=\"{first}\">"), "</ol>"),
             Tag::List(None) => self.begin("<ul>", "</ul>"),
-            Tag::Item => match written.split(['.', ')']).next().and_then(|n| n.trim().parse::<u32>().ok()).filter(|_| self.said.is_some() && self.open.len() < DEEP) {
+            Tag::Item => match number(written).filter(|_| self.said.is_some() && self.open.len() < DEEP) {
                 Some(n) => {
                     self.begin(&format!("<li value=\"{n}\">"), "</li>");
                     self.seen.push_str(&n.to_string());
@@ -278,20 +281,27 @@ impl Drawing<'_> {
         }
     }
 
-    fn words(&mut self, text: &str) {
-        let mut from = 0;
-        for (at, _) in text.match_indices('@') {
-            let is_word = |c: char| c.is_alphanumeric() || c == '-' || c == '_';
-            let ends = |written: &str| text[at..].strip_prefix(written).is_some_and(|rest| !rest.starts_with(is_word));
-            let is_alone = !text[..at].ends_with(is_word);
-            if let Some((who, (written, shown))) = self.said.unwrap_or_default().iter().enumerate().find(|(_, (written, _))| is_alone && ends(written)) {
-                self.plain(&text[from..at]);
-                self.seen.push_str(written);
-                let shown = if self.faced.insert(who) { shown.clone() } else { html! { b { (written) } } };
-                self.out.push_str(&shown.into_string());
-                self.wrote = self.out.len();
-                from = at + written.len();
+    fn words(&mut self, text: &str, is_code: bool) {
+        // A link in a link leads nowhere.
+        let said = self.said.filter(|_| self.open.iter().all(|open| open.close != "</a>")).unwrap_or_default();
+        let is_word = |c: char| c.is_alphanumeric() || c == '-' || c == '_';
+        let (mut from, mut before) = (0, ' ');
+        for (at, c) in text.char_indices().filter(|_| !said.is_empty()) {
+            if at >= from && !is_word(before) && !"@/.".contains(before) {
+                let means = |written: &str| !(is_code && c == '@') && text[at..].strip_prefix(written).is_some_and(|rest| !rest.starts_with(is_word));
+                if let Some((written, ..)) = said.iter().filter(|(written, ..)| means(written)).max_by_key(|(written, ..)| written.len()) {
+                    self.plain(&text[from..at]);
+                    self.seen.push_str(written);
+                    let times = self.times.entry(written.clone()).or_default();
+                    let this = said.iter().find(|(same, which, _)| same == written && which == times).map(|(.., shown)| shown.clone());
+                    *times += 1;
+                    let shown = this.unwrap_or_else(|| if c == '@' { html! { b { (written) } } } else { html! { (written) } });
+                    self.out.push_str(&shown.into_string());
+                    self.wrote = self.out.len();
+                    from = at + written.len();
+                }
             }
+            before = c;
         }
         self.plain(&text[from..]);
     }
@@ -300,8 +310,12 @@ impl Drawing<'_> {
         self.heading.push_str(text);
         if self.said.is_some() {
             self.seen.push_str(text);
+            // Letters of Unicode that agents read and no font draws.
+            let drawn: String = text.chars().map(|c| if ('\u{e0020}'..='\u{e007e}').contains(&c) { char::from(c as u8) } else { c }).collect();
+            self.out.push_str(&html! { (drawn) }.into_string());
+        } else {
+            self.out.push_str(&html! { (text) }.into_string());
         }
-        self.out.push_str(&html! { (text) }.into_string());
         if !text.trim().is_empty() {
             self.wrote = self.out.len();
         }
@@ -328,7 +342,7 @@ impl Drawing<'_> {
     }
 
     fn picture(&mut self, address: &str, dark: Option<&str>, alt: &str, (width, height): (Option<u32>, Option<u32>)) {
-        let own = |address: &str| self.own(address).filter(|path| picture(path).is_some()).map(|path| format!("{}/about/{}", self.base, encoded(&path)));
+        let own = |address: &str| self.own(address).filter(|path| picture(path).is_some()).map(|path| format!("{}/about/{}?top", self.base, encoded(&path)));
         let Some(src) = own(address) else { return };
         let dark = dark.and_then(own);
         // It keeps its shape, so of two sizes one is enough.
@@ -346,7 +360,7 @@ impl Drawing<'_> {
             return Some(address.into());
         }
         let name = address.split_once('#').map(|(_, name)| format!("#to-{}", slug(name))).unwrap_or_default();
-        self.own(address).filter(|path| is_document(path)).map(|path| format!("{}/about/{}{name}", self.base, encoded(&path)))
+        self.own(address).filter(|path| is_document(path)).map(|path| format!("{}/about/{}?top{name}", self.base, encoded(&path)))
     }
 
     /// The path of something in this project, seen from where the text lies.
@@ -377,7 +391,7 @@ impl Drawing<'_> {
             let words = text[..tag].replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&");
             if !words.trim().is_empty() {
                 self.line(depth);
-                self.words(&words);
+                self.words(&words, false);
             }
             text = &text[tag..];
             if let Some(comment) = text.strip_prefix("<!--") {
@@ -389,7 +403,7 @@ impl Drawing<'_> {
             }
             if !text[1..].starts_with(|c: char| c.is_ascii_alphabetic() || "/!?".contains(c)) {
                 self.line(depth);
-                self.words("<");
+                self.plain("<");
                 text = &text[1..];
                 continue;
             }
@@ -476,6 +490,12 @@ impl Tagged {
     fn size(&self, side: &str) -> Option<u32> {
         self.get(side).trim_end_matches("px").parse().ok().filter(|size| (1..=2000).contains(size))
     }
+}
+
+/// The number that an item of a list begins with. Only its beginning is read, because everything below it follows.
+fn number(item: &str) -> Option<u32> {
+    let item = item.trim_start();
+    item[..item.bytes().take_while(u8::is_ascii_digit).count()].parse().ok()
 }
 
 /// What GitHub makes of a heading, so that links to it work here too.

@@ -34,17 +34,20 @@ fn whoever_looks_finds_only_what_they_may_see() {
     people.write(|db| ["ben", "eve", "ida"].iter().try_for_each(|name| add_person(db, name))).unwrap();
     [("ben", "site"), ("ben", "diary"), ("eve", "site"), ("eve", "loom")].iter().for_each(|(owner, name)| with(&world, owner, name));
     let place = |address: &str| people.find(address, address.split('/').next()).unwrap();
-    let names = |by| people.explore(by).unwrap().iter().map(|p| format!("{} {} {}", p.place.address(), p.hearts, p.is_liked)).collect::<Vec<_>>();
+    let names = |by| people.explore(by, "").unwrap().iter().map(|p| format!("{} {} {}", p.place.address(), p.hearts, p.is_liked)).collect::<Vec<_>>();
     assert_eq!(names(Some("ben")), [""; 0], "one's own private projects are no news to anybody");
     // Of ben's site everybody sees the last change, of eve's all of them.
-    people.set_public(&place("ben/site"), Some(ChangeId(4))).unwrap();
+    people.set_public(&place("ben/site"), Some(ChangeId(3))).unwrap();
     people.set_public(&place("eve/site"), Some(ChangeId(1))).unwrap();
     ["ben/site", "eve/site"].iter().for_each(|address| world.hub.enter(&place(address)).unwrap().count(&|| false).unwrap());
     people.like(&place("ben/site"), "ida", true).unwrap();
     people.like(&place("ben/site"), "ida", true).unwrap();
     people.like(&place("ben/diary"), "ben", true).unwrap();
     assert_eq!(names(Some("ida")), ["ben/site 1 true", "eve/site 0 false"]);
-    assert_eq!(people.explore(None).unwrap()[0].says, "The site of ben");
+    assert_eq!(people.explore(None, "").unwrap()[0].says, "The site of ben");
+    for (search, n) in [("SITE of", 1), ("@ben", 1), ("ben/si", 1), ("  ", 1), ("site nothing", 0), ("%", 0), ("\"'\0", 0), (&"a ".repeat(1000), 0)] {
+        assert_eq!(people.explore(None, search).unwrap().iter().filter(|p| p.says == "The site of ben").count(), n, "{search}");
+    }
     // Two hearts from long ago are less than a new one.
     people.write(|db| Ok(db.execute("INSERT INTO hearts SELECT p.id, people.name, 0 FROM people, projects p WHERE p.owner = 'eve' AND p.name = 'site' AND people.name IN ('ben', 'eve', 'ida')", ())?)).unwrap();
     assert_eq!(names(None), ["ben/site 1 false", "eve/site 3 false"]);

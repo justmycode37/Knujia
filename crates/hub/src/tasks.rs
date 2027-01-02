@@ -4,7 +4,7 @@ use crate::hub::{Caller, Ctx};
 use crate::project::{Tx, View};
 use crate::rows::*;
 use crate::show::change_line;
-use crate::{Topic, chat, landing, names, near, taken, talk, work};
+use crate::{Topic, called, chat, landing, names, near, taken, talk, work};
 use knujia_core::commands::{NewTask, Task as Args, TaskWord};
 use knujia_core::ids::*;
 use knujia_core::reply::{Reply, short, some};
@@ -15,7 +15,7 @@ pub fn task(ctx: &Ctx, a: &Args) -> Result<Reply> {
     let reply = ctx.commit(|tx| {
         let id = match a.task {
             Some(id) => id,
-            None if a.state.is_none() => return add_new(tx, ctx.who, a),
+            None if a.state.is_none() => return add_new(tx, ctx.who, a, ctx.late),
             // Whoever only says what state wants means the one they are on.
             None => work::current(tx, &ctx.who.name)?.and_then(|w| w.task).ok_or_else(|| err!("bad_input", "You are on no task, so say which one: task <id>."))?,
         };
@@ -30,7 +30,7 @@ pub fn task(ctx: &Ctx, a: &Args) -> Result<Reply> {
 
 // --- Adding ---
 
-fn add_new(tx: &Tx, who: &Caller, a: &Args) -> Result<Reply> {
+fn add_new(tx: &Tx, who: &Caller, a: &Args, late: bool) -> Result<Reply> {
     let Some(title) = a.title.clone() else {
         if a.tasks.is_empty() {
             return Err(err!("bad_input", "Give it a title, or say which one to change: task <id>."));
@@ -58,6 +58,11 @@ fn add_new(tx: &Tx, who: &Caller, a: &Args) -> Result<Reply> {
         let (mut w, _) = work::claim(tx, who, &task)?;
         waits = work::go_to(tx, &mut w)?;
         started = true;
+        if late {
+            // The directory it comes from can't hear that, and what it still brings for what is over is for this.
+            let from = "SELECT work FROM desks WHERE agent = ?2 ORDER BY at DESC LIMIT 1";
+            tx.run(&format!("UPDATE workspaces SET went_to = ?1 WHERE id = ({from}) AND state IN ('landed', 'closed')"), (w.id, &who.name))?;
+        }
     }
     Ok(reply! {
         "task": line(tx, &tx.task(task.id)?, was_there)?,
@@ -95,6 +100,17 @@ pub fn begin(tx: &Tx, who: &Caller, words: &str) -> Result<Task> {
     let task = tx.task(insert(tx, who, &NewTask { spec: Some(spec.into()), ..titled(&title) })?)?;
     tx.run("UPDATE tasks SET priority = 0 WHERE id = ?1", (task.id,))?;
     Ok(task)
+}
+
+/// No name of anybody has a space in it.
+const FROM_ELSEWHERE: &str = "from GitHub";
+
+/// What somebody wrote where the project came from. Anybody can write there, so no agent begins it by itself: somebody
+/// here names it, or says that it comes first.
+pub fn add_from_elsewhere(tx: &Tx, who: &Caller, title: &str, spec: &str) -> Result<TaskId> {
+    let id = insert(tx, who, &NewTask { spec: Some(spec.into()), ..titled(title) })?;
+    tx.run("UPDATE tasks SET made_by = ?2 WHERE id = ?1", (id, FROM_ELSEWHERE))?;
+    Ok(id)
 }
 
 fn title_of(words: &str) -> String {
@@ -388,14 +404,14 @@ const CHOICE: usize = 30;
 pub fn pick(view: &View, who: &Caller, below: Option<TaskId>) -> Result<Option<Task>> {
     let ready: Vec<TaskId> = view.column(
         &format!("SELECT tasks.id FROM tasks
-         WHERE tasks.state = 'open'
+         WHERE tasks.state = 'open' AND (tasks.made_by <> ?3 OR tasks.priority > 1 OR ?2 IS NOT NULL)
            AND NOT EXISTS (SELECT 1 FROM task_needs n JOIN tasks t ON t.id = n.needs WHERE n.task = tasks.id AND t.{TO_DO})
            AND NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.task = tasks.id AND w.agent = ?1 AND w.state = 'closed' AND w.updated >= tasks.updated
              AND w.updated >= coalesce((SELECT max(t.updated) FROM task_needs n JOIN tasks t ON t.id = n.needs WHERE n.task = tasks.id), 0))
            AND (?2 IS NULL OR tasks.id IN (
              WITH RECURSIVE below(id) AS (SELECT needs FROM task_needs WHERE task = ?2 UNION SELECT n.needs FROM task_needs n JOIN below ON n.task = below.id) SELECT id FROM below))
          ORDER BY tasks.priority DESC, tasks.id"),
-        (&who.name, below),
+        (&who.name, below, FROM_ELSEWHERE),
     )?;
     let mut best = vec![];
     for id in ready {
@@ -432,14 +448,20 @@ pub fn more_may_come(view: &View, who: &Caller) -> Result<bool> {
 
 // --- Telling ---
 
+/// What nobody is on, the most urgent first.
+pub fn untaken(view: &View) -> Result<Vec<Task>> {
+    view.all("WHERE state = 'open' ORDER BY priority DESC, id LIMIT 100", ())
+}
+
 /// A task in one line.
 pub fn line(view: &View, task: &Task, was_there: &str) -> Result<String> {
     let state = match task.state {
         TaskState::Open => match unmet(view, task.id)? {
+            waits_for if waits_for.is_empty() && task.made_by == FROM_ELSEWHERE && task.priority < 2 => format!("{FROM_ELSEWHERE}, only if your person wants it"),
             waits_for if waits_for.is_empty() => "ready".into(),
             waits_for => format!("waits for {}", some(waits_for.iter().map(|t| t.id), 5)),
         },
-        TaskState::Taken => format!("{} is on it", task.agent.as_deref().unwrap_or("somebody")),
+        TaskState::Taken => format!("{} is on it", task.agent.as_ref().map_or_else(|| Ok("somebody".into()), |agent| called::by(view, agent))?),
         state => state.to_string(),
     };
     Ok(format!("{} {} ({state}{})", task.id, task.title, was_there))
@@ -453,7 +475,7 @@ pub fn describe(view: &View, task: &Task, reader: &str) -> Result<Reply> {
         "spec": &task.spec,
         "result": &task.result,
         // Of many, what they did is enough. Why is in each.
-        "builds_on": builds_on.iter().map(|c| if builds_on.len() > 3 { change_line(c) } else { format!("{}. {}", change_line(c), short(&c.why, 300)) }).collect::<Vec<_>>(),
+        "builds_on": builds_on.iter().map(|c| Ok(if builds_on.len() > 3 { change_line(view, c)? } else { format!("{}. {}", change_line(view, c)?, short(&c.why, 300)) })).collect::<Result<Vec<_>>>()?,
         "messages": chat::about_task(view, task.id, reader)?,
     })
 }

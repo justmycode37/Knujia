@@ -301,8 +301,10 @@ fn a_task_that_is_given_back_leaves_its_steps_in_line_and_the_next_one_goes_on_f
     assert!(news.contains("S3 \"c.txt\" didn't land") && news.contains("Three is a word."), "{news}");
     assert_eq!((&*ben.read("more.txt"), world.column(TASK)), ("missing too\n", vec!["taken ben".into()]));
     ben.land("The rest");
-    cal.ok("start", json!({}));
-    cal.ok("review", json!({ "verdict": "approve", "text": "Good." }));
+    // Cal has written a part of it.
+    let mut dan = world.agent("dan");
+    dan.ok("start", json!({}));
+    dan.ok("review", json!({ "verdict": "approve", "text": "Good." }));
     world.settled();
     assert_eq!(world.trunk().into_keys().collect::<Vec<_>>(), ["a.txt", "b.txt", "c.txt", "fix.txt", "more.txt"]);
     assert_eq!(world.column(TASK), ["done ben"]);

@@ -1,5 +1,6 @@
 //! What people see of a project, without HTML.
 
+use super::storm::{Dice, storms};
 use super::world::World;
 use knujia_core::ids::*;
 use knujia_core::time::{Millis, now, worked};
@@ -56,8 +57,12 @@ fn what_landed_for_one_task_is_one_thing() {
     let task: i64 = task["task"].as_str().unwrap().split(' ').next().unwrap().trim_start_matches('T').parse().unwrap();
     let [a, b, c, d] = ["It finds words", "Tidier", "It finds names", "Faster"].map(|says| made(&world, says, "", json!({}), now()));
     sql(&world, &format!("UPDATE changes SET task = {task} WHERE id IN ({}, {})", a.0, c.0));
-    let done = || world.project.today(0).unwrap().done.into_iter().map(|d| (d.title, d.all, d.changes.iter().map(|c| c.id).collect::<Vec<_>>())).collect::<Vec<_>>();
+    let done = || world.project.today(0).unwrap().done.into_iter().map(|d| (d.title, d.sum.changes, d.changes.iter().map(|c| c.id).collect::<Vec<_>>())).collect::<Vec<_>>();
     assert_eq!(done(), [("Faster".into(), 1, vec![d]), ("Search finds everything".into(), 2, vec![c, a]), ("Tidier".into(), 1, vec![b])]);
+    // Its lines are those of all its changes, whether they have been counted yet or not.
+    sql(&world, &format!("UPDATE changes SET added = 10 * id, removed = NULL WHERE task = {task}"));
+    let sum = world.project.today(0).unwrap().done[1].sum;
+    assert_eq!((sum.added, sum.removed), (10 * (a.0 + c.0), 0));
     // A title that was cut has its end in the text.
     sql(&world, &format!("UPDATE tasks SET title = 'Search finds every…', spec = 'Search finds everything, also names' || char(10) || 'More.' WHERE id = {task}"));
     assert_eq!(done()[1].0, "Search finds everything, also names");
@@ -247,6 +252,7 @@ fn what_landed_lately_stands_in_hours_or_in_days_if_there_is_little() {
     assert_eq!((pace.each, pace.columns.len(), pace.count()), (HOUR, 24, 10));
     assert_eq!((pace.columns[23].len(), pace.columns[13].len(), pace.columns[12].len()), (8, 1, 1));
     assert_eq!((pace.begins.rem_euclid(24 * HOUR), pace.columns[23][0].title.as_str()), (11 * HOUR, "Faster"));
+    assert!(pace.columns[23].iter().all(|square| square.at == noon));
 }
 
 #[test]
@@ -300,12 +306,66 @@ fn what_is_for_people_stands_open_in_the_chat_and_the_rest_is_folded() {
     assert_eq!((among[0].names[0].0.as_str(), among[0].names[0].1.name.as_str(), &among[0].waits_for), ("opus-talk", "opus-talk", &vec![]));
     assert!(asked[0].is_for_me && !among[0].is_for_me && asked[0].waits_for == ["pat"], "{asked:?}");
     assert_eq!(answered[0].answers.as_ref().map(|(_, who, text)| (who.as_str(), text.as_str())), Some(("ann", "@pat Red or blue?")));
-    // What stands right above isn't quoted.
+    // Where it stands says what it answers, unless that is only one of several.
+    assert_eq!(answered[0].below, Some((1, "ann".into())));
     assert!(matches!(&first.parts[4], Part::Open(lines) if lines[0].answers.is_none()));
     assert!(answered[0].by.n.is_none() && asked[0].by.n.is_some() && asked[0].by.owner.is_none());
     // Whoever has looked has read it.
     let Part::Open(asked) = &talk("ann").parts[1] else { panic!() };
     assert!(asked[0].waits_for.is_empty() && !asked[0].is_for_me);
+}
+
+#[test]
+fn an_answer_stands_below_what_it_answers_and_the_newest_is_the_last() {
+    let world = World::new();
+    let [mut ann, mut pat] = [world.person("ann"), world.person("pat")];
+    let mut say = |who: usize, to: &str, text: &str| [&mut ann, &mut pat][who].ok("say", json!({ "to": to, "text": text }));
+    for (who, to, text) in [(0, "", "Tea?"), (1, "", "It rains."), (1, "M1", "Yes."), (0, "M2", "Much."), (0, "M3", "Green?"), (1, "M1", "Or coffee.")] {
+        say(who, to, text);
+    }
+    let drawn = || -> Vec<String> {
+        let parts = world.project.talk("pat", None).unwrap().parts;
+        parts.iter().flat_map(|part| match part { Part::Open(lines) | Part::Between(lines) => lines }).map(|l| {
+            assert!(l.answers.is_none(), "where it stands says it: {l:?}");
+            format!("{}{}", "> ".repeat(l.below.as_ref().map_or(0, |(deep, _)| *deep)), l.text)
+        }).collect()
+    };
+    assert_eq!(drawn(), ["It rains.", "> Much.", "Tea?", "> Yes.", "> > Green?", "> Or coffee."]);
+    say(0, "M4", "Still.");
+    assert_eq!(drawn(), ["Tea?", "> Yes.", "> > Green?", "> Or coffee.", "It rains.", "> Much.", "> > Still."]);
+}
+
+#[test]
+fn whatever_answers_what_nothing_of_the_chat_is_lost() {
+    for seed in storms() {
+        let world = World::new();
+        let mut all = [world.agent("ann"), world.agent("ben"), world.person("pat"), world.person("kim")];
+        all[0].save();
+        all[1].save();
+        let mut dice = Dice(seed);
+        let many = 30 + dice.roll(90) as i64;
+        for id in 1..=many {
+            let who = dice.roll(4);
+            let to = if id > 1 && dice.roll(3) > 0 { id - 1 - (dice.roll(id as usize - 1) as i64).min(dice.roll(40) as i64) } else { 0 };
+            let args = if to > 0 { json!({ "to": format!("M{to}"), "text": format!("Word {id}") }) } else { json!({ "text": format!("@{} word {id}", ["ben", "ann", "kim", "pat"][who]) }) };
+            // Whatever the hub refuses isn't there, and the rest is.
+            _ = all[who].call("say", args);
+        }
+        let talk = world.project.talk("pat", None).unwrap();
+        let lines: Vec<&Line> = talk.parts.iter().flat_map(|part| match part { Part::Open(lines) | Part::Between(lines) => lines }).collect();
+        let mut ids: Vec<i64> = lines.iter().map(|l| l.id.0).collect();
+        let newest = world.project.read(|view| view.value::<i64>("SELECT max(id) FROM messages", ())).unwrap().unwrap();
+        assert_eq!(ids.last(), Some(&newest), "seed {seed}: the newest is the last");
+        for (n, line) in lines.iter().enumerate() {
+            let Some((deep, who)) = &line.below else { continue };
+            // Going up, the first that is less deep is what it answers, up to where nothing is moved in any more.
+            let above = lines[..n].iter().rev().find(|l| l.below.as_ref().map_or(0, |(deep, _)| *deep) < *deep).unwrap();
+            assert!((1..=4).contains(deep) && (*deep == 4 || above.by.name == *who), "seed {seed}: {line:?} below {above:?}");
+        }
+        ids.sort_unstable();
+        assert_eq!(ids, (newest - ids.len() as i64 + 1..=newest).collect::<Vec<_>>(), "seed {seed}: each is there once");
+        assert_eq!(ids.len() as i64, newest.min(100), "seed {seed}");
+    }
 }
 
 #[test]
@@ -366,8 +426,29 @@ fn a_team_is_its_people_each_with_their_agents_and_what_they_made() {
     let members = world.project.members().unwrap();
     let drawn: Vec<_> = members.iter().map(|m| (m.person.as_ref().unwrap().name.as_str(), m.sum.changes, m.sum.added, m.agents.iter().map(|a| (a.face.name.as_str(), a.does.as_str(), a.changes)).collect::<Vec<_>>())).collect();
     // Whoever is at work stands before whoever has made more.
-    assert_eq!(drawn, [("mia", 3, 5, vec![("cam", "", 1)]), ("pat", 2, 12, vec![("bob", "Tidy up", 0), ("ann", "", 1)])]);
+    assert_eq!(drawn, [("mia", 3, 5, vec![("cam", "", 1)]), ("pat", 2, 12, vec![("bob", "Tidy up", 0), ("ann", "", 1)]), ("owner", 0, 0, vec![])]);
     assert!(members.iter().all(|m| m.person.as_ref().unwrap().n.is_none()));
+    assert_eq!(members[1].days, [(1, 2)], "ann's and gone's are pat's");
+}
+
+#[test]
+fn a_team_learns_how_long_its_work_waits_once_there_is_enough_of_it() {
+    let world = World::new();
+    world.agent("ann").ok("start", json!({ "what": "Something" }));
+    for n in 1..=12_i64 {
+        let id = made(&world, "Something", "", json!({}), now() - if n == 12 { 40 * 24 * 3_600_000 } else { 0 });
+        // The last but one only takes the first one back, and the last one is an old one.
+        let undoes = if n == 11 { "(SELECT min(id) FROM changes WHERE submission IS NOT NULL)" } else { "NULL" };
+        sql(&world, &format!("INSERT INTO submissions (id, workspace, agent, model, undoes, handed, base, base_tree, tree, summary, why, ruled_out, proof, more, state, detail, change, at, updated) SELECT {n}, (SELECT min(id) FROM workspaces), 'ann', '', {undoes}, tree, 1, tree, tree, '', '', '', '[]', 0, 'landed', '{{}}', id, at - {n} * 60000, at FROM changes WHERE id = {}", id.0));
+        sql(&world, &format!("UPDATE changes SET submission = {n} WHERE id = {}", id.0));
+        if n == 9 {
+            assert_eq!(world.project.flow().unwrap(), None);
+        }
+    }
+    for (who, n) in [("ann", 1), ("bob", 2), ("cam", 2)] {
+        sql(&world, &format!("INSERT INTO reviews VALUES ({n}, '{who}', '', 'approve', '', '[]', 1)"));
+    }
+    assert_eq!(world.project.flow().unwrap(), Some(Flow { landed: 10, waited: 6 * 60_000, reviewed: 1, taken_back: 1 }));
 }
 
 #[test]
@@ -395,4 +476,21 @@ fn a_hundred_messages_full_of_names_are_there_at_once() {
     let started = std::time::Instant::now();
     assert_eq!(world.project.talk("pat", None).unwrap().parts.len(), 1);
     assert!(started.elapsed().as_secs_f32() < 2.0, "{:?}", started.elapsed());
+}
+
+#[test]
+fn a_fold_reads_only_its_own_messages_even_beyond_a_hundred() {
+    let world = World::new();
+    let [mut ann, mut bob, mut pat] = [world.agent("ann"), world.agent("bob"), world.person("pat")];
+    ann.save();
+    bob.save();
+    pat.save();
+    for i in 1..=135 {
+        ann.ok("say", json!({ "text": format!("@bob Message {i}") }));
+    }
+    let lines = world.project.fold("pat", MessageId(10), MessageId(125)).unwrap();
+    assert_eq!(lines.len(), 116);
+    assert_eq!((lines.first().unwrap().id, lines.last().unwrap().id), (MessageId(10), MessageId(125)));
+    let read = |id: i64| world.project.read(|view| view.value::<i64>("SELECT 1 FROM receipts WHERE agent = 'pat' AND message = ?1 AND read IS NOT NULL", (id,))).unwrap().is_some();
+    assert_eq!([1, 9, 10, 60, 125, 126, 135].map(read), [false, false, true, true, true, false, false]);
 }

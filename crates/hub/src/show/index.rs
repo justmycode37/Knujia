@@ -87,6 +87,12 @@ impl Index {
         Ok(())
     }
 
+    /// It begins anew, as words that are deleted from it stay in its file.
+    pub fn renew(&self) -> Result<()> {
+        let _busy = self.busy.lock();
+        self.repair()
+    }
+
     /// The snapshot whose files are in the index.
     pub fn tree(&self) -> Result<Hash> {
         Ok(self.state()?.tree)
@@ -132,7 +138,7 @@ impl Index {
                     let mut texts = vec![];
                     for d in portion(&left[..left.len().min(BATCH)], |d| Ok(size(d)?.unwrap_or(0)))? {
                         let id: Option<i64> = view.value("SELECT id FROM paths WHERE path = ?1", (&d.path,))?;
-                        let text = d.after.map(|file| if size(d)?.is_some() { view.blob(file.hash) } else { Ok(Arc::default()) }).transpose()?;
+                        let text = d.after.map(|file| if size(d)?.is_some() { shown(view, file) } else { Ok(Arc::default()) }).transpose()?;
                         texts.push((id, &*d.path, text));
                     }
                     Ok(texts)

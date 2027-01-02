@@ -67,17 +67,23 @@ impl Db {
 
     /// All or nothing, and one at a time. What can be worked out before belongs in [`Db::read`].
     pub fn write<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        self.write_then(f, |result| result)
+        self.write_then(|| Ok(()), f, |result| result)
     }
 
     /// The same. `then` takes over into memory what is committed, before anybody else can write. So
-    /// memory has what was committed last, whatever fails and in whatever order.
-    pub fn write_then<T, U>(&self, f: impl FnOnce(&Connection) -> Result<T>, then: impl FnOnce(T) -> U) -> Result<U> {
-        let db = self.writer.lock();
+    /// memory has what was committed last, whatever fails and in whatever order. Whoever has to wait longer than a
+    /// moment asks `may_wait` again and again.
+    pub fn write_then<T, U>(&self, may_wait: impl Fn() -> Result<()>, f: impl FnOnce(&Connection) -> Result<T>, then: impl FnOnce(T) -> U) -> Result<U> {
+        let db = loop {
+            match self.writer.try_lock_for(Duration::from_secs(1)) {
+                Some(db) => break db,
+                None => may_wait()?,
+            }
+        };
         let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
-        let result = f(&tx)?;
+        let result = f(&tx).map_err(if_full)?;
         plug::moment();
-        tx.commit()?;
+        tx.commit().map_err(|e| if_full(e.into()))?;
         plug::moment();
         Ok(then(result))
     }
@@ -85,6 +91,38 @@ impl Db {
     /// Empties the log into the file.
     pub fn settle(&self) -> Result<()> {
         Ok(self.writer.lock().execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?)
+    }
+
+    /// Writes the file once more, without what was deleted: that stays in there otherwise, until something else
+    /// needs the room. Nobody else can write meanwhile.
+    pub fn rewrite(&self) -> Result<()> {
+        let dir = self.path.parent().unwrap_or(Path::new("."));
+        // It goes through the log, and is there twice for a moment.
+        if free(dir)? < 2 * std::fs::metadata(&self.path)?.len() + SPARE {
+            return Err(disk_full());
+        }
+        let db = self.writer.lock();
+        db.execute_batch("VACUUM")?;
+        // Somebody may still be reading the old one.
+        match db.query_one("PRAGMA wal_checkpoint(TRUNCATE)", (), |row| row.get::<_, bool>(0))? {
+            true => Err(err!("busy", "Somebody is still reading.").status(503).next("Try again.")),
+            false => Ok(()),
+        }
+    }
+
+    /// Gives the disk back what was deleted. Only a file that was made with this can do it.
+    pub fn shrink(&self, stopped: &dyn Fn() -> bool) -> Result<()> {
+        let free: i64 = self.read(|db| Ok(db.pragma_query_value(None, "freelist_count", |row| row.get(0))?))?;
+        for _ in (0..free).step_by(PAGES).take_while(|_| !stopped()) {
+            // It goes one page further each time somebody asks for the next row.
+            self.write(|db| {
+                let mut work = db.prepare(&format!("PRAGMA incremental_vacuum({PAGES})"))?;
+                let mut rows = work.query(())?;
+                while rows.next()?.is_some() {}
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     /// Writes everything into one new file, in one step, while others go on.
@@ -105,6 +143,9 @@ impl Db {
     }
 }
 
+/// So many pages at a time: others want to write too.
+const PAGES: usize = 500;
+
 /// Copies must not take the last room on the disk. Work needs that more.
 pub const SPARE: u64 = 1 << 30;
 
@@ -114,8 +155,20 @@ pub fn free(dir: &Path) -> Result<u64> {
     Ok(disk.f_bavail.saturating_mul(disk.f_frsize))
 }
 
+/// How large the disk is.
+pub fn size(dir: &Path) -> Result<u64> {
+    let disk = rustix::fs::statvfs(dir)?;
+    Ok(disk.f_blocks.saturating_mul(disk.f_frsize))
+}
+
 pub fn disk_full() -> Error {
     err!("disk_full", "The disk of the hub is full.").status(507).next("Make room there and try again. What was saved before is safe, and your files are where they were.")
+}
+
+/// What SQLite and the system say about that, in our words.
+pub fn if_full(error: Error) -> Error {
+    let is_full = error.is("internal") && ["disk is full", "No space left"].iter().any(|sign| error.message.contains(sign));
+    if is_full { disk_full() } else { error }
 }
 
 /// What SQLite says about a file that isn't what it was.
@@ -142,8 +195,34 @@ fn connect(path: &Path) -> Result<Connection> {
     // In our tests nobody pulls the plug, and hundreds of them at once would only wait for the disk.
     let safe = if cfg!(test) { "PRAGMA synchronous = OFF;" } else { "PRAGMA synchronous = FULL; PRAGMA checkpoint_fullfsync = 1;" };
     db.execute_batch(&format!(
-        "PRAGMA page_size = 8192; PRAGMA journal_mode = WAL; {safe}
+        "PRAGMA page_size = 8192; PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; {safe}
          PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; PRAGMA journal_size_limit = 67108864; PRAGMA wal_autocheckpoint = 8000;",
     ))?;
     Ok(db)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_deleted_goes_back_to_the_disk_and_a_copy_can_do_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let [first, copy] = ["first.db", "copy.db"].map(|name| dir.path().join(name));
+        let size = |path: &Path| std::fs::metadata(path).unwrap().len();
+        let fill = "INSERT INTO t SELECT zeroblob(1000000) FROM (VALUES (1), (2), (3), (4), (5), (6), (7), (8))";
+        let empty = |db: &Db, path: &Path| {
+            db.write(|tx| Ok(tx.execute("DELETE FROM t", ())?)).unwrap();
+            db.shrink(&|| false).unwrap();
+            db.settle().unwrap();
+            assert!(size(path) < 100_000, "{} takes {}", path.display(), size(path));
+        };
+        let db = Db::open(&first, &["CREATE TABLE t (data BLOB)"]).unwrap();
+        db.write(|tx| Ok(tx.execute(fill, ())?)).unwrap();
+        db.settle().unwrap();
+        assert!(size(&first) > 8_000_000);
+        db.copy_to(&copy).unwrap();
+        empty(&db, &first);
+        empty(&Db::open(&copy, &["CREATE TABLE t (data BLOB)"]).unwrap(), &copy);
+    }
 }

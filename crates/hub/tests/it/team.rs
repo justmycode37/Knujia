@@ -28,6 +28,20 @@ fn whoever_says_no_name_is_called_after_a_thing_to_eat() {
 }
 
 #[test]
+fn nobody_new_is_called_kiwi_and_who_is_stays_it() {
+    let world = World::new();
+    let named = |name: &str| world.project.join(&Newcomer { name: Some(name.into()), model: "m".into(), session: name.into(), ..Newcomer::default() });
+    for name in ["Kiwi", "kiwi"] {
+        let error = named(name).unwrap_err();
+        assert!(error.is("name_taken") && error.next[0].contains("Basil"), "{error:?}");
+    }
+    assert_eq!(named("Basil").unwrap().name, "Basil");
+    // One from before that.
+    world.agent("Kiwi").save();
+    assert_eq!(world.project.join(&Newcomer { name: Some("Kiwi".into()), model: "model-Kiwi".into(), session: "talk-Kiwi".into(), ..Newcomer::default() }).unwrap().name, "Kiwi");
+}
+
+#[test]
 fn next_to_a_name_stands_what_it_is_and_what_it_is_on_and_that_finds_it_too() {
     let world = World::new();
     let (mut kiwi, mut fig) = (world.agent("Kiwi"), world.agent("Fig"));

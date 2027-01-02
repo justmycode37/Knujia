@@ -21,11 +21,16 @@ impl Project {
     /// The document at a path. Without one it is what the project begins with, if there is that.
     pub fn document(&self, path: &str) -> Result<Option<Document>> {
         self.read(|view| {
-            let path = if path.is_empty() { first(view)? } else { Some(path.to_string()).filter(|path| is_document(path)) };
+            let path = if path.is_empty() { first(view)? } else if is_document(path) { Some(whole(view, path)?) } else { None };
             let Some(path) = path else { return Ok(None) };
             let text = reviews::read(view, view.head()?.tree, &path)?;
             Ok(text.map(|text| Document { path, text: String::from_utf8_lossy(&text).into_owned() }))
         })
+    }
+
+    /// Whether there is a file at exactly this path.
+    pub fn has(&self, path: &str) -> Result<bool> {
+        self.read(|view| Ok(find(view, view.head()?.tree, path)?.is_some()))
     }
 
     /// A picture that a document shows, and nothing else of what is in the project.
@@ -33,13 +38,23 @@ impl Project {
         let missing = || err!("not_found", "There is no such picture.").status(404);
         let kind = picture(path).ok_or_else(missing)?;
         self.read(|view| {
-            let file = find(view, view.head()?.tree, path)?.ok_or_else(missing)?;
+            let file = find(view, view.head()?.tree, &whole(view, path)?)?.ok_or_else(missing)?;
             if view.size(file.hash)? > LARGEST {
                 return Err(missing());
             }
             Ok((kind, view.blob(file.hash)?))
         })
     }
+}
+
+/// What is meant by `about/<path>`. A project can have a folder of that name, so where we lead to something
+/// ourselves the path begins with a slash: it is from the top.
+fn whole(view: &View, path: &str) -> Result<String> {
+    if let Some(path) = path.strip_prefix('/') {
+        return Ok(path.into());
+    }
+    let whole = format!("about/{path}");
+    Ok(if find(view, view.head()?.tree, &whole)?.is_some() { whole } else { path.into() })
 }
 
 /// What a project says it is: nothing, if it doesn't say so.
@@ -50,7 +65,7 @@ pub(crate) fn says(view: &View) -> Result<String> {
     Ok(text.map(|text| first_words(&String::from_utf8_lossy(&text))).unwrap_or_default())
 }
 
-fn first(view: &View) -> Result<Option<String>> {
+pub(crate) fn first(view: &View) -> Result<Option<String>> {
     let root = view.tree(view.head()?.tree)?;
     let names = ["readme.md", "readme.markdown", "readme", "readme.txt"];
     Ok(names.iter().find_map(|name| root.entries().iter().find(|e| e.name.eq_ignore_ascii_case(name))).map(|e| e.name.to_string()))

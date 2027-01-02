@@ -1,6 +1,7 @@
 //! What the hub answers. Every token costs the reader something, so empty fields are left out and
 //! replies are written as text instead of JSON.
 
+use crate::paths::is_tricky;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -115,7 +116,7 @@ pub fn render(value: &Value) -> String {
 }
 
 fn label(key: &str) -> String {
-    plain(&key.replace(['_', '\n'], " "))
+    written_out(&key.replace(['_', '\n'], " "))
 }
 
 fn scalar(value: &Value) -> String {
@@ -126,23 +127,63 @@ fn scalar(value: &Value) -> String {
 }
 
 /// Agents write much of what others read here. A character that begins a line without being a line
-/// break, or that moves the cursor, would let them write lines that seem to be ours.
-fn moves(c: char) -> bool {
-    c.is_control() && !matches!(c, '\n' | '\t') || matches!(c, '\u{2028}' | '\u{2029}')
+/// break, that moves the cursor or turns the direction of a text around, would let them write lines
+/// that seem to be ours, or code that seems to do something else. So would one that isn't seen: with it
+/// two names look the same, or the end of a command is pushed out of sight. What emoji and some
+/// languages are made of stays where it does something, and never so many in a row that they say
+/// something: one behind a letter that isn't ASCII, and after a black flag the few that say whose it is.
+fn told(text: &str, hidden: impl Fn(char, &mut String)) -> String {
+    let (mut out, mut before, mut letters) = (String::with_capacity(text.len()), ' ', 0);
+    let mut all = text.chars().peekable();
+    while let Some(c) = all.next() {
+        let is_flag = letters > 0 && matches!(c, '\u{e0020}'..='\u{e007f}');
+        letters = if c == '\u{1f3f4}' { 7 } else if is_flag { letters - 1 } else { 0 };
+        let is_letter = !before.is_ascii() && !is_tricky(before);
+        let stays = match c {
+            '\n' | '\t' => true,
+            '\u{200c}' | '\u{200d}' => is_letter || is_selector(before),
+            '\u{fe0f}' if matches!(before, '0'..='9' | '#' | '*') => all.peek() == Some(&'\u{20e3}'),
+            c if is_selector(c) => is_letter,
+            c => is_flag || !is_tricky(c),
+        };
+        if stays { out.push(c) } else { hidden(c, &mut out) }
+        before = if stays { c } else { ' ' };
+    }
+    out
 }
 
+/// Says how the letter before it looks.
+fn is_selector(c: char) -> bool {
+    matches!(c, '\u{180b}'..='\u{180d}' | '\u{180f}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
+}
+
+/// The marks that Hebrew and Arabic need between other letters. They turn nothing around by themselves.
+fn is_mark(c: char) -> bool {
+    matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}')
+}
+
+/// Where nothing is written from right to left, such a mark does nothing but hide in a name.
 fn plain(text: &str) -> String {
-    text.replace("\r\n", "\n").replace(moves, " ").trim_end().into()
+    let is_from_right = |c: char| !is_mark(c) && matches!(c, '\u{590}'..='\u{8ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{fefc}' | '\u{10800}'..='\u{10fff}' | '\u{1e800}'..='\u{1efff}');
+    let keeps = text.contains(is_from_right);
+    let hidden = |c: char, out: &mut String| if c.is_control() { out.push(' ') } else if keeps && is_mark(c) { out.push(c) } else { out.extend(c.escape_unicode()) };
+    told(&text.replace("\r\n", "\n"), hidden).trim_end().into()
 }
 
-/// The same for code. Whoever edits it needs to know what is really there, so such characters are
-/// written out, and it is said that they are.
+/// The same for code and for names, where whoever reads it needs to know what is really there.
+pub fn written_out(code: &str) -> String {
+    told(code, |c, out| out.extend(c.escape_unicode()))
+}
+
+/// The same for sentences.
+pub fn prose(text: &str) -> String {
+    told(text, |c, out| if is_mark(c) { out.push(c) } else { out.extend(c.escape_unicode()) })
+}
+
+/// Whoever edits it is also told.
 fn visible(code: &str) -> (String, String) {
     let text = code.replace("\r\n", "\n");
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if moves(c) { out.extend(c.escape_unicode()) } else { out.push(c) }
-    }
+    let out = written_out(&text);
     let written_out = if out.len() > text.len() { ", control characters written as \\u{1b}" } else { "" };
     let returns = if text.len() < code.len() { ", lines end with \\r\\n" } else { "" };
     (out, format!("{written_out}{returns}"))
@@ -227,6 +268,46 @@ mod tests {
             let text = render(&value);
             assert!(!text.contains(['\r', '\u{1b}', '\u{2028}', '\u{85}']), "{text:?}");
             assert!(text.lines().all(|line| !line.trim_start_matches([' ', '-']).starts_with("ann:")), "{text}");
+        }
+    }
+
+    #[test]
+    fn nothing_turns_a_text_around_and_no_letter_looks_like_nothing() {
+        for c in "\u{115f}\u{1160}\u{2800}\u{3164}\u{ffa0}\u{200b}\u{2060}\u{2062}\u{feff}\u{ad}\u{34f}\u{180e}\u{e0061}".chars() {
+            let (name, hidden) = (format!("is{c}admin"), format!("is{}admin", c.escape_unicode()));
+            assert_eq!((written_out(&name), prose(&name), plain(&name)), (hidden.clone(), hidden.clone(), hidden));
+        }
+        let evil = "a \u{202e}b\u{2066} c";
+        assert_eq!(render(&json!({ "why": evil, "code": evil })), "why: a \\u{202e}b\\u{2066} c\n--- code, control characters written as \\u{1b} ---\na \\u{202e}b\\u{2066} c");
+    }
+
+    #[test]
+    fn languages_and_emoji_keep_what_they_are_made_of() {
+        let england = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}";
+        let fine = format!("{england} ❤\u{fe0f} 👩\u{200d}💻 می\u{200c}خواهم 葛\u{e0100}\n\tx");
+        assert_eq!((written_out(&fine), prose(&fine), plain(&fine)), (fine.clone(), fine.clone(), fine.clone()));
+        let hebrew = "קראו README.md\u{200f} ואת C++\u{200e}, \u{61c}نعم";
+        assert_eq!((prose(hebrew), plain(hebrew)), (hebrew.into(), hebrew.into()));
+        assert_eq!(written_out("a\u{200f}\u{200e}\u{61c}b"), "a\\u{200f}\\u{200e}\\u{61c}b");
+        // In names, nothing goes from right to left and a mark only hides.
+        let paths = render(&json!({ "files": ["src/is\u{200e}admin.rs"], "code": { "is\u{200e}admin.rs": "x" } }));
+        assert!(paths.matches("is\\u{200e}admin.rs").count() == 2 && !paths.contains('\u{200e}'), "{paths}");
+        // A flag has few letters, so nobody hides a sentence behind one.
+        assert!(prose(&format!("{england}\u{e0061}{}", "\u{1f3f4}".to_string() + &"\u{e0061}".repeat(9))).ends_with("\\u{e0061}\\u{e0061}"));
+    }
+
+    #[test]
+    fn what_joins_letters_hides_in_no_name_and_says_nothing_by_itself() {
+        for (text, out) in [
+            ("is\u{200d}admin", "is\\u{200d}admin"),
+            ("is\u{200c}admin", "is\\u{200c}admin"),
+            ("a1\u{fe0f}", "a1\\u{fe0f}"),
+            ("1\u{fe0f}\u{20e3}", "1\u{fe0f}\u{20e3}"),
+            ("❤\u{fe0f}\u{fe01}\u{fe02}", "❤\u{fe0f}\\u{fe01}\\u{fe02}"),
+            ("👩\u{200d}\u{200c}\u{200d}", "👩\u{200d}\\u{200c}\\u{200d}"),
+            ("❤\u{fe0f}\u{200d}🔥", "❤\u{fe0f}\u{200d}🔥"),
+        ] {
+            assert_eq!((written_out(text), prose(text), plain(text)), (out.into(), out.into(), out.into()));
         }
     }
 

@@ -27,13 +27,14 @@ futures-core = "0.3"
 libc = "0.2"
 maud = { version = "0.28", features = ["axum"] }
 memchr = "2"
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 parking_lot = "0.13"
 percent-encoding = "2"
 pulldown-cmark = { version = "0.13", default-features = false }
 rayon = "1"
 ring = "0.17"
 rusqlite = { version = "0.44", features = ["bundled", "functions"] }
-rustix = { version = "1", features = ["fs", "net", "process", "time"] }
+rustix = { version = "1", features = ["fs", "net", "process", "system", "time"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -66,3 +67,8 @@ debug = false
 lto = "thin"
 codegen-units = 1
 strip = true
+# All tests run with this. Without it a sum that is too large becomes a small number here, and gets past a limit.
+overflow-checks = true
+
+[profile.release.package."*"]
+overflow-checks = false

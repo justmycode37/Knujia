@@ -2,7 +2,7 @@
 
 use crate::Use;
 use crate::languages::Role;
-use crate::tree::{Parsed, leaves, parse};
+use crate::tree::{Parsed, parse};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use tree_sitter::Node;
@@ -45,7 +45,7 @@ pub fn uses(path: &str, text: &[u8]) -> Vec<Use> {
     let Some(parsed) = parse(path, text) else { return vec![] };
     let mut out: Vec<Use> = vec![];
     let mut seen_on_line = 0;
-    leaves(parsed.tree.root_node(), |leaf, above| {
+    parsed.leaves(parsed.tree.root_node(), |leaf, above| {
         let Some(name) = used_name(&parsed, leaf, above) else { return };
         let line = parsed.line(leaf.start_byte());
         if out.last().is_none_or(|last| last.line != line) {

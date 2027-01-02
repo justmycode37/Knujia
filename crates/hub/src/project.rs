@@ -1,31 +1,33 @@
 //! One project: its database, and what is kept in memory about it.
 
-use crate::bell::{Bell, Topic};
+use crate::bell::Topic;
 use crate::care::Care;
+use crate::clones::Clones;
 use crate::db::Db;
+use crate::open::Memory;
 use crate::people::{self, People};
 use crate::rows::*;
 use crate::show::index::Index;
 use crate::store::Cache;
-use crate::team::Presence;
 use crate::versions::Versions;
-use crate::{checking, counts, mind, mirror};
+use crate::{counts, mind, mirror};
 use knujia_core::ids::*;
-use knujia_core::objects::{EMPTY_TREE, diff_trees};
+use knujia_core::objects::{Delta, EMPTY_TREE, diff_trees};
 use knujia_core::policy::{Policy, Remote};
-use knujia_core::time::{Millis, now};
-use knujia_core::{Error, Hash, Result, err};
+use knujia_core::time::now;
+use knujia_core::{Hash, Result, err};
 use knujia_git::{Mirror, Past};
 use parking_lot::{Mutex, RwLock};
 use rusqlite::types::FromSql;
 use rusqlite::{Connection, OptionalExtension, Params, ToSql};
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use tokio::sync::watch;
 
 /// Everything that ever changed about the tables. New steps go to the end.
 const STEPS: &[&str] = &[
@@ -129,6 +131,47 @@ const STEPS: &[&str] = &[
      DROP INDEX tasks_wish; DROP INDEX tasks_came_true; DROP INDEX tasks_goal;
      ALTER TABLE tasks DROP COLUMN wish; ALTER TABLE tasks DROP COLUMN goal; ALTER TABLE tasks DROP COLUMN fresh; ALTER TABLE tasks DROP COLUMN people; ALTER TABLE tasks DROP COLUMN done;
      ALTER TABLE submissions DROP COLUMN people;",
+    // Changes that the hub has forgotten and that couldn't come back in their old place: see back.rs.
+    "CREATE TABLE lost (hash BLOB PRIMARY KEY, base INTEGER NOT NULL REFERENCES changes, taken TEXT NOT NULL) WITHOUT ROWID;",
+    // Contents that were taken out for good, and the names of the files that had them: see forget.rs.
+    "CREATE TABLE forgotten (hash BLOB NOT NULL, path TEXT NOT NULL, by TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (hash, path)) WITHOUT ROWID;",
+    // What the keys of its sealed files are called, in the order in which they came. Whoever has the keys
+    // writes it, and the hub only sees to it that nobody writes over somebody else.
+    "CREATE TABLE keyring (n INTEGER PRIMARY KEY, line TEXT NOT NULL);",
+    // The computers that run checks, by whose they are and a number of their own, and what people call them.
+    "CREATE TABLE computers (id TEXT PRIMARY KEY, name TEXT NOT NULL);
+     ALTER TABLE agents ADD COLUMN computer TEXT NOT NULL DEFAULT '';
+     ALTER TABLE check_runs ADD COLUMN computer TEXT NOT NULL DEFAULT '';
+     CREATE INDEX check_runs_computer ON check_runs (name, run, computer, passed);",
+    // Where the last edits of a directory went.
+    "ALTER TABLE desks ADD COLUMN work INTEGER;",
+    // The newest change when an agent last called start: see whose.rs.
+    "ALTER TABLE agents ADD COLUMN begun INTEGER NOT NULL DEFAULT 0;
+     UPDATE agents SET begun = ifnull((SELECT max(id) FROM changes), 0);",
+    // A computer says what came out until it hears that the hub knows it, so the same can come twice.
+    "ALTER TABLE check_runs ADD COLUMN job INTEGER;
+     CREATE UNIQUE INDEX check_runs_job ON check_runs (job, name, run) WHERE job IS NOT NULL;",
+    // The work of somebody else whose edits this began with.
+    "ALTER TABLE workspaces ADD COLUMN began_with INTEGER;",
+    // What an agent runs on is what it says now.
+    "DROP TABLE models;",
+    // Whose work was in the snapshot, as a list of numbers of submissions. Those that have landed since are
+    // out of question, so it says who is left to blame, also if it passed and something got worse with it.
+    "ALTER TABLE check_runs ADD COLUMN work TEXT NOT NULL DEFAULT '[]';
+     ALTER TABLE check_runs ADD COLUMN worse INTEGER NOT NULL DEFAULT 0;",
+    // What messages point at: some words of the text, and the lines that they mean in a file, as the
+    // writer had it (0: all of it), and files that they show.
+    "CREATE TABLE points (
+       message INTEGER NOT NULL REFERENCES messages, said TEXT NOT NULL, path TEXT NOT NULL, file BLOB NOT NULL,
+       first INTEGER NOT NULL, last INTEGER NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL);
+     CREATE INDEX points_message ON points (message);
+     CREATE INDEX points_path ON points (path, message) WHERE kind = 'place' AND first > 0;",
+    // Which of the same words in a message it is.
+    "ALTER TABLE points ADD COLUMN which INTEGER NOT NULL DEFAULT 0;",
+    // What trunk was when a check ran is asked for each run that failed.
+    "CREATE INDEX changes_at ON changes (at, id);",
+    // Who has heard, before they landed an edit of a file, that something was taken out of it for good, and when that was.
+    "CREATE TABLE looked (agent TEXT NOT NULL, path INTEGER NOT NULL REFERENCES paths, at INTEGER NOT NULL, PRIMARY KEY (agent, path)) WITHOUT ROWID;",
 ];
 
 pub struct Project {
@@ -137,6 +180,12 @@ pub struct Project {
     pub(crate) file: String,
     /// Which one it is in the hub, and where that is written. Nothing for one that is opened alone.
     pub(crate) listed: OnceLock<(Arc<People>, i64)>,
+    /// Everything that is in none of its files and has to be there when it is opened again.
+    pub memory: Arc<Memory>,
+    /// How much has to be done at least before it is closed again.
+    pub(crate) busy: AtomicUsize,
+    /// Whoever only waits for it hears when it is closed.
+    pub(crate) open: watch::Sender<()>,
     pub(crate) db: Db,
     pub(crate) cache: Cache,
     pub(crate) care: Care,
@@ -146,36 +195,31 @@ pub struct Project {
     pub(crate) mirror: Mutex<Option<(Option<Remote>, Arc<Mirror>)>>,
     /// The contents of files that only its history has.
     pub(crate) past: Past,
-    /// What goes on by itself and fails, since when and why.
-    pub(crate) failing: Mutex<HashMap<&'static str, (Instant, Error)>>,
-    pub bell: Bell,
     policy: RwLock<Arc<Policy>>,
-    pub(crate) presence: Presence,
-    pub(crate) versions: Versions,
+    versions: RwLock<Arc<Versions>>,
     pub(crate) up_to_date: mind::UpToDate,
-    /// The call with which an agent has heard the rules of a team, since this hub runs.
-    pub(crate) team_told: Mutex<HashMap<String, String>>,
-    /// When an agent last heard what is for all.
-    pub(crate) told_all: Mutex<HashMap<String, Millis>>,
-    /// What their authors last saw that their work waits for.
-    pub(crate) looked_at: Mutex<HashMap<SubmissionId, Vec<String>>>,
-    /// Why no check can run right now.
-    pub(crate) pause: Mutex<Option<checking::Pause>>,
     pub(crate) index: Index,
-    /// Up to which change the hub knows the numbers, and from which on it takes them for public.
-    pub(crate) told: Mutex<(ChangeId, Option<ChangeId>)>,
+    pub(crate) clones: Clones,
 }
 
 impl Project {
     pub fn open(name: &str, path: &Path) -> Result<Arc<Project>> {
+        Project::open_with(Arc::default(), name, path)
+    }
+
+    /// Opens it for a hub that may know something about it.
+    pub(crate) fn open_with(memory: Arc<Memory>, name: &str, path: &Path) -> Result<Arc<Project>> {
         let db = Db::open(path, STEPS)?;
-        let care = Care::new(&db)?;
+        let care = Care::new(&db, memory.clone())?;
         let index = Index::open(path)?;
         let file = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         let dir = path.ancestors().nth(2).unwrap_or(Path::new("")).to_path_buf();
         let project = Arc::new(Project {
             name: name.into(),
             listed: OnceLock::new(),
+            memory,
+            busy: AtomicUsize::new(0),
+            open: watch::Sender::new(()),
             db,
             cache: Cache::default(),
             care,
@@ -183,18 +227,11 @@ impl Project {
             file,
             dir,
             mirror: Mutex::default(),
-            failing: Mutex::default(),
-            bell: Bell::default(),
             policy: RwLock::default(),
-            presence: Presence::default(),
-            versions: Versions::default(),
+            versions: RwLock::default(),
             up_to_date: mind::UpToDate::default(),
-            team_told: Mutex::default(),
-            told_all: Mutex::default(),
-            looked_at: Mutex::default(),
             index,
-            pause: Mutex::default(),
-            told: Mutex::new((ChangeId(0), None)),
+            clones: Clones::default(),
         });
         let policy = project.write(|tx| {
             if tx.value::<i64>("SELECT 1 FROM changes LIMIT 1", ())?.is_none() {
@@ -202,7 +239,7 @@ impl Project {
             }
             tx.value::<Json<Policy>>("SELECT value FROM settings WHERE key = 'policy'", ())
         })?;
-        project.presence.goes_on(project.read(|view| view.all("", ()))?);
+        project.memory.presence.goes_on(project.read(|view| view.all("", ()))?);
         *project.policy.write() = Arc::new(policy.unwrap_or_default().0);
         Ok(project)
     }
@@ -220,7 +257,7 @@ impl Project {
             self.write(|tx| lost.iter().try_for_each(|lost| tx.run("UPDATE agents SET owner = ?1 WHERE owner = ?2 AND NOT person", (owner, lost)).map(drop)))?;
             all = self.read(agents)?;
         }
-        self.presence.goes_on(self.read(|view| view.all("", ()))?);
+        self.memory.presence.goes_on(self.read(|view| view.all("", ()))?);
         people.note_agents(id, &all.into_iter().map(|agent| (agent.name, agent.owner)).collect::<Vec<_>>())
     }
 
@@ -229,9 +266,13 @@ impl Project {
         self.listed.get().map_or(Ok(vec![]), |(people, id)| people.team(*id))
     }
 
-    /// Whether people from elsewhere use it: see [`crate::Hub::origin`].
+    /// Where people from elsewhere find it, if they do: see [`crate::Hub::origin`].
+    pub(crate) fn origin(&self) -> Option<&str> {
+        self.listed.get().and_then(|(people, _)| people.origin.get()).map(String::as_str)
+    }
+
     pub(crate) fn is_for_others(&self) -> bool {
-        self.listed.get().is_some_and(|(people, _)| people.origin.get().is_some())
+        self.origin().is_some()
     }
 
     /// Whether somebody with an account has this name.
@@ -246,7 +287,15 @@ impl Project {
 
     /// One moment of the project: whatever is read inside fits together.
     pub fn read<T>(&self, f: impl FnOnce(&View) -> Result<T>) -> Result<T> {
-        self.db.read(|db| f(&View { project: self, db }))
+        // Taken first, so that it is never newer than what there is to read.
+        let versions = self.versions.read().clone();
+        self.db.read(|db| f(&View { project: self, db, versions, people: OnceCell::new() }))
+    }
+
+    /// Something is gone for good, and nothing that was worked out from it may stay.
+    pub(crate) fn forget_versions(&self) {
+        let old = std::mem::take(&mut *self.versions.write());
+        drop(old);
     }
 
     /// Changes something, all or nothing. Keep it short: only one can write at a time.
@@ -256,16 +305,20 @@ impl Project {
 
     /// The same for what is in memory, too: see [`Db::write_then`].
     pub fn write_then<T, U>(&self, f: impl FnOnce(&Tx) -> Result<T>, then: impl FnOnce(T) -> U) -> Result<U> {
-        let mut rings = vec![];
+        let (mut rings, mut is_new) = (vec![], false);
         let work = |db: &Connection| {
-            let tx = Tx { view: View { project: self, db }, rings: RefCell::default() };
+            let tx = Tx { view: View { project: self, db, versions: self.versions.read().clone(), people: OnceCell::new() }, rings: RefCell::default() };
+            let before = db.total_changes();
             let result = f(&tx)?;
             rings = tx.rings.into_inner();
+            is_new = !rings.is_empty() || db.total_changes() != before;
             Ok(result)
         };
-        let result = self.db.write_then(work, then)?;
-        // Only now can others see what happened.
-        self.bell.ring(rings);
+        let result = self.db.write_then(|| self.memory.is_ready(), work, then)?;
+        // Only now can others see what happened. Where nothing did, every answer from before is as good as a new one.
+        if is_new {
+            self.memory.bell.ring(rings);
+        }
         Ok(result)
     }
 
@@ -308,6 +361,9 @@ impl Project {
 pub struct View<'a> {
     pub project: &'a Project,
     db: &'a Connection,
+    pub(crate) versions: Arc<Versions>,
+    /// Whose project it is and whose agents are here, once somebody has asked, see [`crate::talk::has_strangers`].
+    pub(crate) people: OnceCell<Vec<String>>,
 }
 
 impl View<'_> {
@@ -480,11 +536,17 @@ impl Tx<'_> {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
             rusqlite::params![c.id, c.hash, c.tree, c.kind, c.agent, c.model, c.task, c.submission, c.summary, c.why, c.ruled_out, c.people, c.detail, c.at, c.person, c.day, c.files, c.added, c.removed],
         )?;
-        for delta in &deltas {
-            let from = moved.get(&*delta.path).map(|from| self.path_id(from)).transpose()?;
-            self.run("INSERT INTO change_paths (path, change, moved_from) VALUES (?1, ?2, ?3)", (self.path_id(&delta.path)?, change.id, from))?;
-        }
+        self.touches(change.id, &deltas, &moved)?;
         Ok(change)
+    }
+
+    /// Remembers which files a change touched.
+    pub fn touches(&self, change: ChangeId, deltas: &[Delta], moved: &HashMap<&str, &str>) -> Result<()> {
+        for delta in deltas {
+            let from = moved.get(&*delta.path).map(|from| self.path_id(from)).transpose()?;
+            self.run("INSERT INTO change_paths (path, change, moved_from) VALUES (?1, ?2, ?3)", (self.path_id(&delta.path)?, change, from))?;
+        }
+        Ok(())
     }
 }
 
@@ -526,7 +588,7 @@ mod tests {
         assert_eq!(project.read(|view| view.value::<i64>("SELECT rank FROM receipts", ())).unwrap(), Some(2));
     }
 
-    /// Whoever was in it still counts as what it has run on, and a rule that is gone doesn't lose the others.
+    /// Its agents keep their programs, and a rule that is gone doesn't lose the others.
     #[test]
     fn an_old_project_goes_on_with_what_was_known() {
         let home = tempfile::tempdir().unwrap();
@@ -547,7 +609,6 @@ mod tests {
         project
             .read(|view| {
                 assert_eq!(view.value::<i64>("PRAGMA user_version", ())?, Some(STEPS.len() as i64));
-                assert_eq!(view.row::<(String, String, i64)>("SELECT agent, model, at FROM models", ())?, Some(("ann".into(), "claude-opus-5-6".into(), 1)));
                 assert_eq!(view.column::<String>("SELECT program FROM agents ORDER BY id", ())?, ["", "codex", "antigravity"]);
                 Ok(())
             })

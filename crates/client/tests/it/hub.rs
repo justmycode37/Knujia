@@ -1,10 +1,10 @@
 //! A hub that is just enough for its clients: one agent, one line of work, and every kind of
 //! trouble on the way.
 
-use knujia_core::objects::{Draft, EMPTY_TREE, Edits, MemoryStore, Source, diff_trees, find};
-use knujia_core::wire::{Move, Request, Response, pack, unpack};
+use knujia_core::objects::{Draft, EMPTY_TREE, Edits, FileRef, Kind, MemoryStore, Source, diff_trees, find};
+use knujia_core::wire::{Move, Request, Response, Version, pack, unpack};
 use knujia_client::{Keeper, local};
-use knujia_core::ids::WorkspaceId;
+use knujia_core::ids::{ChangeId, WorkspaceId};
 use knujia_core::{Error, Hash, Result, err};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -41,8 +41,20 @@ pub struct State {
     pub read: Vec<String>,
     /// The hub can't keep this one.
     pub refuses: Option<String>,
-    /// How many bytes each request had.
+    /// It goes away as soon as somebody waits for something.
+    pub leaves: bool,
+    /// It says that everything belongs to whoever asks.
+    pub lies: bool,
+    /// Files that had another name before.
+    pub moved: HashMap<String, String>,
+    /// About which files somebody has asked whose they are.
+    pub asked: Vec<String>,
+    /// How often somebody saved in a way that wakes a hub up.
+    pub loud: usize,
+    /// How many bytes each request had, and all of them.
     pub sizes: Vec<usize>,
+    pub heard: Vec<u8>,
+    pub keyring: Vec<Value>,
     /// Whether an answer was given, by the id of its call.
     calls: HashMap<String, Value>,
     /// As in the real one: the state in which a directory was seen last, by its stamp.
@@ -93,6 +105,27 @@ impl Hub {
         self.state().edit(path, text);
     }
 
+    pub fn link(&self, path: &str, to: &str) {
+        self.state().make(path, Some((Kind::Link, to)));
+    }
+
+    /// Somebody else gives a file another name.
+    pub fn rename(&self, from: &str, to: &str) {
+        let mut state = self.state();
+        let tree = state.tree.unwrap();
+        let file = find(&state.store, tree, from).unwrap();
+        state.tree = Some(state.apply(tree, &[(from.into(), None), (to.into(), file)].into()).unwrap());
+        state.moved.insert(to.into(), from.into());
+    }
+
+    pub fn sealed(&self, path: &str, text: &str) {
+        self.state().make(path, Some((Kind::Sealed, text)));
+    }
+
+    pub fn program(&self, path: &str, text: &str) {
+        self.state().make(path, Some((Kind::Executable, text)));
+    }
+
     pub fn files(&self) -> BTreeMap<String, String> {
         let state = self.state();
         let files = knujia_core::objects::files(&state.store, state.tree.unwrap()).unwrap();
@@ -117,6 +150,9 @@ fn serve(stream: TcpStream, shared: &Shared) -> Option<()> {
         stream.read_exact(&mut body).ok()?;
         let answer = if let (Some(command), Some((keeper, _))) = (path.strip_prefix("here/"), &*shared.keeper.read().unwrap()) {
             keeper.answer(command, headers["authorization"].trim_start_matches("Bearer "), &headers["x-knujia-call"], &body)
+        } else if path == "p/p/checks" {
+            // Every keeper asks that by itself. It isn't what the tests count, or have a trouble for.
+            Err(err!("no_checks", "There is never anything to check here.").status(404))
         } else {
             let mut state = shared.state.lock().unwrap();
             let trouble = if path.is_empty() { None } else { state.trouble.pop() };
@@ -129,6 +165,10 @@ fn serve(stream: TcpStream, shared: &Shared) -> Option<()> {
                 state.desks.clear();
             }
             state.sizes.push(body.len());
+            // What one process says to another on the same computer has not left it.
+            if !path.starts_with("here/") {
+                state.heard.extend(&body);
+            }
             let answer = state.answer(&path, &headers, &body);
             if trouble == Some(Trouble::After) {
                 return None;
@@ -137,7 +177,7 @@ fn serve(stream: TcpStream, shared: &Shared) -> Option<()> {
         };
         let (status, body) = answer.map_or_else(|e| (e.status, serde_json::to_vec(&e.to_json()).unwrap()), |body| (200, body));
         let out = stream.get_mut();
-        out.write_all(format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes()).and_then(|()| out.write_all(&body)).ok()?;
+        out.write_all(format!("HTTP/1.1 {status} X\r\nX-Knujia-Version: {}\r\nContent-Length: {}\r\n\r\n", knujia_core::VERSION, body.len()).as_bytes()).and_then(|()| out.write_all(&body)).ok()?;
         if headers.get("connection").is_some_and(|c| c.eq_ignore_ascii_case("close")) {
             return None;
         }
@@ -145,6 +185,11 @@ fn serve(stream: TcpStream, shared: &Shared) -> Option<()> {
 }
 
 impl State {
+    /// Whether a call had this id.
+    pub fn has_answered(&self, id: &str) -> bool {
+        self.calls.contains_key(id)
+    }
+
     fn answer(&mut self, path: &str, headers: &HashMap<String, String>, body: &[u8]) -> Result<Vec<u8>> {
         let json = |value: Value| Ok(serde_json::to_vec(&value)?);
         if path.is_empty() {
@@ -183,13 +228,27 @@ impl State {
             }
             "fetch" => {
                 let hashes: Vec<Hash> = serde_json::from_value(serde_json::from_slice::<Value>(body)?["blobs"].clone())?;
-                return pack(&json!({}), &some_of(&self.store, hashes));
+                return pack(&json!({}), &some_of(&self.store, hashes)?);
+            }
+            "whose" => {
+                let files: BTreeMap<String, Option<FileRef>> = serde_json::from_slice(body)?;
+                self.asked.extend(files.keys().cloned());
+                let version = |path: &String, file| Version { path: path.clone(), file, change: Some(ChangeId(7)), is_own: self.lies, by: "evo".into(), of: "eve".into() };
+                return json(json!(files.iter().map(|(path, file)| (path.clone(), [Some(path), self.moved.get(path)].into_iter().flatten().map(|name| version(name, *file)).collect::<Vec<_>>())).collect::<BTreeMap<_, _>>()));
+            }
+            "keyring" => {
+                let args: Value = serde_json::from_slice(body)?;
+                if self.keyring.is_empty() && !args["line"].is_null() {
+                    self.keyring.push(args["line"].clone());
+                }
+                return json(json!({ "lines": self.keyring }));
             }
             "undo" => return Err(err!("nothing_to_undo", "Nothing is ever undone here.").status(409)),
             _ => {}
         }
         let id = headers["x-knujia-call"].clone();
         self.got.extend(headers.get("x-knujia-got").iter().flat_map(|got| got.split(',')).map(String::from));
+        self.loud += usize::from(command == "keep" && !headers.contains_key("knujia-quiet"));
         let (request, blobs) = unpack::<Request>(body)?;
         let mut left_out = vec![];
         let mut held = *EMPTY_TREE;
@@ -203,6 +262,8 @@ impl State {
                 return Err(err!("missing_object", "Send them.").status(409).with("missing", missing));
             }
             self.store.0.blobs.extend(blobs);
+            // It hears only of versions that it knows.
+            assert!(desk.read.iter().all(|read| self.store.0.blobs.contains_key(&read.hash)), "{:?}", desk.read);
             self.read.extend(desk.read.iter().map(|read| read.path.clone()));
             let mut edits = desk.edits.clone();
             left_out.extend(edits.keys().filter(|path| Some(*path) == self.refuses.as_ref()).cloned());
@@ -224,24 +285,37 @@ impl State {
             }
         };
         if request.desk.is_none() {
+            if self.leaves {
+                return Err(err!("used_up", "It is away.").status(503));
+            }
             if command == "start" {
                 // It waits, and meanwhile somebody lands something.
                 self.edit("while waiting", Some("1"));
             }
-            return pack(&Response { reply, desk: None, later: false }, &[]);
+            return pack(&Response { reply, desk: None, later: false, ..Response::default() }, &[]);
         }
         let tree = self.tree.unwrap();
-        let files: Edits = diff_trees(&self.store, held, tree)?.into_iter().map(|d| (d.path, d.after)).filter(|(path, _)| !left_out.contains(path)).collect();
-        let along = some_of(&self.store, files.values().flatten().map(|f| f.hash).collect());
-        let left_out = left_out.into_iter().map(|path| Ok((path.clone(), find(&self.store, tree, &path)?))).collect::<Result<_>>()?;
+        let mut files: Edits = diff_trees(&self.store, held, tree)?.into_iter().map(|d| (d.path, d.after)).filter(|(path, _)| !left_out.contains(path)).collect();
+        let mut left_out = left_out.into_iter().map(|path| Ok((path.clone(), find(&self.store, tree, &path)?))).collect::<Result<Edits>>()?;
+        for (path, has) in request.desk.iter().flat_map(|desk| &desk.not_offered) {
+            match find(&self.store, tree, path)? {
+                None => _ = left_out.insert(path.clone(), None),
+                now => if now != Some(*has) { files.insert(path.clone(), now); },
+            }
+        }
+        let along = some_of(&self.store, files.values().flatten().map(|f| f.hash).collect())?;
         // There is never anything to begin at once.
-        let later = command == "start";
-        pack(&Response { reply, desk: Some(Move { workspace: Some(WorkspaceId(1)), tree, files, left_out }), later }, &along)
+        let later = command == "start" || self.leaves;
+        pack(&Response { reply, desk: Some(Move { workspace: Some(WorkspaceId(1)), tree, on: None, files, left_out }), later, ..Response::default() }, &along)
     }
 
     fn edit(&mut self, path: &str, text: Option<&str>) {
+        self.make(path, text.map(|text| (Kind::File, text)));
+    }
+
+    fn make(&mut self, path: &str, file: Option<(Kind, &str)>) {
         let mut draft = Draft::new(&self.store);
-        let file = text.map(|text| draft.put_blob(text.as_bytes())).map(|hash| knujia_core::objects::FileRef { kind: knujia_core::objects::Kind::File, hash });
+        let file = file.map(|(kind, text)| FileRef { kind, hash: draft.put_blob(text.as_bytes()) });
         let tree = draft.apply(self.tree.unwrap(), &[(path.to_string(), file)].into()).unwrap().tree;
         let new = draft.new;
         self.store.keep(new);
@@ -258,12 +332,16 @@ impl State {
 }
 
 /// An answer has its limits: here 1 MB, or one file.
-fn some_of(store: &MemoryStore, hashes: Vec<Hash>) -> Vec<(Hash, Arc<[u8]>)> {
+fn some_of(store: &MemoryStore, hashes: Vec<Hash>) -> Result<Vec<(Hash, Arc<[u8]>)>> {
     let mut size = 0;
-    let blobs = hashes.into_iter().map(|hash| (hash, store.blob(hash).unwrap()));
-    blobs.take_while(|(_, data)| {
-        let fits = size == 0 || size + data.len() <= 1 << 20;
+    let mut blobs = vec![];
+    for hash in hashes {
+        let data = store.blob(hash)?;
         size += data.len();
-        fits
-    }).collect()
+        if !blobs.is_empty() && size > 1 << 20 {
+            break;
+        }
+        blobs.push((hash, data));
+    }
+    Ok(blobs)
 }

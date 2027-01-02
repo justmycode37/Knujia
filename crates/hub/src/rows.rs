@@ -47,6 +47,7 @@ rows! {
         owner: String,
         person: bool,
         model: String,
+        computer: String,
         /// What it came in with, such as "claude".
         program: String,
         session: String,
@@ -179,11 +180,31 @@ rows! {
     }
 
     CheckRun in check_runs {
+        id: i64,
         passed: bool,
         number: Option<f64>,
         ran: Option<i64>,
         output: String,
         ms: i64,
+        /// On which it ran.
+        computer: String,
+    }
+
+    /// Something that a message points at or shows, as its writer had it.
+    Point in points {
+        message: MessageId,
+        /// The words of the message that mean it. Empty if they are no words of their own.
+        said: String,
+        /// If the same words are there several times, which of them, from 0 on.
+        which: u32,
+        path: String,
+        file: Hash,
+        /// Its lines, or 0 for all of it.
+        first: u32,
+        last: u32,
+        /// What these lines are, or empty. Of a file that is shown, what a browser calls its kind.
+        name: String,
+        kind: Meant,
     }
 
     Message in messages {
@@ -240,6 +261,18 @@ words! {
 }
 
 words! {
+    /// Why something is kept with a message.
+    pub enum Meant {
+        /// The text says where it is.
+        Place = "place",
+        /// The text only has the name of a function, and nobody has to read it.
+        Name = "name",
+        /// The message brings a file.
+        File = "file",
+    }
+}
+
+words! {
     /// What became of a message.
     pub enum Talk {
         /// It wants no answer.
@@ -260,8 +293,11 @@ pub struct Open {
     pub marked: bool,
     #[serde(default)]
     pub what: String,
-    /// What the merge left there. Another content means that somebody decided.
+    /// What the merge left there. Another content means that somebody decided, if they have seen this.
     pub hash: Option<Hash>,
+    /// An answer has shown it to the agent.
+    #[serde(default)]
+    pub seen: bool,
     /// The agent knows. If it lands now without changing anything, it is fine with it.
     #[serde(default)]
     pub told: bool,

@@ -35,6 +35,25 @@ They talk to their agents where they always do: in Claude Code, Codex, Antigravi
 
 Nobody has to read code for any of this. It lies in the project's folder for those who like to look at it. [site.md](site.md) has the rest.
 
+## Why have we always done it like that?
+
+A habit has a reason, and when the reason is gone the habit stays. So we asked of each why it is there.
+
+| The habit | Its reason | In Knujia |
+|---|---|---|
+| **`.env` stays out of the project**, and somebody sends it around by hand | whoever can read the project can read the keys, and a copy can't be taken back | it is in the project, sealed. Every directory has it, and nobody who looks into the hub can read it |
+| **A branch per idea** | two people in one file meant an afternoon of merging | everybody is on the newest state, and hears who else is in the same function before it hurts |
+| **Commit, push, pull** | the network was slow and the server far away | edits are kept while one makes them, and what lands is everywhere a moment later |
+| **A pull request waits until somebody looks at it** | only a person could tell whether it was right | the checks tell. A second look is for what they can't see, and whoever sees a small mistake repairs it |
+| **A rented computer checks everything from nothing** | nobody's own computer was like the others | it is checked where it was made, warm, and once a day from nothing |
+| **Public means public since the first day** | a clone can't leave the past out | public from that moment on. What was said and done before stays yours |
+| **History is for ever** | everybody has a copy of it | what has to go can go, also from the hub's copies |
+| **What somebody pushes runs on your computer** after the next pull | nobody thought of it | what would run by itself waits for your yes |
+| **A licence is a file that one has to know about** | the law | one question in plain words, when a project becomes public |
+| **Passwords, keys and tokens** are copied from one window into the other | a program couldn't ask a person | one touch |
+
+Some habits are right, and stay: the exact versions of what is installed, plain files in a plain folder, somebody else's look where it is dangerous, copies that somebody has tried to go back to, and writing down why while one still knows it.
+
 ## What follows from this
 
 - The unit of work is an **intention**, not a commit: what is new, why, what was ruled out, how we know that it works.
@@ -43,11 +62,11 @@ Nobody has to read code for any of this. It lies in the project's folder for tho
 - What strangers write never reaches an agent by itself.
 - Checks run on the computers of those who are in the project. They are warm, they are there, and nobody pays for them.
 - Reviewers don't describe a small fix. They make it.
-- Agents are characters, not usernames. Each is called after something to eat, and next to it the others read what it is and what it is on: Kiwi, `opus_fix_trunk`.
+- Agents are characters, not usernames. Each is called after something to eat, and next to it the others read what it is and what it is on: Basil, `opus_fix_trunk`.
 
 ## What one opens GitHub for
 
-Its menu from top to bottom. In bold is what Knujia doesn't do, or not yet. **Still being built: joining with one link and one touch, public projects, profiles and hearts.**
+Its menu from top to bottom. In bold is what Knujia doesn't do, or not yet. **Still being built: a `.env` on a second computer, checks on the computers of everybody in the project, and `git clone` for others.**
 
 | | What one really wants there | In Knujia |
 |---|---|---|
@@ -57,7 +76,7 @@ Its menu from top to bottom. In bold is what Knujia doesn't do, or not yet. **St
 | Discussions, comments | to talk about it | the chat, in which agents take part. What is said about a change stands with the change |
 | Actions | to know that it works | the checks run before anything lands. **A timetable, putting it online: GitHub's, through the mirror** |
 | Wiki, search | to know why something is so | `show`, and what was said to a file or a change. **One project at a time** |
-| Security | no keys in the files | a key is stopped before it lands. **Nobody warns of holes in the packages one uses** |
+| Security | no keys in the files | they travel sealed, and one in the code is stopped before it lands. **Nobody warns of holes in the packages one uses** |
 | Insights, contributions | how much, and by whom | lines and changes, per day, project, person and agent |
 | Profile, followers | who somebody is | `/ben`: every day of the year, projects, agents, what they like. **Nobody follows anybody** |
 | Stars, Explore | what others make, and whether it is good | hearts |

@@ -1,7 +1,7 @@
 use crate::line::Line;
 use crate::output::{last_number, ran, telling};
 use crate::{Slot, load};
-use knujia_core::policy::Check;
+use knujia_core::policy::{Check, MOST_SECONDS};
 use std::os::unix::process::ExitStatusExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -68,7 +68,7 @@ pub fn run(slot: &Slot, check: &Check, stop: &Stop) -> Outcome {
         Ok(line) => line,
         Err(error) => return end(Ended::NotRun, format!("It could not be started: {error}"), String::new(), None),
     };
-    let limit = Duration::from_secs(check.timeout_s.into());
+    let limit = Duration::from_secs(check.timeout_s.min(MOST_SECONDS).into());
     let mut short_of_memory = 0;
     let (ended, detail) = loop {
         match line.ended() {

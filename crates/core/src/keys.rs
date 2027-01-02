@@ -38,13 +38,22 @@ pub struct Key<'a> {
 
 /// The first key in a file that wasn't in it before.
 pub fn added<'a>(path: &str, before: &[u8], text: &'a [u8]) -> Option<Key<'a>> {
-    let known: HashSet<_> = find(path, before).into_iter().map(|key| key.text).collect();
-    find(path, text).into_iter().find(|key| !known.contains(key.text))
+    new(path, before, text).into_iter().next()
+}
+
+/// All of them.
+pub fn new<'a>(path: &str, before: &[u8], text: &'a [u8]) -> Vec<Key<'a>> {
+    let mut found = find(path, text);
+    if !found.is_empty() {
+        let known: HashSet<_> = find(path, before).into_iter().map(|key| key.text).collect();
+        found.retain(|key| !known.contains(key.text));
+    }
+    found
 }
 
 /// All keys in a file, except those that say they are fake, in their line or in the file's name,
 /// and those that nobody has drawn at random.
-fn find<'a>(path: &str, text: &'a [u8]) -> Vec<Key<'a>> {
+pub fn find<'a>(path: &str, text: &'a [u8]) -> Vec<Key<'a>> {
     let mut found = vec![];
     if !is_text(text) || says_fake(path.as_bytes()) {
         return found;
@@ -75,7 +84,7 @@ fn says_fake(text: &[u8]) -> bool {
 }
 
 /// Not "xxxxxxxx", and not "abcdefgh1234".
-fn is_random(key: &[u8]) -> bool {
+pub(crate) fn is_random(key: &[u8]) -> bool {
     let mut seen = [false; 256];
     key.iter().for_each(|c| seen[*c as usize] = true);
     seen.iter().filter(|seen| **seen).count() >= 9 && !key.windows(5).any(|w| w.windows(2).all(|p| p[0].wrapping_add(1) == p[1]))

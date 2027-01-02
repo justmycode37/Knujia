@@ -46,12 +46,14 @@
 @media (prefers-reduced-motion: no-preference) { .play .race i { animation: takes var(--for) linear backwards; } @keyframes takes { from { transform: scaleX(0); } } }
 
 /* What there is to know about it */
+.proof > .rows { margin-top: 2.5rem; }
 .proof .numbers { margin-top: 3rem; } .facts { margin: 3rem 0 0; overflow-wrap: anywhere; } .facts dt { font-size: .9375rem; color: var(--muted); } .facts dd { margin: .125rem 0 1.75rem; line-height: 1.55; white-space: pre-line; }
 .facts .seen { display: flex; flex-wrap: wrap; gap: .5rem 1.25rem; margin-top: .5rem; } .facts .seen span { display: inline-flex; align-items: center; gap: .5rem; } .facts .seen .mark { font-size: 1.75rem; }
-.files { white-space: normal; } .files li { padding: .1875rem 0; } .files span { color: var(--muted); } .files b { font-weight: 500; color: var(--text); } .files small { margin-left: .625rem; }
+.files { white-space: normal; } .files li { padding: .1875rem 0; } .files :is(span, a) { color: var(--muted); } .files a:hover b { color: var(--said); } .files b { font-weight: 500; color: var(--text); } .files small { margin-left: .625rem; }
 .facts summary { width: fit-content; padding: .1875rem 0; color: var(--muted); cursor: pointer; } .facts [open] > summary { display: none; } .facts summary:hover { color: var(--text); }
 
 /* Taking it back */
 .undo { margin-top: 2.5rem; } .undo summary { width: fit-content; color: var(--muted); font-size: .9375rem; font-weight: 500; } .undo summary:hover { color: var(--text); }
 .undo form { display: flex; flex-wrap: wrap; gap: .75rem; max-width: 36rem; margin-top: .875rem; } .undo .trouble { width: 100%; margin: 0; text-align: left; }
 .undo input:not([type=hidden]) { flex: 1 1 14rem; min-width: 0; padding: .625rem 1.125rem; border-radius: 99px; background: var(--surface); } .undo ::placeholder { color: var(--muted); opacity: 1; }
+@media (scripting: none) { .undo { display: none; } }

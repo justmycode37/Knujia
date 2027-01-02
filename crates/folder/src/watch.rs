@@ -64,6 +64,10 @@ mod system {
         pub fn drain(&self) -> Dirty {
             Dirty::everything()
         }
+
+        pub fn take_news(&self) -> bool {
+            true
+        }
     }
 }
 
@@ -77,7 +81,7 @@ mod system {
     use std::path::Path;
     use std::ptr::{null, null_mut};
     use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     type Ref = *const c_void;
     type Callback = extern "C" fn(Ref, *mut c_void, usize, *const *const c_char, *const u32, *const u64);
@@ -170,6 +174,10 @@ mod system {
 
     struct Seen {
         dirty: Dirty,
+        /// Anything at all since [`Watch::take_news`], also in the state directory, and whoever has dealt with it.
+        news: bool,
+        /// When there was a reason to look last without any news, and how often there was.
+        rounds: (Instant, u32),
         /// The number of the last sign that came through.
         sign: u64,
         asked: u64,
@@ -185,6 +193,11 @@ mod system {
     const SIGN: &str = "sign-";
     /// If a sign doesn't come through in this time, everything is looked at.
     const PATIENCE: Duration = Duration::from_millis(200);
+    /// So often somebody looks without any news, and their sign shows whether the system still tells.
+    const ROUND: Duration = Duration::from_secs(60);
+    /// Every so many of these are a look at everything, for what it never tells, such as what another computer does
+    /// on a disk that both use.
+    const WHOLE: u32 = 10;
 
     impl Watch {
         pub fn start(root: &Path, state: &Path) -> Option<Watch> {
@@ -194,7 +207,7 @@ mod system {
             let sign = format!("{}/{SIGN}", state.strip_prefix(Path::new(std::ffi::OsStr::from_bytes(&root))).ok()?.to_str()?);
             let text = CString::new(root.clone()).ok()?;
             root.push(b'/');
-            let shared = Box::new(Shared { root, sign, seen: Mutex::new(Seen { dirty: Dirty::everything(), sign: 0, asked: 0 }), came: Condvar::new() });
+            let shared = Box::new(Shared { root, sign, seen: Mutex::new(Seen { dirty: Dirty::everything(), news: true, rounds: (Instant::now(), 0), sign: 0, asked: 0 }), came: Condvar::new() });
             let context = Context { version: 0, info: (&raw const *shared).cast_mut().cast(), retain: null(), release: null(), describe: null() };
             let system = Services::load()?;
             // SAFETY: all arguments live as long as the calls, the stream copies the context and
@@ -234,14 +247,35 @@ mod system {
             }
             let (mut seen, late) = self.shared.came.wait_timeout_while(self.shared.seen(), PATIENCE, |seen| made.is_ok() && seen.sign < sign).unwrap_or_else(PoisonError::into_inner);
             let dirty = std::mem::take(&mut seen.dirty);
+            let is_late = made.is_err() || late.timed_out();
+            // As long as it doesn't keep up, its silence says nothing.
+            seen.news |= is_late;
             drop(seen);
             own.remove(&file);
-            if made.is_err() || late.timed_out() { Dirty::everything() } else { dirty }
+            if is_late { Dirty::everything() } else { dirty }
+        }
+
+        /// Whether there is a reason to look, for the one who looks again and again.
+        pub fn take_news(&self) -> bool {
+            self.shared.seen().take_news(Instant::now())
         }
 
         /// Whatever has already arrived, without waiting on `fseventsd`.
         pub fn drain(&self) -> Dirty {
             std::mem::take(&mut self.shared.seen().dirty)
+        }
+    }
+
+    impl Seen {
+        fn take_news(&mut self, now: Instant) -> bool {
+            if now.duration_since(self.rounds.0) >= ROUND {
+                self.rounds = (now, self.rounds.1 + 1);
+                self.news = true;
+                if self.rounds.1.is_multiple_of(WHOLE) {
+                    self.dirty = Dirty::everything();
+                }
+            }
+            std::mem::take(&mut self.news)
         }
     }
 
@@ -276,19 +310,34 @@ mod system {
             let path = unsafe { CStr::from_ptr(*path) }.to_bytes();
             let inside = path.strip_prefix(&*shared.root).and_then(|path| std::str::from_utf8(path).ok());
             match inside {
-                _ if flags & LOST != 0 => seen.dirty = Dirty::everything(),
-                Some(path) if path.starts_with(".knujia/") => {
-                    if let Some(sign) = path.strip_prefix(&shared.sign)
-                        && let Ok(sign) = sign.parse()
-                    {
-                        seen.sign = seen.sign.max(sign);
-                        shared.came.notify_all();
+                Some(path) if flags & LOST == 0 && path.starts_with(".knujia/") => {
+                    if let Some(sign) = path.strip_prefix(&shared.sign) {
+                        if let Ok(sign) = sign.parse() {
+                            seen.sign = seen.sign.max(sign);
+                            shared.came.notify_all();
+                        }
+                    } else if path.starts_with(shared.sign.trim_end_matches(SIGN)) {
+                        seen.news = true;
                     }
+                    // The rest are the directories of agents, in that of their person.
+                    continue;
                 }
-                Some(path) => seen.dirty.add(path.trim_end_matches('/'), flags & IS_DIR != 0),
-                // The directory itself, or a name that nobody can read.
-                None => seen.dirty = Dirty::everything(),
+                Some(path) if flags & LOST == 0 => seen.dirty.add(path.trim_end_matches('/'), flags & IS_DIR != 0),
+                // Or the directory itself, or a name that nobody can read.
+                _ => seen.dirty = Dirty::everything(),
             }
+            seen.news = true;
+        }
+    }
+
+    #[test]
+    fn nobody_relies_on_silence_for_long() {
+        let begun = Instant::now();
+        let mut seen = Seen { dirty: Dirty::default(), news: false, rounds: (begun, 0), sign: 0, asked: 0 };
+        for minute in 1..=20 {
+            let now = begun + ROUND * minute;
+            assert!(!seen.take_news(now - Duration::from_secs(1)) && seen.take_news(now) && !seen.take_news(now), "{minute}");
+            assert_eq!(std::mem::take(&mut seen.dirty).all, minute % 10 == 0, "{minute}");
         }
     }
 }

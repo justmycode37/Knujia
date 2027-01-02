@@ -113,7 +113,7 @@ fn an_old_request_cannot_bring_back_what_was_taken_out() {
     assert!(!ann.files.contains_key("secret.txt"));
 }
 
-/// The client never sends them, so this one isn't ours. What lands would take the place of the person's
+/// Our client seals them first, so this one isn't ours. What lands would take the place of the person's
 /// own file.
 #[test]
 fn the_hub_takes_no_secret_that_the_project_does_not_have() {
@@ -125,7 +125,7 @@ fn the_hub_takes_no_secret_that_the_project_does_not_have() {
     for (path, text) in secrets {
         ann.write(path, text);
         let reply = ann.ok("save", json!({}));
-        assert!(reply["not_saved"].to_string().contains(&format!("{path}: looks like a secret")), "{path}: {reply}");
+        assert!(reply["not_saved"].to_string().contains(&format!("{path}: has secrets in it")), "{path}: {reply}");
         ann.remove(path);
     }
     ann.write("tls/ca.pem", "-----BEGIN CERTIFICATE-----\n");
@@ -142,7 +142,7 @@ fn the_hub_takes_a_secret_only_if_nobody_can_read_it() {
     let mut ann = world.agent("ann");
     ann.start("One");
     let seal = |is_env, plain: &str, before: &[u8]| Keys::new(&[[1; 32]]).seal(is_env, plain.as_bytes(), before).unwrap();
-    let mixed = seal(true, "PORT=1\n# public: PORT\nKEY=hunter2\n", b"");
+    let mixed = seal(true, "PORT=1\n# public: PORT=1\nKEY=hunter2\n", b"");
     for (path, kind, data, is_taken) in [
         ("b.pem", Kind::Sealed, b"-----BEGIN PRIVATE KEY-----\n".to_vec(), false), ("b.pem", Kind::Sealed, seal(false, "x", b""), true),
         (".env", Kind::Sealed, b"PORT=1\nKEY=hunter2\n".to_vec(), false), (".env", Kind::Sealed, mixed, true), (".env", Kind::File, b"PORT=1\nKEY=hunter2\n".to_vec(), false),
@@ -158,6 +158,31 @@ fn the_hub_takes_a_secret_only_if_nobody_can_read_it() {
     ann.land("Two secrets");
     let trunk = format!("{:?}", world.trunk());
     assert!(trunk.contains("PORT=1") && trunk.contains("KEY=sealed:") && !trunk.contains("hunter2"), "{trunk}");
+}
+
+#[test]
+fn nobody_writes_a_key_into_a_file_that_was_there() {
+    let key = "-----BEGIN PRIVATE KEY-----\nx\n";
+    // As it comes in from Git.
+    let (from, world) = (tempfile::tempdir().unwrap(), World::new());
+    for (path, text) in [("key.pem", ""), ("id_rsa", ""), (".env", ""), ("deploy", "to do\n"), ("test.pem", key), ("open.env", "A=1\n")] {
+        std::fs::write(from.path().join(path), text).unwrap();
+    }
+    super::mirror::repository(from.path());
+    world.person("kim").ok("import", super::mirror::came(from.path()));
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    for (path, text) in [("key.pem", key), ("id_rsa", "x"), (".env", "A=1"), ("deploy", key)] {
+        let was = ann.read(path);
+        ann.write(path, text);
+        let reply = ann.ok("save", json!({}));
+        assert!(reply["not_saved"].to_string().contains(&format!("{path}: has secrets in it")), "{path}: {reply}");
+        ann.write(path, &was);
+    }
+    // These were in the open all along.
+    ann.write("test.pem", &format!("{key}y\n"));
+    ann.write("open.env", "A=2\n");
+    assert!(ann.ok("save", json!({}))["not_saved"].is_null());
 }
 
 #[test]
@@ -491,4 +516,20 @@ fn a_new_directory_full_of_files_is_said_once() {
     assert!(news.contains("web/ is new in your directory, and its 300 files (1 MB)"), "{news}");
     made(&mut ann, 300..400);
     assert!(!ann.save().to_string().contains(" is new in your directory"));
+}
+
+/// What was taken out again there was looked for in what its agent was on by then, and landed.
+#[test]
+fn a_directory_takes_its_edits_back_where_it_has_brought_them() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    let mut ann = world.agent("ann");
+    let mut there = ann.elsewhere();
+    ann.start("One");
+    there.write("secret.txt", "key\n");
+    there.lost("1", "keep", json!({}));
+    ann.start("Two");
+    there.remove("secret.txt");
+    there.ok("keep", json!({}));
+    let begun = ann.start("T2");
+    assert!(!ann.files.contains_key("secret.txt"), "{begun:#}");
 }

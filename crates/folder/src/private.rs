@@ -6,6 +6,7 @@
 
 use crate::disk::{self, Way, What};
 use crate::ignore::Ignore;
+use crate::seals::List;
 use crate::Own;
 use knujia_core::objects::Kind;
 use knujia_core::paths::{self, MOST_DIRS, fold_name, is_reserved_name, path_problem};
@@ -27,17 +28,20 @@ pub fn is_secret(dir: BorrowedFd, name: &str) -> bool {
     paths::is_secret(name) || matches!(disk::read(dir, name), Ok(Some((_, data))) if paths::is_private_key(name, &data))
 }
 
-/// The paths in the list, under what `is_listed` looks for.
-pub fn listed(own: &Own) -> Result<HashMap<String, String>> {
+/// The paths in the list, under what `is_listed` looks for. What the project has and this computer can't
+/// open is among them: whatever lies there instead was never compared with it.
+pub fn listed(own: &Own) -> knujia_core::Result<HashMap<String, String>> {
     let mut text = vec![];
     match own.file(LIST, OFlags::RDONLY) {
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         file => _ = file?.take(MOST + 1).read_to_end(&mut text)?,
     }
     if text.len() as u64 > MOST {
-        return Err(Error::other(format!("the list \"{LIST}\" is too long")));
+        return Err(Error::other(format!("the list \"{LIST}\" is too long")).into());
     }
-    Ok(String::from_utf8_lossy(&text).lines().filter(|line| !line.is_empty()).map(|path| (fold_name(path).into(), path.into())).collect())
+    let text = String::from_utf8_lossy(&text);
+    let sealed = List::read(own)?;
+    Ok(text.lines().filter(|line| !line.is_empty()).chain(sealed.locked().map(String::as_str)).map(|path| (fold_name(path).into(), path.into())).collect())
 }
 
 /// Somebody else can also land another spelling of a directory.
@@ -93,7 +97,8 @@ impl Walk<'_> {
             let Some(name) = String::from_utf8(name).ok().filter(|name| !is_reserved_name(name)) else { continue };
             let (path, is_dir) = (format!("{path}{name}"), what == What::Dir);
             if old.ignores(&path, is_dir) {
-                if !new.ignores(&path, is_dir) {
+                // A `.env` travels anyway.
+                if !new.ignores(&path, is_dir) && (is_dir || !paths::is_env(&path)) {
                     self.out.push(path);
                 }
             } else if is_dir && depth < MOST_DIRS {

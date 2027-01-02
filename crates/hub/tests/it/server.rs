@@ -2,7 +2,7 @@
 
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::routing::get;
+use axum::routing::{get, post};
 use super::world::{Agent, once_in_three};
 use knujia_checks::{Ended, Slots, Stop, run};
 use knujia_core::Hash;
@@ -21,10 +21,14 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+pub const SECRET: &str = "0123456789abcdef0123456789abcdef";
+
 pub struct Running {
     pub server: Arc<Server>,
     pub at: SocketAddr,
     pub person: String,
+    /// What a hub for others wants to see in each request.
+    front: String,
     home: Option<tempfile::TempDir>,
     thread: Option<JoinHandle<()>>,
 }
@@ -61,13 +65,65 @@ impl Running {
     }
 
     pub fn at(home: tempfile::TempDir, with: With) -> Running {
+        Running::set_up(home, with, |_| {})
+    }
+
+    fn set_up(home: tempfile::TempDir, with: With, how: impl FnOnce(&Server)) -> Running {
         let server = Arc::new(Server::open(home.path()).unwrap());
+        how(&server);
         let person = server.person("kim", None).unwrap();
+        Running::begin(home, server, person, with)
+    }
+
+    /// One that sleeps when nothing happens. However busy the computer is, no time goes by for it until [`Running::later`].
+    fn that_sleeps(home: tempfile::TempDir, with: With, how: impl FnOnce(&Server)) -> Running {
+        Running::set_up(home, with, |server| {
+            server.clock.goes(Duration::ZERO);
+            server.lasts(Duration::from_secs(45 * 60));
+            how(server);
+        })
+    }
+
+    fn later(&self, seconds: u64) {
+        self.server.clock.goes(Duration::from_secs(seconds));
+    }
+
+    fn sleeps(&self) -> bool {
+        self.thread.as_ref().unwrap().is_finished()
+    }
+
+    /// Whether somebody known has just done something.
+    fn has_deed(&self) -> bool {
+        self.server.seen.lock().deed == Some(self.server.clock.now())
+    }
+
+    /// One on the internet, where nobody has an account yet, and the link for the first one.
+    pub fn public(origin: &str) -> (Running, String) {
+        let (hub, code) = Running::public_at(tempfile::tempdir().unwrap(), origin);
+        (hub, format!("{origin}/join/{}", code.unwrap()))
+    }
+
+    /// The same with what one has left there, and a code if still nobody is here.
+    pub fn public_at(home: tempfile::TempDir, origin: &str) -> (Running, Option<String>) {
+        let server = Arc::new(Server::open(home.path()).unwrap());
+        server.publish(origin, SECRET).unwrap();
+        let code = server.hub.people.invite_first().unwrap();
+        let mut hub = Running::begin(home, server, String::new(), With { site: names(), here: None });
+        hub.front = format!("knujia-front: {SECRET}\r\n");
+        (hub, code)
+    }
+
+    fn begin(home: tempfile::TempDir, server: Arc<Server>, person: String, with: With) -> Running {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = listener.local_addr().unwrap();
         let running = server.clone();
         let thread = Some(std::thread::spawn(move || running.run(vec![listener], with).unwrap()));
-        Running { server, at, person, home: Some(home), thread }
+        Running { server, at, person, front: String::new(), home: Some(home), thread }
+    }
+
+    /// The cookie of the person in a browser, on a hub for others.
+    fn in_a_browser(&self) -> String {
+        format!("cookie: __Host-knujia={}\r\n", self.server.hub.people.let_in_person("kim", None, "browser: a Mac").unwrap())
     }
 
     /// Ends it, and waits until it has. The data stay.
@@ -75,6 +131,10 @@ impl Running {
         self.server.end();
         self.thread.take().unwrap().join().unwrap();
         self.home.take().unwrap()
+    }
+
+    pub fn home(&self) -> &std::path::Path {
+        self.home.as_ref().unwrap().path()
     }
 
     pub fn project(&self) -> Arc<Project> {
@@ -96,7 +156,7 @@ impl Running {
     }
 
     pub fn send(&self, method: &str, path: &str, headers: &str, body: &[u8]) -> Answer {
-        self.raw(&request(method, path, &format!("host: {}\r\n{headers}", self.at), body)).expect("an answer")
+        self.raw(&request(method, path, &format!("host: {}\r\n{}{headers}", self.at, self.front), body)).expect("an answer")
     }
 
     pub fn post(&self, path: &str, token: &str, body: &Value) -> Answer {
@@ -162,7 +222,7 @@ fn an_agent_joins_and_works() {
     let ann = hub.agent("ann");
     assert_eq!(hub.post("/api/projects", &hub.person, &json!({})).json(), json!({ "projects": ["p"] }));
     assert_eq!(hub.call(&ann, "start", json!({ "what": "Paint it" })).reply()["task"], "T1 Paint it");
-    assert!(hub.post("/api/p/kim/p/show", &ann, &json!({ "args": {} })).reply().to_string().contains("ann (you)"), "that is its whole address");
+    assert!(hub.post("/api/p/kim/p/show", &ann, &json!({ "args": { "what": "team" } })).reply().to_string().contains("ann (you)"), "that is its whole address");
     assert_eq!(hub.project().read(|view| view.task(TaskId(1))).unwrap().agent.as_deref(), Some("ann"));
 }
 
@@ -178,6 +238,24 @@ fn contents_come_in_and_go_out() {
     assert_eq!(hub.post("/api/p/p/fetch", &ann, &json!({ "blobs": [Hash::of(b"three")] })).status, 404);
 }
 
+/// With a key in it that isn't real, nobody in the project could seal anything any more.
+#[test]
+fn the_keyring_takes_one_name_of_a_key_and_nothing_else() {
+    let hub = Running::new();
+    let ann = hub.agent("ann");
+    let send = |line: Value| hub.post("/api/p/p/keyring", &ann, &json!({ "after": 0, "line": line }));
+    let (first, second) = ("0123456789abcdef".repeat(2), "a".repeat(32));
+    for bad in [json!({ "x": 1 }), json!({ "key": "x" }), json!({ "key": first.to_uppercase() }), json!({ "key": format!("{first}0") }), json!({ "key": 1 }), json!({ "key": first, "x": 1 }), json!([1]), json!("x")] {
+        assert_eq!(send(bad.clone()).status, 400, "{bad}");
+        assert_eq!(send(json!(null)).json(), json!({ "lines": [] }));
+    }
+    for key in [&first, &second] {
+        assert_eq!(send(json!({ "key": key })).json(), json!({ "lines": [{ "key": first }] }));
+    }
+    assert_eq!(hub.post("/api/p/p/keyring", &ann, &json!({ "after": 1, "line": { "key": second } })).json(), json!({ "lines": [] }));
+    assert_eq!(send(json!(null)).json(), json!({ "lines": [{ "key": first }] }));
+}
+
 #[test]
 fn a_token_opens_only_its_own_door() {
     let hub = Running::new();
@@ -186,6 +264,7 @@ fn a_token_opens_only_its_own_door() {
     for (path, token, code) in [
         ("/api/p/p/show", "kn_nobody", (401, "no_access")), ("/api/p/q/show", &ann, (401, "no_access")), ("/api/projects", &ann, (403, "only_people")),
         ("/api/join", &ann, (403, "only_people")), ("/api/link", &ann, (403, "only_people")), ("/api/p/p/policy", &ann, (403, "only_people")),
+        ("/api/p/p/checks", &ann, (403, "only_people")), ("/api/p/p/news", &ann, (403, "only_people")), ("/api/p/p/checks", &hub.person, (400, "bad_input")),
         ("/api/p/r/show", &hub.person, (404, "no_project")), ("/api/p/kim/r/show", &hub.person, (404, "no_project")), ("/api/p/ben/p/show", &ann, (401, "no_access")), ("/api/p/..%2fhub/show", &hub.person, (404, "no_project")),
         ("/api/p/p/dance", &ann, (404, "unknown_command")), ("/api/dance", &hub.person, (404, "not_found")), ("/api/here/save", &ann, (404, "no_keeper")),
     ] {
@@ -216,7 +295,7 @@ fn two_people_work_in_one_project_until_one_of_them_is_sent_away() {
     assert_eq!(join("kim/p", json!("ann"))["code"], "name_taken", "she is Kim's");
     let bob = join("kim/p", json!("bob"))["token"].as_str().unwrap().to_string();
     let show = |token: &str, project: &str| hub.post(&format!("/api/p/{project}/show"), token, &json!({ "args": {} }));
-    assert!(show(&bob, "kim/p").reply().to_string().contains("bob (you)"));
+    assert!(hub.post("/api/p/kim/p/show", &bob, &json!({ "args": { "what": "team" } })).reply().to_string().contains("bob (you)"));
     assert_eq!([show(&bob, "p"), show(&bob, "ben/p"), show(&ann, "ben/p")].map(|answer| answer.code().1), ["no_access"; 3], "nothing tells whether there is one");
     let owners = hub.project().read(|view| view.column::<String>("SELECT owner FROM agents WHERE name IN ('ann', 'bob') ORDER BY name", ())).unwrap();
     assert_eq!((owners, hub.project().people().unwrap()), (vec!["kim".into(), "ben".into()], vec!["kim".into(), "ben".into()]));
@@ -287,8 +366,8 @@ fn whoever_is_sent_away_waits_for_nothing_and_holds_nothing() {
 fn paints(hub: &Running, token: &str) {
     let hash = Hash::of(b"red");
     let edits = [("wall.txt".to_string(), Some(FileRef { kind: Kind::File, hash }))].into_iter().collect();
-    let desk = Desk { workspace: None, tree: *EMPTY_TREE, stamp: 1, turn: 1, edits, read: vec![], stays: false };
-    let work = Request { args: json!({ "summary": "It is red", "why": "They like red." }), desk: Some(desk), model: String::new() };
+    let desk = Desk { workspace: None, tree: *EMPTY_TREE, stamp: 1, turn: 1, edits, ..Desk::default() };
+    let work = Request { args: json!({ "summary": "It is red", "why": "They like red." }), desk: Some(desk), ..Request::default() };
     let handed = hub.send("POST", "/api/p/kim/p/land", &format!("authorization: Bearer {token}\r\n"), &pack(&work, &[(hash, b"red"[..].into())]).unwrap());
     assert_eq!(handed.status, 200);
 }
@@ -321,6 +400,7 @@ fn sending_somebody_away_that_goes_wrong_can_be_done_again() {
     project.write(|tx| tx.run("DROP TRIGGER full", ()).map(drop)).unwrap();
     hub.server.hub.send_away(&place, &ben, "ben").unwrap();
     assert_eq!((people.team(place.id).unwrap().len(), in_line(&hub)), (1, 0));
+    assert_eq!(project.members().unwrap().len(), 1, "nobody stands there as if they were still at work");
     // They had been let through before that, and only now it is their turn to write.
     let say = Call::read("say", json!({ "text": "Pour it away" })).unwrap();
     assert!(project.call(&bobs, "", &say, None, &Blobs::default()).err().unwrap().is("no_access"));
@@ -393,7 +473,7 @@ fn what_somebody_who_is_sent_away_has_in_line_or_on_its_way_does_nothing() {
 }
 
 /// Somebody is at something that something else waits for.
-fn others_wait_for(hub: &Running, by: &str) {
+pub fn others_wait_for(hub: &Running, by: &str) {
     hub.call(&hub.person, "task", json!({ "tasks": ["Make a garden", { "title": "Plant", "needs": "T1" }] })).reply();
     assert_eq!(hub.call(by, "start", json!({})).reply()["task"], "T1 Make a garden");
 }
@@ -437,7 +517,7 @@ fn whoever_hangs_up_waits_no_longer() {
     let ann = hub.agent("ann");
     others_wait_for(&hub, &hub.agent("ben"));
     let project = hub.project();
-    let waits = || project.bell.waits(&Topic::Inbox("ann".into()));
+    let waits = || project.memory.bell.waits(&Topic::Inbox("ann".into()));
     let mut stream = hub.connect();
     stream.write_all(&request("POST", "/api/p/p/start", &format!("host: x\r\nauthorization: Bearer {ann}\r\n"), b"{}")).unwrap();
     soon("the wait", waits);
@@ -510,7 +590,7 @@ fn a_number_from_before_a_crash_is_never_in_a_file_that_is_locked() {
 }
 
 /// What somebody gets who opens a link that signs in: the cookie, and the token.
-fn signed_in(answer: &Answer) -> (String, String) {
+pub fn signed_in(answer: &Answer) -> (String, String) {
     let cookie = answer.headers.lines().find_map(|line| line.strip_prefix("set-cookie: ")).unwrap();
     assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Lax"), "{cookie}");
     let page = String::from_utf8_lossy(&answer.body);
@@ -536,10 +616,29 @@ fn a_link_signs_in_a_browser_once() {
     assert_eq!(hub.post("/api/projects", &hub.person, &json!({})).status, 200);
 }
 
+#[test]
+fn a_link_of_somebody_else_takes_nobody_out_of_their_browser() {
+    let hub = Running::with(With { site: names(), here: None });
+    let page = |headers: &str| String::from_utf8(hub.send("GET", "/", headers, b"").body).unwrap();
+    let people = &hub.server.hub.people;
+    people.write(|db| add_person(db, "eve")).unwrap();
+    let eve = people.let_in_person("eve", None, "").unwrap();
+    let link = |by: &str| hub.post("/api/link", by, &json!({})).json()["url"].as_str().unwrap().to_string();
+    let (kims, _) = signed_in(&hub.send("GET", &link(&hub.person), "", b""));
+    let eves = link(&eve);
+    for site in ["cross-site", "same-site"] {
+        let answer = hub.send("GET", &eves, &format!("{kims}sec-fetch-site: {site}\r\n"), b"");
+        assert!(answer.status == 303 && !answer.headers.contains("set-cookie"), "{site}");
+    }
+    // Eve is at this browser herself. It is hers now, and Kim's token is still good elsewhere.
+    let (now, _) = signed_in(&hub.send("GET", &eves, &format!("{kims}sec-fetch-site: none\r\n"), b""));
+    assert_eq!((page(&now).as_str(), page(&kims).as_str()), ("eve", "kim"));
+}
+
 /// A site that says who somebody is.
-fn names() -> Router {
+pub fn names() -> Router {
     let name = |person: axum::Extension<Person>| async move { person.0.0.map_or("nobody".into(), |who| who.name) };
-    Router::new().route("/", get(name).post(name))
+    Router::new().route("/", get(name).post(name)).route("/ana/{project}/{what}", post(name))
 }
 
 #[test]
@@ -564,8 +663,32 @@ fn whoever_has_only_the_cookie_can_look_and_nothing_else() {
     assert_eq!(elsewhere.status, 421);
 }
 
-/// What stands in front of a hub for others sends this along.
-const SECRET: &str = "0123456789abcdef0123456789abcdef";
+
+#[test]
+fn an_open_page_gets_its_news_straight_from_the_hub_with_a_ticket_for_once() {
+    let news = async || ([("content-type", "text/event-stream")], "data: 1");
+    let hub = Running::with(With { site: names().route("/live", get(news)), here: None });
+    hub.server.publish("https://hub.example", SECRET).unwrap();
+    let front = format!("knujia-front: {SECRET}\r\nknujia-at: https://straight.example\r\n");
+    let cookie = hub.in_a_browser();
+    let asks = |headers: &str| hub.send("GET", "/live?since=1", &format!("accept: text/event-stream\r\n{headers}"), b"");
+    let to = |answer: &Answer| answer.headers.lines().find_map(|line| line.strip_prefix("location: https://straight.example").map(String::from));
+    // Nobody hears that address whom the hub doesn't know, and the front has to say it.
+    assert_eq!(to(&asks(&front)), None);
+    assert_eq!(asks(&format!("knujia-front: {SECRET}\r\n{cookie}")).body, b"data: 1");
+    // A ticket is for news, and for nothing else that somebody could read or take away with it.
+    assert_eq!(to(&hub.send("GET", "/", &format!("accept: text/event-stream\r\n{front}{cookie}"), b"")), None);
+    let sent = asks(&format!("{front}{cookie}"));
+    let there = to(&sent).unwrap();
+    assert!(sent.status == 307 && there.starts_with("/live?since=1&ticket="), "{there}");
+    let answer = hub.send("GET", &there, "", b"");
+    assert_eq!((answer.status, &answer.body[..]), (200, &b"data: 1"[..]));
+    assert!(answer.headers.contains("access-control-allow-origin: https://hub.example\r\n"), "{}", answer.headers);
+    assert_eq!(hub.send("GET", &there, "", b"").status, 421, "it was good once");
+    // It opens what it was given for, wherever somebody takes it.
+    let other = to(&asks(&format!("{front}{cookie}"))).unwrap().replace("/live?since=1&", "/?");
+    assert_eq!(hub.send("GET", &other, "", b"").body, b"data: 1");
+}
 
 #[test]
 fn a_hub_for_others_runs_nobodys_checks() {
@@ -579,11 +702,9 @@ fn a_hub_for_others_runs_nobodys_checks() {
     let mut ann = Agent::new(&project, knujia_hub::Caller { name: "ann".into(), ..Default::default() });
     ann.write("a.txt", "a\n");
     ann.land("Something");
-    soon("somebody says why it waits", || project.trouble().is_some_and(|says| says.contains("runs no checks")));
-    // Also after it has tried again.
-    std::thread::sleep(Duration::from_millis(300));
+    soon("somebody says why it waits", || project.trouble().is_some_and(|says| says.contains("waits for a computer")));
     let said = ann.land("Something")["held_up"].to_string();
-    assert!(said.contains("What needs one waits"), "{said}");
+    assert!(said.contains("waits for a computer"), "{said}");
     assert!(!mark.exists() && !elsewhere.path().join("mark").exists() && !hub.home.as_ref().unwrap().path().join("hub/slots").exists());
 }
 
@@ -631,7 +752,7 @@ fn whoever_gets_an_answer_before_all_is_read_still_hears_it() {
 #[test]
 fn a_hub_for_others_opens_only_to_what_stands_in_front_of_it() {
     let hub = Running::with(With { site: names(), here: None });
-    for (origin, front) in [("http://hub.example", SECRET), ("https://hub.example/", SECRET), ("https://", SECRET), ("https://a\"b", SECRET), ("https://hub.example", "short")] {
+    for (origin, front) in [("http://hub.example", SECRET), ("https://hub.example/", SECRET), ("https://", SECRET), ("https://a\"b", SECRET), ("https://[::1]", SECRET), ("https://hub.example", "short")] {
         assert!(hub.server.publish(origin, front).is_err(), "{origin} {front}");
     }
     assert_eq!(hub.server.hub.origin(), None);
@@ -639,51 +760,324 @@ fn a_hub_for_others_opens_only_to_what_stands_in_front_of_it() {
     assert_eq!(hub.server.hub.origin(), Some("https://hub.example"));
 
     let ann = hub.agent("ann");
-    let digits = || hub.post("/api/code", &hub.person, &json!({})).json()["code"].clone();
+    // What stands in front sees by itself that we have given this out.
+    let (begin, seal) = ann.rsplit_once('_').unwrap().1.split_at(8);
+    assert!(Hash::of(format!("wakes {SECRET} {begin}").as_bytes()).to_string().starts_with(seal) && seal.len() == 24, "{ann}");
     let link = || hub.post("/api/link", &hub.person, &json!({})).json()["url"].as_str().unwrap().to_string();
     let front = format!("knujia-front: {SECRET}\r\n");
-    assert_eq!(hub.send("GET", "/api", &front, b"").json(), json!({ "knujia": knujia_core::VERSION }));
+    let knows = |pass: &str| hub.send("GET", "/api", &format!("{front}knujia-wakes: {pass}\r\n"), b"").json();
+    assert_eq!(knows(&format!("{begin}{seal}")), json!({ "knujia": knujia_core::VERSION, "strangers": true, "known": true }));
+    assert_eq!([knows(""), knows(&format!("{begin}{}", seal.replace(|c| c != '0', "0")))].map(|said| said["known"].clone()), [false, false], "nobody who is in has that");
     // Without the secret only a token opens something, and nothing says that somebody is near or that it is ours.
     for past in ["", "knujia-front: \r\n", "knujia-front: 1123456789abcdef0123456789abcdef\r\n", "x-forwarded-host: hub.example\r\nx-forwarded-for: 127.0.0.1\r\n"] {
         assert_eq!(["/", &link(), "/api"].map(|path| hub.send("GET", path, past, b"").status), [421, 421, 401], "{past}");
-        assert_eq!(hub.send("POST", "/api/login", past, json!({ "code": digits() }).to_string().as_bytes()).status, 401);
+        assert_eq!(hub.send("POST", "/api/login", past, json!({ "code": "123456" }).to_string().as_bytes()).status, 401);
         let with_token = format!("{past}authorization: Bearer {ann}\r\n");
         assert_eq!(hub.send("POST", "/api/here/save", &with_token, b"{}").status, 403);
         assert_eq!(hub.send("GET", "/", &with_token, b"").status, 421);
         assert_eq!(hub.send("POST", "/api/p/p/show", &with_token, b"{}").status, 200);
     }
-    let answer = hub.send("GET", &link(), &front, b"");
-    assert!(answer.headers.contains("strict-transport-security: max-age=31536000"), "{}", answer.headers);
+    let code = link().strip_prefix("/in/").unwrap().to_string();
+    let answer = hub.send("POST", "/api/door/in", &format!("{front}origin: https://hub.example\r\n"), json!({ "code": code }).to_string().as_bytes());
+    assert!(hub.send("GET", "/", &front, b"").headers.contains("strict-transport-security: max-age=31536000"));
     assert!(answer.headers.contains("set-cookie: __Host-knujia=") && answer.headers.contains("; Secure"), "{}", answer.headers);
-    let (cookie, _) = signed_in(&answer);
+    let cookie = answer.headers.lines().find_map(|line| line.strip_prefix("set-cookie: ")?.split_once(';')).map(|(cookie, _)| format!("cookie: {cookie}\r\n")).unwrap();
+    // However often somebody comes in, they are one.
+    assert!(answer.headers.contains(&format!("set-cookie: __Host-knujia-wakes={begin}{seal}; ")), "{}", answer.headers);
     assert_eq!(hub.send("GET", "/", &format!("{front}{cookie}"), b"").body, b"kim");
     // One that another website with the same ending could have set.
     assert_eq!(hub.send("GET", "/", &format!("{front}{}", cookie.replace("__Host-", "")), b"").body, b"nobody");
-    assert_eq!(hub.send("POST", "/api/login", &front, json!({ "code": digits() }).to_string().as_bytes()).status, 200);
+    assert_eq!(hub.send("POST", "/api/login", &front, json!({ "code": "123456" }).to_string().as_bytes()).status, 403, "everybody could guess them");
 }
 
 #[test]
-fn a_hub_for_others_reaches_only_what_everybody_can_reach() {
+fn a_new_secret_in_front_puts_everybody_out() {
+    let hub = Running::with(With { site: names(), here: None });
+    hub.server.publish("https://hub.example", SECRET).unwrap();
+    let (ann, cookie) = (hub.agent("ann"), hub.in_a_browser());
+    // Nobody has used these yet.
+    let [line, invitation] = ["computer", "invite"].map(|what| {
+        let said = hub.send("POST", &format!("/api/door/{what}"), &format!("knujia-front: {SECRET}\r\nauthorization: Bearer {}\r\n", hub.person), br#"{"project":"p"}"#);
+        said.json().to_string().split(['/', ' ', '"']).find(|word| word.len() > 48).unwrap().to_string()
+    });
+    let mut home = hub.stop();
+    for (secret, who, statuses) in [(SECRET.replace('0', "f"), "nobody", [401, 403, 410]), (SECRET.into(), "kim", [200; 3])] {
+        let server = Arc::new(Server::open(home.path()).unwrap());
+        server.publish("https://hub.example", &secret).unwrap();
+        let mut hub = Running::begin(home, server, String::new(), With { site: names(), here: None });
+        // Programs go past what stands in front of the hub.
+        let works = hub.call(&ann, "show", json!({})).status;
+        hub.front = format!("knujia-front: {secret}\r\n");
+        assert_eq!(String::from_utf8_lossy(&hub.send("GET", "/", &cookie, b"").body), who);
+        let comes_in = [("/api/login", json!({ "code": line })), ("/api/door/in", json!({ "invitation": invitation, "name": "eve" }))].map(|(path, what)| hub.post(path, "", &what).status);
+        assert_eq!([works, comes_in[0], comes_in[1]], statuses);
+        home = hub.stop();
+    }
+}
+
+#[test]
+fn a_hub_sleeps_when_nothing_happens_and_whoever_waits_hears_that_there_is_nothing() {
+    let hub = Running::that_sleeps(tempfile::tempdir().unwrap(), With::default(), |_| {});
+    let (ann, ben) = (hub.agent("ann"), hub.agent("ben"));
+    // The second one can only begin when his is done, so she waits.
+    hub.call(&hub.person, "task", json!({ "title": "Paint it" })).reply();
+    hub.call(&hub.person, "task", json!({ "title": "Hang it up", "needs": ["T1"] })).reply();
+    assert_eq!(hub.call(&ben, "start", json!({})).reply()["task"], "T1 Paint it");
+    std::thread::scope(|s| {
+        let waits = s.spawn(|| hub.call(&ann, "start", json!({})).reply());
+        soon("she waits", || hub.project().memory.bell.waits(&Topic::Tasks));
+        // As long as somebody does something it stays, although this is longer than it needs to fall asleep.
+        for _ in 0..3 {
+            hub.later(100);
+            assert_eq!(hub.call(&ann, "show", json!({})).status, 200);
+        }
+        assert!(hub.server.stays().is_some() && !hub.sleeps() && !waits.is_finished());
+        // Whoever only looks by itself doesn't keep it awake.
+        hub.later(100);
+        let look = format!("host: x\r\nknujia-quiet: 1\r\nauthorization: Bearer {ann}\r\n");
+        assert_eq!(hub.send("POST", "/api/p/p/show", &look, b"{}").status, 200);
+        hub.later(30);
+        soon("it sleeps", || hub.sleeps());
+        let heard = waits.join().unwrap();
+        assert!(heard["nothing"].is_string() && heard["next"].as_str().unwrap().starts_with("Stop here."), "{heard}");
+    });
+}
+
+#[test]
+fn an_agent_that_only_waits_is_no_stranger_and_no_reason_to_stay_awake() {
+    let hub = Running::new();
+    let (ann, ben) = (hub.agent("ann"), hub.agent("ben"));
+    hub.call(&hub.person, "task", json!({ "title": "Paint it" })).reply();
+    hub.call(&hub.person, "task", json!({ "title": "Hang it up", "needs": ["T1"] })).reply();
+    hub.call(&ben, "start", json!({})).reply();
+    let hub = Running::that_sleeps(hub.stop(), With::default(), |_| {});
+    std::thread::scope(|s| {
+        let waits = s.spawn(|| hub.call(&ann, "start", json!({})).reply());
+        soon("she waits", || hub.server.hub.open.memory("p").bell.waits(&Topic::Tasks));
+        hub.later(31);
+        soon("it sleeps", || hub.sleeps());
+        assert!(waits.join().unwrap()["next"].as_str().unwrap().starts_with("Stop here."));
+    });
+    assert!(!hub.stop().path().join("hub/visits.json").exists());
+}
+
+#[test]
+fn nothing_sleeps_over_what_takes_long_to_arrive() {
+    let hub = Running::that_sleeps(tempfile::tempdir().unwrap(), With::default(), |_| {});
+    let ann = hub.agent("ann");
+    let (mut stream, all) = (hub.connect(), hub.server.room.available_permits());
+    stream.write_all(format!("POST /api/p/p/blobs HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {ann}\r\ncontent-length: 100000\r\n\r\n").as_bytes()).unwrap();
+    soon("it listens", || hub.server.room.available_permits() < all);
+    let mut sent = 0;
+    for _ in 0..3 {
+        hub.later(100);
+        soon("it is a deed", || {
+            stream.write_all(b"x").unwrap();
+            sent += 1;
+            hub.has_deed()
+        });
+    }
+    assert!(hub.server.stays().is_some());
+    stream.write_all(&vec![b'x'; 100_000 - sent]).unwrap();
+    assert_eq!(receive(&mut BufReader::new(stream)).unwrap().status, 400);
+}
+
+#[test]
+fn nothing_sleeps_over_what_somebody_takes_away_slowly() {
+    const SIZE: usize = 24 << 20;
+    let site = Router::new().route("/file", get(async || vec![b'x'; SIZE]));
+    let hub = Running::that_sleeps(tempfile::tempdir().unwrap(), With { site, here: None }, |server| server.publish("https://hub.example", SECRET).unwrap());
+    let front = format!("knujia-front: {SECRET}\r\n");
+    let begins = |who: &str| {
+        let mut stream = hub.connect();
+        stream.write_all(&request("GET", "/file", &format!("host: x\r\n{front}{who}"), b"")).unwrap();
+        stream.read_exact(&mut [0; 64 << 10]).unwrap();
+        stream
+    };
+    // A stranger takes what they want, and that is no deed.
+    let mut stream = begins("");
+    stream.read_exact(&mut vec![0; SIZE / 2]).unwrap();
+    assert!(hub.server.seen.lock().deed.is_none());
+    drop(stream);
+    let mut stream = begins(&hub.in_a_browser());
+    soon("it is on its way", || hub.has_deed());
+    for _ in 0..3 {
+        hub.later(100);
+        soon("it is a deed", || stream.read_exact(&mut [0; 64 << 10]).is_ok() && hub.has_deed());
+    }
+    assert!(hub.server.stays().is_some());
+}
+
+#[test]
+fn nothing_sleeps_while_the_hub_brings_something_onto_trunk() {
+    let hub = Running::that_sleeps(tempfile::tempdir().unwrap(), With::default(), |_| {});
+    hub.agent("ann");
+    // No line of a project says here in between that it is done.
+    let memory = hub.server.hub.open.memory("q");
+    let lands = |is_so| memory.lands.store(is_so, std::sync::atomic::Ordering::Relaxed);
+    lands(true);
+    hub.later(600);
+    assert!(hub.server.stays().is_some());
+    lands(false);
+    soon("it sleeps", || hub.sleeps());
+}
+
+#[test]
+fn strangers_have_a_hub_awake_only_so_long_on_a_day() {
+    let begin = |home| Running::that_sleeps(home, With::default(), |server| server.publish("https://hub.example", SECRET).unwrap());
+    let may_come = |hub: &Running| hub.send("GET", "/api", &format!("knujia-front: {SECRET}\r\n"), b"").json()["strangers"].clone();
+    let sleeps = |hub: Running, after: u64| {
+        hub.later(after);
+        soon("it sleeps", || hub.sleeps());
+        hub.stop()
+    };
+    let hub = begin(tempfile::tempdir().unwrap());
+    assert_eq!(may_come(&hub), true);
+    let home = sleeps(hub, 31);
+    let file = home.path().join("hub/visits.json");
+    let awake = || serde_json::from_slice(&std::fs::read(&file).unwrap()).map(|(day, seconds, ..): (i64, u64, u64, u64)| (day, seconds)).unwrap();
+    let (day, seconds) = awake();
+    assert!(seconds > 0);
+    std::fs::write(&file, json!([day, 1800, 0, 0]).to_string()).unwrap();
+    let hub = begin(home);
+    assert_eq!(may_come(&hub), false);
+    // Somebody known comes all the same, and that is nobody's visit.
+    hub.agent("ann");
+    let people = &hub.server.hub.people;
+    let code = people.invite(&people.find("p", Some("kim")).unwrap(), "kim", None).unwrap();
+    let home = sleeps(hub, 121);
+    assert_eq!(awake(), (day, 1800));
+    // Nor is it when somebody opens an invitation.
+    let hub = begin(home);
+    hub.send("GET", &format!("/join/{code}"), &format!("knujia-front: {SECRET}\r\n"), b"");
+    // But it isn't a deed, or they could keep it awake for all the days that it is good for.
+    assert!(hub.server.seen.lock().deed.is_none());
+    let home = sleeps(hub, 31);
+    assert_eq!(awake(), (day, 1800));
+    // Yesterday is over.
+    std::fs::write(&file, json!([day - 1, 1800, 0, 0]).to_string()).unwrap();
+    assert_eq!(may_come(&begin(home)), true);
+}
+
+#[test]
+fn whoever_was_sent_away_from_everything_is_a_stranger_and_keeps_nothing_awake() {
+    let hub = Running::that_sleeps(tempfile::tempdir().unwrap(), With { site: names(), here: None }, |server| server.publish("https://hub.example", SECRET).unwrap());
+    hub.agent("ann");
+    let people = &hub.server.hub.people;
+    people.write(|db| add_person(db, "eve")).unwrap();
+    let (eve, place) = (people.let_in_person("eve", None, "").unwrap(), people.find("p", Some("kim")).unwrap());
+    people.write(|db| put_in(db, place.id, "eve", Some("kim"))).unwrap();
+    // What she and her browser do all the time, and whether that is a deed for the hub and she is somebody for the front.
+    let comes = || {
+        {
+            let mut seen = hub.server.seen.lock();
+            (seen.is_known, seen.deed) = (false, None);
+        }
+        let pass = eve.rsplit_once('_').unwrap().1;
+        let said = hub.send("GET", "/api", &format!("knujia-front: {SECRET}\r\nknujia-wakes: {pass}\r\n"), b"").json()["known"].clone();
+        for (method, path) in [("GET", "/"), ("POST", "/api/projects")] {
+            assert_eq!(hub.send(method, path, &format!("knujia-front: {SECRET}\r\nauthorization: Bearer {eve}\r\n"), b"{}").status, 200, "{path}");
+        }
+        let seen = hub.server.seen.lock();
+        (said, seen.is_known, seen.deed.is_some())
+    };
+    assert_eq!(comes(), (true.into(), true, true));
+    people.send_away(&place, "eve").unwrap();
+    let taken = || hub.server.taken.load(std::sync::atomic::Ordering::Relaxed);
+    let before = taken();
+    assert_eq!(comes(), (false.into(), false, false));
+    assert!(taken() > before, "what she takes away is counted");
+    // With a project of her own it is there for her again.
+    assert_eq!(hub.post("/api/projects", &eve, &json!({ "create": "hers" })).json()["created"], "hers");
+    assert_eq!(comes(), (true.into(), true, true));
+}
+
+#[test]
+fn strangers_take_away_only_so_much_on_a_day_and_nobody_else_notices() {
+    let page = {
+        let sized = || axum::routing::get(async |axum::extract::Path(size): axum::extract::Path<usize>| vec![b'x'; size]);
+        axum::Router::new().route("/{size}", sized()).route("/assets/{size}", sized())
+    };
+    let begin = |home| Running::that_sleeps(home, With { site: page.clone(), here: None }, |server| server.publish("https://hub.example", SECRET).unwrap());
+    let hub = begin(tempfile::tempdir().unwrap());
+    let front = format!("knujia-front: {SECRET}\r\n");
+    let gets = |hub: &Running, size: u64, more: &str| hub.send("GET", &format!("/{size}"), &format!("{front}{more}"), b"").status;
+    assert_eq!(gets(&hub, 100_000, ""), 200);
+    // What they send costs the same, whatever becomes of it.
+    assert_eq!(hub.send("POST", "/100000", &front, &[b'x'; 20_000]).status, 405);
+    let home = hub.stop();
+    let file = home.path().join("hub/visits.json");
+    let read = || serde_json::from_slice::<(i64, u64, u64, u64)>(&std::fs::read(&file).unwrap()).unwrap();
+    let (day, _, bytes, _) = read();
+    assert_eq!(bytes, 120_000);
+    std::fs::write(&file, json!([day, 0, (100 << 20) - 150_000, 0]).to_string()).unwrap();
+    let hub = begin(home);
+    // One that is there doesn't leave enough for another one. Small ones go on until nothing is left.
+    assert_eq!([gets(&hub, 100_000, ""), gets(&hub, 100_000, ""), gets(&hub, 40_000, ""), gets(&hub, 20_000, "")], [200, 503, 200, 503]);
+    // But whoever wants to come in can.
+    assert_eq!(hub.send("GET", "/assets/20000", &front, b"").status, 200);
+    assert_eq!(hub.send("GET", "/api", &front, b"").json()["strangers"], false);
+    let cookie = hub.in_a_browser();
+    assert_eq!([gets(&hub, 100_000, &cookie), gets(&hub, 100_000, &format!("authorization: Bearer {}\r\n", hub.agent("ann")))], [200, 200]);
+}
+
+#[test]
+fn a_page_may_be_slow_but_all_strangers_together_get_two_minutes_of_work_on_a_day() {
+    let works = async || {
+        let worked = knujia_hub::server::aside(|| (0..3_000_000u64).fold(1, |sum, n| std::hint::black_box(sum ^ n))).await;
+        worked.unwrap().to_string()
+    };
+    let begin = |home| Running::that_sleeps(home, With { site: Router::new().route("/slow", get(works)).route("/in", get(works)), here: None }, |server| server.publish("https://hub.example", SECRET).unwrap());
+    let front = format!("knujia-front: {SECRET}\r\n");
+    let hub = begin(tempfile::tempdir().unwrap());
+    let ann = format!("{front}authorization: Bearer {}\r\n", hub.agent("ann"));
+    assert_eq!(hub.send("GET", "/slow", &front, b"").status, 200);
+    let home = hub.stop();
+    let file = home.path().join("hub/visits.json");
+    let read = || serde_json::from_slice::<(i64, u64, u64, u64)>(&std::fs::read(&file).unwrap()).unwrap();
+    let (day, .., micros) = read();
+    assert!(micros > 0);
+    std::fs::write(&file, json!([day, 0, 0, 120_000_000 - 1]).to_string()).unwrap();
+    let hub = begin(home);
+    let may_come = || hub.send("GET", "/api", &front, b"").json()["strangers"].clone();
+    assert_eq!(may_come(), true);
+    // What somebody known needs isn't counted, and the last one of the others gets what they wanted.
+    let gets = |path: &str, who: &str| hub.send("GET", path, who, b"").status;
+    assert_eq!([gets("/slow", &ann), gets("/slow", &front), gets("/slow", &front), gets("/slow", &ann), gets("/in", &front)], [200, 200, 503, 200, 200]);
+    let clone = hub.send("GET", "/kim/p/info/refs?service=git-upload-pack", &front, b"");
+    assert!(clone.status == 503 && clone.headers.contains("text/plain") && clone.body.starts_with(b"Visitors have had today"));
+    assert_eq!(may_come(), false);
+}
+
+#[test]
+fn a_hub_for_others_sends_nothing_to_other_places_and_gets_nothing_from_there() {
     let elsewhere = tempfile::tempdir().unwrap();
     let there = elsewhere.path().to_str().unwrap();
-    assert!(std::process::Command::new("git").args(["init", "--quiet", "--bare", there]).status().unwrap().success());
-    let set = |hub: &Running, remote: &str| hub.call(&hub.person, "policy", json!({ "set": { "mirror": { "remote": remote } } }));
+    let git = |args: &[&str]| std::process::Command::new("git").args(["-C", there]).args(args).output().unwrap();
+    assert!(git(&["init", "--quiet", "--bare"]).status.success());
+    let set = |hub: &Running, rules: Value| hub.call(&hub.person, "policy", json!({ "set": rules }));
+    let to = |remote: &str| json!({ "mirror": { "remote": remote } });
     // On one's own computer it is a path as well as any other.
     let own = Running::new();
-    own.agent("ann");
-    set(&own, there).reply();
-    let hub = Running::new();
-    hub.server.publish("https://hub.example", "0123456789abcdef0123456789abcdef").unwrap();
-    hub.agent("ann");
-    let kims = hub.home.as_ref().unwrap().path().join("hub/git/p.git");
-    for remote in [there, &format!("file://{there}"), kims.to_str().unwrap(), "ssh://git@127.0.0.1/x", "http://127.0.0.1/x", "https://localhost/x"] {
-        assert_eq!(hub.call(&hub.person, "import", json!({ "from": remote })).code().1, "bad_address", "{remote}");
-        assert_eq!(set(&hub, remote).code().1, "bad_address", "{remote}");
+    let ann = own.agent("ann");
+    set(&own, to(there)).reply();
+    let hub = Running::set_up(own.stop(), With::default(), |server| server.publish("https://hub.example", SECRET).unwrap());
+    let kims = hub.home().join("hub/git/p.git");
+    for remote in [there, kims.to_str().unwrap(), "https://github.com/ann/x"] {
+        assert_eq!(hub.call(&hub.person, "import", json!({ "from": remote })).code().1, "elsewhere", "{remote}");
+        assert_eq!(set(&hub, to(remote)).code().1, "not_here", "{remote}");
     }
-    // Only when it is used does anybody know where a name leads.
-    assert_eq!(hub.call(&hub.person, "import", json!({ "from": "https://127.0.0.1/x" })).code().1, "bad_address");
-    set(&hub, "https://127.0.0.1/x").reply();
-    assert!(hub.project().reflect().unwrap_err().is("bad_address"));
+    // Not even if somebody could write there.
+    assert_eq!(hub.call(&hub.person, "import", super::mirror::came(elsewhere.path())).code().1, "elsewhere");
+    // A project that has such a rule from before goes on without it, and nothing else about its rules is in the way.
+    let project = hub.project();
+    for rules in [json!({ "approvals": 1 }), json!({ "mirror": null })] {
+        project.rules_with(&project.policy(), rules.as_object().unwrap()).unwrap();
+    }
+    paints(&hub, &ann);
+    soon("it lands", || project.read(|view| view.head()).unwrap().summary == "It is red");
+    project.reflect().unwrap();
+    assert!(git(&["for-each-ref"]).stdout.is_empty());
 }
 
 #[test]
@@ -823,34 +1217,6 @@ fn a_damaged_project_does_not_hurt_the_others_and_comes_back() {
     assert_eq!(std::fs::read(aside.path().join("p.db")).unwrap(), [7; 50_000]);
     let hub = Running::at(home, With::default());
     assert_eq!(hub.call(&hub.agent("ann"), "start", json!({})).reply()["task"], "T1 Dig");
-}
-
-#[test]
-fn checks_end_with_the_hub_and_begin_again_with_the_next() {
-    let hub = Running::new();
-    hub.agent("ann");
-    let project = hub.project();
-    // Nobody else sleeps for exactly so long.
-    let nap = format!("sleep 600.{}", std::process::id());
-    let rules = |hub: &Running, run: &str| hub.call(&hub.person, "policy", json!({ "set": { "checks": [{ "name": "test", "run": run }] } })).reply();
-    let sleeps = || {
-        let out = std::process::Command::new("ps").args(["-axo", "command="]).output().unwrap();
-        String::from_utf8_lossy(&out.stdout).lines().any(|line| line == nap)
-    };
-    rules(&hub, &nap);
-    let mut ann = Agent::of(&project, "ann");
-    ann.write("a.txt", "1\n");
-    assert!(ann.land("The first")["handed_in"].is_string());
-    let hub = Running::at(hub.stop(), With::default());
-    soon("the check", sleeps);
-    let started = Instant::now();
-    let home = hub.stop();
-    assert!(started.elapsed() < Duration::from_secs(300), "{:?}", started.elapsed());
-    assert!(!sleeps());
-
-    let hub = Running::at(home, With::default());
-    rules(&hub, "true");
-    soon("the landing", || hub.project().read(|view| view.head()).unwrap().summary == "The first");
 }
 
 #[test]

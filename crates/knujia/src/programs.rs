@@ -2,7 +2,7 @@
 //! Knujia. Everything here was tried with the programs themselves (December 2026). Any other one
 //! gets in through AGENTS.md and `knujia mcp`.
 
-use knujia_client::Who;
+use knujia_client::{Who, local};
 use knujia_core::{Result, err, fail};
 use serde_json::{Map, Value, json};
 use std::io;
@@ -95,10 +95,7 @@ pub struct Launch(String);
 
 impl Launch {
     pub fn here() -> Launch {
-        Launch(match std::env::var("KNUJIA_HOME") {
-            Ok(home) => format!("KNUJIA_HOME={0} {0}/bin/knujia", quoted(&home)),
-            Err(_) => "~/.knujia/bin/knujia".into(),
-        })
+        Launch(local::program())
     }
 
     fn hook(&self) -> String {
@@ -115,10 +112,6 @@ impl Launch {
         server["args"] = json!(self.server());
         json!({ "mcpServers": { "knujia": server } })
     }
-}
-
-pub fn quoted(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "'\\''"))
 }
 
 /// Whether one of the programs knows about us already.
@@ -189,13 +182,23 @@ pub fn configure(program: &Program, project: &Path, launch: Option<&Launch>) -> 
     let files = (program.files)(launch.unwrap_or(&Launch(String::new())));
     let edit = |(name, part): (&str, Part)| {
         let mut edit = Edit::new(project, name)?;
-        edit.after = match part {
-            Part::Json(part) => with_json(&edit.before, &part, launch.is_some()).map_err(|e| err!("unreadable", "{name} can't be read, so it was left alone: {}", e.message).next("Repair it, then try again."))?,
-            Part::Toml(part) => with_section(&edit.before, BEGIN, END, launch.map(|_| part.as_str())),
-        };
+        edit.after = with(&edit.before, &part, launch.is_some()).map_err(|e| err!("unreadable", "{name} can't be read, so it was left alone: {}", e.message).next("Repair it, then try again."))?;
         Ok(edit)
     };
     files.into_iter().map(edit).collect()
+}
+
+/// All files that this makes in a project that has none of them, on any computer.
+pub fn ours() -> Vec<(&'static str, String)> {
+    let launch = Launch("~/.knujia/bin/knujia".into());
+    PROGRAMS.iter().flat_map(|program| (program.files)(&launch)).filter_map(|(name, part)| Some((name, with("", &part, true).ok()?))).collect()
+}
+
+fn with(text: &str, part: &Part, on: bool) -> Result<String> {
+    match part {
+        Part::Json(part) => with_json(text, part, on),
+        Part::Toml(part) => Ok(with_section(text, BEGIN, END, on.then_some(part))),
+    }
 }
 
 /// A text with our section at its end, or without it. Everything else stays as it is.
@@ -300,6 +303,11 @@ mod tests {
 
     fn written(program: &Program, dir: &Path, launch: Option<&Launch>) -> Vec<String> {
         configure(program, dir, launch).unwrap().into_iter().filter_map(|edit| edit.write().unwrap()).collect()
+    }
+
+    #[test]
+    fn what_connect_writes_counts_as_nobodys_lines() {
+        assert!(ours().iter().all(|(name, _)| knujia_hub::counts::SETTINGS.contains(name)));
     }
 
     #[test]

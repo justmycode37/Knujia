@@ -3,6 +3,7 @@
 
 use crate::project::{Project, View};
 use crate::rows::*;
+use crate::show::points;
 use crate::talk::{self, MOST_OF_OLD, Names};
 use knujia_core::ids::*;
 use knujia_core::reply::short;
@@ -22,6 +23,8 @@ pub struct Said {
     /// T4, S12, C12 or a path, and nothing if it is about nothing.
     pub about: Vec<String>,
     pub answers: Option<Quote>,
+    /// What it points at in the project, and the files that came with it.
+    pub points: Vec<Point>,
     pub at: Millis,
     /// Whom it has reached. Nobody hears about an own message.
     pub read_by: Vec<String>,
@@ -42,8 +45,8 @@ pub struct Quote {
     pub text: String,
 }
 
-/// The newest messages of everybody, or those before one, the oldest first. What the hub says is for one
-/// agent and in no chat.
+/// The newest messages of everybody, or those before one, the oldest first. What the hub says is in it
+/// only if it is for all.
 pub fn page(view: &View, before: Option<MessageId>, most: usize) -> Result<Vec<Said>> {
     let names = Names::read(view)?;
     messages(view, before, most)?.iter().map(|m| said(view, &names, m)).collect()
@@ -55,8 +58,15 @@ pub fn page_about(view: &View, thing: &Ref) -> Result<Vec<Said>> {
     about_thing(view, thing)?.iter().map(|m| said(view, &names, m)).collect()
 }
 
+/// Messages from `from` through `to` (inclusive), the oldest first.
+pub fn between(view: &View, from: MessageId, to: MessageId, most: usize) -> Result<Vec<Said>> {
+    let names = Names::read(view)?;
+    let found: Vec<Message> = view.all("WHERE sender <> '' AND id >= ?1 AND id <= ?2 ORDER BY id ASC LIMIT ?3", (from, to, most as i64))?;
+    found.iter().map(|m| said(view, &names, m)).collect()
+}
+
 pub fn messages(view: &View, before: Option<MessageId>, most: usize) -> Result<Vec<Message>> {
-    let mut found: Vec<Message> = view.all("WHERE sender <> '' AND id < ?1 ORDER BY id DESC LIMIT ?2", (before.map_or(i64::MAX, |id| id.0), most as i64))?;
+    let mut found: Vec<Message> = view.all("WHERE (sender <> '' OR target = 'all') AND id < ?1 ORDER BY id DESC LIMIT ?2", (before.map_or(i64::MAX, |id| id.0), most as i64))?;
     found.reverse();
     Ok(found)
 }
@@ -70,6 +80,7 @@ fn said(view: &View, names: &Names, m: &Message) -> Result<Said> {
         is_for_all: talk::is_for_all(m),
         about: m.target.split(", ").filter(|thing| !["", talk::ALL].contains(thing)).map(String::from).collect(),
         answers: answers.map(|m| Quote { id: m.id, text: short(&m.text, 200), by: m.sender }),
+        points: points::of(view, m.id)?,
         at: m.at,
         read_by: view.column("SELECT agent FROM receipts WHERE message = ?1 AND read IS NOT NULL ORDER BY read, agent", (m.id,))?,
         text: m.text.clone(),
@@ -80,13 +91,14 @@ impl Project {
     /// Somebody has had these in front of them. So they are no news any more, and whoever wrote them can see
     /// that they were read.
     pub fn saw(&self, who: &str, these: &[MessageId]) -> Result<()> {
-        const THESE: &str = "FROM messages WHERE id IN (SELECT value FROM json_each(?2)) AND sender NOT IN ('', ?1)";
+        const THESE: &str = "FROM messages WHERE id IN (SELECT value FROM json_each(?2)) AND sender <> ?1";
         let these = serde_json::to_string(&these.iter().map(|id| id.0).collect::<Vec<_>>())?;
         // Whoever looks again and again has read most of it, and reading is free.
         let new = format!("SELECT 1 {THESE} AND NOT EXISTS (SELECT 1 FROM receipts WHERE agent = ?1 AND message = id AND read IS NOT NULL) LIMIT 1");
         if self.read(|view| view.value::<i64>(&new, (who, &these)))?.is_none() {
             return Ok(());
         }
+        self.memory.has_words.lock().remove(who);
         self.write(|tx| {
             tx.run(
                 &format!(

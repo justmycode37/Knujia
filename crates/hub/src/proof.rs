@@ -38,10 +38,7 @@ fn one(view: &View, tree: Hash, proof: &str) -> Result<Value> {
 }
 
 fn side(view: &View, tree: Hash, text: &str) -> Result<(&'static str, Reply)> {
-    let (path, sent) = match text.rsplit_once('@') {
-        Some((path, hash)) if hash.parse::<Hash>().is_ok() => (path, hash.parse().ok()),
-        _ => (text, None),
-    };
+    let (path, sent) = sent(text);
     let mime = type_of(path);
     let kind = mime.split('/').next().unwrap_or_default();
     if !KINDS.contains(&mime) {
@@ -55,16 +52,7 @@ fn side(view: &View, tree: Hash, text: &str) -> Result<(&'static str, Reply)> {
         }
         return Err(err!("bad_proof", "Not every browser shows {}.", short(path, 80)).next("Give a png, jpg, webp, gif, mp4, webm or html."));
     }
-    let hash = match sent {
-        Some(hash) => hash,
-        None => match find(view, tree, path.trim_start_matches("./"))? {
-            Some(file) => file.hash,
-            None => return Err(err!("bad_proof", "There is no {} in your directory.", short(path, 80)).next("Give its path from the top of the project, or the whole path.")),
-        },
-    };
-    if !view.has(hash, false)? {
-        return Err(err!("missing_object", "The contents of {path} are missing.").status(409).with("missing", [hash]));
-    }
+    let hash = contents(view, tree, path, sent)?;
     if mime == "text/html" {
         touchable(path, &view.blob(hash)?)?;
     }
@@ -90,10 +78,31 @@ fn type_of(path: &str) -> &'static str {
     }
 }
 
+/// `shot.png@<hash>` is a file that the client has uploaded, from wherever it was.
+pub fn sent(text: &str) -> (&str, Option<Hash>) {
+    let sent = text.rsplit_once('@').and_then(|(path, hash)| Some((path, Some(hash.parse().ok()?))));
+    sent.unwrap_or((text, None))
+}
+
+/// Which contents a file has that somebody gives for others to see. One that wasn't sent is in their directory.
+pub fn contents(view: &View, tree: Hash, path: &str, sent: Option<Hash>) -> Result<Hash> {
+    let hash = match sent {
+        Some(hash) => hash,
+        None => match find(view, tree, path.trim_start_matches("./"))? {
+            Some(file) => file.hash,
+            None => return Err(err!("bad_proof", "There is no {} in your directory.", short(path, 80)).next("Give its path from the top of the project, or the whole path.")),
+        },
+    };
+    if !view.has(hash, false)? {
+        return Err(err!("missing_object", "The contents of {path} are missing.").status(409).with("missing", [hash]));
+    }
+    Ok(hash)
+}
+
 const LARGEST_SCENE: usize = 200 << 10;
 
 /// A page is shown in a frame that reaches nothing. What needs more than itself would stay empty.
-fn touchable(path: &str, page: &[u8]) -> Result<()> {
+pub fn touchable(path: &str, page: &[u8]) -> Result<()> {
     let bad = |what: &str, next: &str| Err(err!("bad_proof", "{path} {what}.").next(next));
     if page.len() > LARGEST_SCENE {
         return bad("is larger than 200 KB", "Show one thing, with small pictures inside the page, or give a picture instead.");

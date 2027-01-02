@@ -1,0 +1,18 @@
+/* ---------- Coming in: one field, one button, and the line for a computer ---------- */
+.begin form { display: grid; justify-items: center; gap: 1rem; margin-top: 1.5rem; }
+.begin input:not(.digits) { width: min(20rem, 80vw); padding: .75rem 1.25rem; border-radius: 28px; background: var(--surface); text-align: center; font-size: 1.375rem; font-weight: 600; }
+.begin .line { width: min(44rem, 90vw); margin: 1.75rem 0 1.25rem; padding: 1.125rem 1.5rem; border-radius: 28px; background: var(--surface); overflow-wrap: anywhere; user-select: all; }
+.begin .quiet-link, .begin a:not(.primary) { color: var(--muted); font-size: .9375rem; }
+.begin .quiet-link:hover, .begin a:not(.primary):hover { color: var(--text); }
+.begin .many { justify-content: center; margin-top: .75rem; } #move { display: contents; } #move a.primary { margin-top: 1.5rem; } #move .ways { margin-top: 1.5rem; }
+.begin h2 { margin-top: 2.5rem; font-size: 1.125rem; } .begin h2.asks { font-size: 2.5rem; font-weight: 600; line-height: 1.1; letter-spacing: -.03em; } @media (max-width: 47.99rem) { .begin h2.asks { font-size: 2rem; } }
+.ways { display: grid; gap: .5rem; width: min(30rem, 90vw); margin-top: .75rem; text-align: left; }
+.ways li { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: .75rem 1.25rem; border-radius: 22px; background: var(--surface); }
+.ways :is(b, small) { display: block; } .ways small { color: var(--muted); }
+.ways form { margin: 0; flex: none; }
+.ways label { display: flex; flex: 1; align-items: center; justify-content: space-between; cursor: pointer; }
+.begin .ways input { width: 1.375rem; height: 1.375rem; padding: 0; accent-color: var(--blue); }
+.ways :is(.named, small)::first-letter { text-transform: uppercase; }
+.begin img { width: 8rem; }
+.begin form + p { margin-top: 1.25rem; } .begin .primary + p { margin-top: 1rem; } .line span { white-space: nowrap; }
+.begin .trouble { margin-top: 1.25rem; }

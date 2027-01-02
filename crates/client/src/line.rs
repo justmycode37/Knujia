@@ -93,6 +93,13 @@ impl Line {
         Ok(Line::Safe(Box::new(line)))
     }
 
+    /// To somebody who isn't a hub. Reading gives up every second, so that whoever reads can say how long they wait.
+    pub fn to_others(address: &str) -> io::Result<Line> {
+        let line = Line::open(&Address::of(address).map_err(|e| io::Error::other(e.message.as_str()))?, Duration::from_secs(10))?;
+        line.socket().set_read_timeout(Some(Duration::from_secs(1)))?;
+        Ok(line)
+    }
+
     pub fn socket(&self) -> &TcpStream {
         match self {
             Line::Plain(stream) => stream,

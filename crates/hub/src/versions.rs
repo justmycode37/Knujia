@@ -6,13 +6,23 @@ use crate::project::View;
 use crate::show::users::is_import;
 use knujia_code::{Change, File, SymbolChange};
 use knujia_core::diff::{hunks, is_text, lines};
-use knujia_core::objects::{Source, portion};
+use knujia_core::kept::Kept;
+use knujia_core::objects::{FileRef, Source, portion};
 use knujia_core::{Hash, Result};
 use parking_lot::Mutex;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
+
+fn key(path: &str, versions: &[Option<Hash>]) -> Hash {
+    let mut key = path.as_bytes().to_vec();
+    for version in versions {
+        key.push(0);
+        key.extend(version.iter().flat_map(|hash| hash.0));
+    }
+    Hash::of(&key)
+}
 
 /// Answers that stay true for good, as they are about contents.
 pub struct Known<T, const MOST: usize = 20_000>(Mutex<HashMap<Hash, Arc<T>>>);
@@ -24,17 +34,8 @@ impl<T, const MOST: usize> Default for Known<T, MOST> {
 }
 
 impl<T, const MOST: usize> Known<T, MOST> {
-    fn key(path: &str, versions: &[Option<Hash>]) -> Hash {
-        let mut key = path.as_bytes().to_vec();
-        for version in versions {
-            key.push(0);
-            key.extend(version.iter().flat_map(|hash| hash.0));
-        }
-        Hash::of(&key)
-    }
-
     pub fn peek(&self, path: &str, versions: &[Option<Hash>]) -> Option<Arc<T>> {
-        self.0.lock().get(&Self::key(path, versions)).cloned()
+        self.0.lock().get(&key(path, versions)).cloned()
     }
 
     pub fn insert(&self, path: &str, versions: &[Option<Hash>], value: T) -> Arc<T> {
@@ -43,7 +44,7 @@ impl<T, const MOST: usize> Known<T, MOST> {
         if known.len() >= MOST {
             known.clear();
         }
-        known.insert(Self::key(path, versions), answer.clone());
+        known.insert(key(path, versions), answer.clone());
         answer
     }
 
@@ -55,21 +56,74 @@ impl<T, const MOST: usize> Known<T, MOST> {
     }
 }
 
-#[derive(Default)]
+/// What an edit is on top of another version, with its text if that is new. `None` if they collide.
+type Moved = Option<(FileRef, Option<Arc<[u8]>>)>;
+
+/// One side of a collision brought onto the other's base.
+pub struct Rebased(Kept<Hash, Moved>);
+
+impl Default for Rebased {
+    fn default() -> Self {
+        Rebased(Kept::new(256, 4 << 20))
+    }
+}
+
+impl Rebased {
+    pub fn get(&self, path: &str, versions: &[Option<Hash>], work_out: impl FnOnce() -> Result<Moved>) -> Result<Moved> {
+        let key = key(path, versions);
+        if let Some(known) = self.0.get(&key) {
+            return Ok(known);
+        }
+        let moved = work_out()?;
+        let size = moved.as_ref().and_then(|(_, text)| text.as_ref()).map_or(0, |text| text.len());
+        self.0.put(key, moved.clone(), size);
+        Ok(moved)
+    }
+}
+
+/// What was worked out about a project until now. Whatever looks at it goes on with the one that there was when it
+/// began, so nothing that is forgotten meanwhile gets into the next one.
 pub struct Versions {
-    files: Known<File, 4_000>,
+    files: Kept<Hash, Arc<File>>,
     /// Where the edits of two agents don't merge (near.rs).
     pub collisions: Known<Option<String>>,
+    /// (near.rs)
+    pub rebased: Rebased,
+    /// Whether some version of a file still has an edit that somebody took along.
+    pub still: Known<bool>,
     pub footprints: Known<Footprint, 1000>,
     pub glances: Known<String, 1000>,
     /// How much of each language is in a directory (view/made.rs).
     pub weights: Known<BTreeMap<usize, u64>, 50_000>,
 }
 
+impl Default for Versions {
+    fn default() -> Self {
+        Versions { files: Kept::new(4_000, 64 << 20), collisions: Known::default(), rebased: Rebased::default(), still: Known::default(), footprints: Known::default(), glances: Known::default(), weights: Known::default() }
+    }
+}
+
+/// Nobody works on with texts from before.
+impl Drop for Versions {
+    fn drop(&mut self) {
+        knujia_code::forget();
+    }
+}
+
 impl Versions {
+    fn file(&self, path: &str, version: Hash, work_out: impl FnOnce() -> Result<File>) -> Result<Arc<File>> {
+        let key = key(path, &[Some(version)]);
+        if let Some(known) = self.files.get(&key) {
+            return Ok(known);
+        }
+        let file = Arc::new(work_out()?);
+        self.files.put(key, file.clone(), file.size());
+        Ok(file)
+    }
+
     /// What is in a version of a file whose text is at hand, read once for outline, uses and errors.
     pub fn read(&self, path: &str, version: Hash, text: &[u8]) -> Arc<File> {
-        self.files.get(path, &[Some(version)], || Ok(knujia_code::read(path, text))).unwrap_or_default()
+        self.file(path, version, || Ok(knujia_code::read(path, text))).unwrap_or_default()
     }
 }
 
@@ -81,7 +135,7 @@ impl View<'_> {
     /// Everything known about a version of a file. Empty if there is none, or nobody reads such a file.
     pub fn file(&self, path: &str, version: Option<Hash>) -> Result<Arc<File>> {
         let Some(hash) = version else { return Ok(Arc::default()) };
-        self.project.versions.files.get(path, &[version], || match knujia_code::will_read(path, self.size(hash)?) {
+        self.versions.file(path, hash, || match knujia_code::will_read(path, self.size(hash)?) {
             true => Ok(knujia_code::read(path, &self.blob(hash)?)),
             false => Ok(File::default()),
         })
@@ -92,7 +146,7 @@ impl View<'_> {
         let mut seen = HashSet::new();
         let mut todo = vec![];
         for (path, hash) in wanted {
-            if self.project.versions.files.peek(path, &[Some(hash)]).is_none() && seen.insert((path, hash)) {
+            if self.versions.files.get(&key(path, &[Some(hash)])).is_none() && seen.insert((path, hash)) {
                 let size = self.size(hash)?;
                 if knujia_code::will_read(path, size) {
                     todo.push((path, hash, size));
@@ -104,7 +158,8 @@ impl View<'_> {
             let now = portion(left, |(.., size)| Ok(*size))?;
             left = &left[now.len()..];
             let texts = now.iter().map(|(_, hash, _)| self.blob(*hash)).collect::<Result<Vec<_>>>()?;
-            now.par_iter().zip(texts).for_each(|((path, hash, _), text)| _ = self.project.versions.read(path, *hash, &text));
+            let versions = &*self.versions;
+            now.par_iter().zip(texts).for_each(|((path, hash, _), text)| _ = versions.read(path, *hash, &text));
         }
         Ok(())
     }
@@ -172,9 +227,37 @@ mod tests {
         project.read(|view| {
             assert!(view.blob(too_large).is_err());
             view.warm_files([("a.rs", small), ("b.rs", too_large), ("c.md", too_large), ("d.bin", too_large)])?;
-            assert!(view.project.versions.files.peek("a.rs", &[Some(small)]).is_some_and(|file| file.outline[0].name == "a"));
+            assert!(view.versions.files.get(&key("a.rs", &[Some(small)])).is_some_and(|file| file.outline[0].name == "a"));
             assert!(view.file("b.rs", Some(too_large))?.outline.is_empty());
             Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn what_was_moved_is_kept_unless_it_is_too_long() {
+        let versions = Versions::default();
+        let known = |path: &str, length: usize| {
+            let text = Arc::<[u8]>::from(vec![b'x'; length]);
+            let file = FileRef { kind: knujia_core::objects::Kind::File, hash: Hash::of(&text) };
+            let moved = |new: bool| versions.rebased.get(path, &[None], || Ok(new.then(|| (file, Some(text.clone()))))).unwrap().is_some();
+            moved(true) && moved(false)
+        };
+        assert!(known("a.rs", 2 << 20) && !known("b.rs", (2 << 20) + 1));
+    }
+
+    #[test]
+    fn work_that_began_before_something_was_forgotten_brings_nothing_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("test", &dir.path().join("test.db")).unwrap();
+        let hash = Hash::of(b"fn a() {}");
+        project.read(|before| {
+            project.forget_versions();
+            before.versions.read("a.rs", hash, b"fn a() {}");
+            before.versions.still.insert("a.rs", &[Some(hash)], true);
+            project.read(|after| {
+                assert!(after.versions.files.get(&key("a.rs", &[Some(hash)])).is_none() && after.versions.still.peek("a.rs", &[Some(hash)]).is_none());
+                Ok(())
+            })
         }).unwrap();
     }
 }

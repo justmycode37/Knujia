@@ -419,6 +419,42 @@ fn that_one_calls_what_the_other_changes_is_news_once_it_is_on_trunk() {
 }
 
 #[test]
+fn what_is_gone_is_said_once_however_often_its_file_changed_since() {
+    let world = world();
+    let mut ann = at_work(&world, "ann");
+    replace(&mut ann, "src/queue.rs", "/// Holds jobs.", "fn small() -> Queue {\n    Queue { max: 1 }\n}\n\n/// Holds jobs.");
+    assert_eq!(after(&mut ann), NONE);
+    lands(&world, "src/queue.rs", "    max: usize,\n", "");
+    lands(&world, "src/queue.rs", "    queue.len()", "    queue.len() + 1");
+    let heard = after(&mut ann);
+    assert!(heard.len() == 1 && heard[0].contains("Queue::max is gone (you use it in src/queue.rs:2)"), "{heard:?}");
+    ann.write("src/other.rs", "fn other() {}\n");
+    assert_eq!(after(&mut ann), NONE);
+}
+
+#[test]
+fn that_more_files_may_use_something_is_no_news() {
+    let world = world();
+    let mut ann = at_work(&world, "ann");
+    ann.look("src/main.rs", None);
+    replace(&mut ann, "src/main.rs", "    println!(\"hello\");", "    start();");
+    after(&mut ann);
+    lands(&world, "src/main.rs", "fn start()", "pub fn start()");
+    assert_eq!(after(&mut ann), NONE);
+}
+
+#[test]
+fn what_is_new_inside_is_heard_also_if_more_files_may_use_it_now() {
+    let world = world();
+    let mut ann = at_work(&world, "ann");
+    ann.look("src/main.rs", Some((7, 9)));
+    assert_eq!(after(&mut ann), NONE);
+    lands(&world, "src/main.rs", "fn start() {", "pub fn start() {\n    stop();");
+    let heard = news(&ann.save());
+    assert!(heard.len() == 1 && heard[0].contains("inside start()"), "{heard:?}");
+}
+
+#[test]
 fn a_variable_of_the_same_name_is_not_the_function() {
     let world = world();
     let mut ann = at_work(&world, "ann");

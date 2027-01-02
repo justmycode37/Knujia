@@ -212,9 +212,17 @@ fn however_many_are_at_work_what_waits_is_seen() {
         (0..3).for_each(|n| agent.write(&format!("{}/{i}-{n}.txt", "a_long_name".repeat(7)), "new\n"));
         agent.save();
     }
+    let mut eva = world.person("eva");
+    eva.ok("keep", json!({}));
+    (0..6).for_each(|n| eva.write(&format!("{}/{n}.txt", "a_long_name".repeat(7)), "hers\n"));
+    eva.ok("keep", json!({}));
     let glance = show(&mut ann, "");
+    let waits = text(&glance["not_on_trunk"]);
+    assert!(waits.contains("eva has edited this") && waits.contains(": undo . --at W") && waits.len() < 400, "{glance:#}");
     assert!(text(&glance["trunk"]).contains("C1"), "{glance:#}");
     assert!(text(&glance["team"]).contains("agent-"), "{glance:#}");
+    let all = show(&mut ann, "team");
+    assert!(text(&all["trunk"]).contains("C1") && all["team"].as_array().unwrap().len() > 10, "{all:#}");
 }
 
 #[test]
@@ -251,6 +259,8 @@ fn an_agent_and_its_edits() {
     let diff = text(&lines["diff"]["src/queue.rs"]);
     assert!(diff.contains("\n@@ 8 Queue::next()\n") && diff.contains("\n-    pub fn next(&mut self) -> Option<u32> {\n+    pub fn next(&mut self, wait: u32) -> Option<u32> {\n"), "{diff}");
     let glance = show(&mut ann, "");
+    assert_eq!(glance["team"], json!(["ben (model): T2 A queue that waits", "1 free: show team"]), "{glance:#}");
+    let glance = show(&mut ann, "team");
     assert_eq!(glance["team"], json!(["ben (model): T2 A queue that waits. Edits notes.txt; Queue::next(), Queue::push() in src/queue.rs", "free: ann (you), first (model)"]), "{glance:#}");
 }
 
@@ -266,12 +276,12 @@ fn glance_says_the_same_right_after_a_restart() {
     cid.start("Half written");
     cid.write("src/queue.rs", "pub struct Queue {\n    jobs: Vec<u32>,\n}\nimpl Queue {\n    pub fn next(&mut self) -> Option<u32> {\n");
     cid.save();
-    let warm = show(&mut ann, "")["team"].clone();
+    let warm = show(&mut ann, "team")["team"].clone();
     assert!(warm.to_string().contains("and 2 more files"), "{warm:#}");
     let world = world.restart();
     let mut ann = ann.moved_to(&world);
-    let cold = show(&mut ann, "")["team"].clone();
-    let again = show(&mut ann, "")["team"].clone();
+    let cold = show(&mut ann, "team")["team"].clone();
+    let again = show(&mut ann, "team")["team"].clone();
     assert_eq!(cold, warm);
     assert_eq!(again, warm);
 }
@@ -287,7 +297,7 @@ fn many_removed_functions_with_many_imports_do_not_stall_save() {
     let before = worked();
     ann.save();
     assert!((worked() - before).as_secs() < 5);
-    let team = show(&mut ben, "")["team"].to_string();
+    let team = show(&mut ben, "team")["team"].to_string();
     assert!(!team.contains("n0()") && team.contains("n1()"), "{team}");
 }
 
@@ -724,7 +734,7 @@ fn a_glance_counts_those_that_it_has_no_room_for() {
     for i in 0..22 {
         world.agent(&format!("a{i}")).start(&format!("Work {i}"));
     }
-    let glance = show(&mut ann, "");
+    let glance = show(&mut ann, "team");
     let last = |key: &str| (glance[key].as_array().unwrap().len(), glance[key].as_array().unwrap().last().unwrap().clone());
     assert_eq!((last("open"), last("team")), ((11, json!("3 more")), (21, json!("3 more"))), "{glance:#}");
 }
@@ -750,7 +760,7 @@ fn a_commit_is_the_change_it_became() {
     let commit = "ff92750af29fb1f07666cb3ab46a842a45286933";
     world.project.write(|tx| tx.run("UPDATE changes SET detail = json_object('origin', json_object('commit', ?1)) WHERE id = 3", (commit,))).unwrap();
     for hash in [commit, "ff92750", "FF92750AF"] {
-        assert!(text(&show(&mut ann, hash)["change"]).starts_with("C3 by ann"), "{hash}");
+        assert!(text(&show(&mut ann, hash)["change"]).starts_with("C3 from Git, by \"ann\""), "{hash}");
         assert_eq!(text(&ann.ok("show", json!({ "what": "a.txt", "at": hash }))["code"]), "```\na\n```");
     }
     assert!(ann.fails("show", json!({ "what": "ff92751" })).is("not_found"));
@@ -776,4 +786,45 @@ fn a_version_has_the_name_that_somebody_gave_it() {
     assert!(ben.fails("say", json!({ "to": "C99", "text": "1.6" })).is("not_found"));
     // Nobody who works on a file gets to hear it.
     assert!(!render(&ben.start("Edit a.txt")).contains("went to the shop"));
+}
+
+#[test]
+fn a_glance_at_twenty_five_agents_is_short_and_says_who_is_near() {
+    let files: Vec<_> = (0..30).map(|i| (format!("src/some/directory/file_{i}.rs"), format!("pub fn f{i}() {{}}\n"))).collect();
+    let files: Vec<_> = files.iter().map(|(path, text)| (path.as_str(), text.as_str())).chain([("docs/all.md", "# All\n")]).collect();
+    let world = World::with(&files);
+    world.check("true");
+    let mut ann = world.agent("ann");
+    assert_eq!(show(&mut ann, "")["team"], json!(["1 free: show team"]), "whoever brought the files");
+    assert_eq!(show(&mut World::new().agent("ann"), "")["team"], json!(["nobody else"]));
+    let title = |i: usize| format!("{i} {}", "a title that is as long as they are in practice ".repeat(3));
+    let task = ann.start(&title(100))["task"].as_str().unwrap().split(' ').next().unwrap().to_string();
+    ann.write("src/some/directory/file_7.rs", "pub fn f7() -> u32 { 7 }\n");
+    ann.write("docs/all.md", "# All\n\nann\n");
+    ann.save();
+    for i in 0..25 {
+        let mut agent = world.agent(&format!("agent-{i}"));
+        agent.start(&title(i));
+        agent.write(&format!("src/some/directory/file_{i}.rs"), &format!("pub fn f{i}() -> u32 {{ {i} }}\n"));
+        agent.write("docs/all.md", &format!("# All\n\nagent {i}\n"));
+        match i {
+            3 => _ = agent.ok("say", json!({ "text": "@ann Which red?" })),
+            20..25 => _ = agent.land(&title(i)),
+            _ => _ = agent.save(),
+        }
+    }
+    ann.ok("task", json!({ "tasks": (200..215).map(|i| json!({ "title": title(i) })).collect::<Vec<_>>() }));
+    let mut cid = world.agent("cid");
+    cid.ok("task", json!({ "title": "Needs ann", "needs": task }));
+    ann.save();
+    let glance = show(&mut ann, "");
+    let said = render(&json!({ "you": glance["you"], "trunk": glance["trunk"], "landing": glance["landing"], "open": glance["open"], "team": glance["team"] }));
+    assert!(said.len() <= 1500, "{}: {said}", said.len());
+    let you = glance["you"].as_str().unwrap();
+    assert!(you.starts_with(&format!("on {task} 100 a title")) && you.ends_with(": show me") && you.len() <= 60, "{you}");
+    let team: Vec<&str> = glance["team"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(team[0].starts_with("agent-3 (model): ") && team[0].contains(". Asked you M"), "{team:#?}");
+    // Everybody edits the document, so that says the least.
+    assert!(team[1].starts_with("agent-7 (model): ") && team[1].ends_with("Edits 2 files that you edit: src/some/directory/file_7.rs"), "{team:#?}");
+    assert!(team.last().unwrap().contains(" more at work") && team.last().unwrap().ends_with(": show team"), "{team:#?}");
 }

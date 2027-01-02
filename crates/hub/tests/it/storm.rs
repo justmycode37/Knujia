@@ -50,6 +50,13 @@ fn take_out(who: &mut Agent, dice: &mut Dice) -> Option<String> {
     Some(word)
 }
 
+/// Whether a line was ever between markers. Both sides of a conflict stay, so it may come back.
+fn was_in_a_conflict(world: &World, word: &str) -> bool {
+    let trees: Vec<Hash> = world.project.read(|view| view.column("SELECT DISTINCT tree FROM checkpoints", ())).unwrap();
+    let is_in = |text: &String| text.split("<<<<<<< yours: ").skip(1).filter_map(|rest| rest.split(">>>>>>> theirs: ").next()).any(|sides| sides.lines().any(|line| line == word));
+    trees.into_iter().any(|tree| world.files_of(tree).values().any(is_in))
+}
+
 fn rename(who: &mut Agent, dice: &mut Dice, word: &str) {
     if let Some(path) = who.files.keys().nth(dice.roll(who.files.len().max(1))).cloned() {
         let file = who.files.remove(&path).unwrap();
@@ -139,8 +146,10 @@ fn storm(seed: u64, renames: bool, timeouts: bool) {
     for word in &words {
         let times = trunk.iter().filter(|line| *line == word).count();
         assert!(times > 0 || gone.contains(word) || timeouts && left.contains(word), "seed {seed}: {word} is gone");
-        // Both sides of a conflict stay, so a line in there may come back.
-        assert!(times == 0 || renames || !gone.contains(word) || team.iter().any(|who| who.disputed.contains(word)), "seed {seed}: {word} is back");
+        if times > 0 && gone.contains(word) {
+            assert!(renames || was_in_a_conflict(&world, word), "seed {seed}: {word} is back");
+            continue;
+        }
         // A small file that somebody renamed and somebody else edited may end up in both places.
         assert!(times < 2 || renames, "seed {seed}: {word} is there {times} times");
     }
@@ -284,7 +293,7 @@ fn ann_knows_where_everything_is(seed: u64) {
     for word in &words {
         assert_eq!(all.iter().filter(|line| *line == word).count(), 1, "seed {seed}: {word}\n{}", log.join("\n"));
     }
-    let back = gone.iter().find(|word| all.contains(&word.as_str()) && !ann.disputed.contains(*word) && !ben.disputed.contains(*word));
+    let back = gone.iter().find(|word| all.contains(&word.as_str()) && !was_in_a_conflict(&world, word));
     assert_eq!(back, None, "seed {seed}\n{}", log.join("\n"));
 }
 
@@ -617,7 +626,7 @@ fn two_folders(seed: u64, from: &Path) {
             deleted.insert(path.to_string());
         }
     }
-    let import = json!({ "from": from });
+    let import = super::mirror::came(from);
     if dice.roll(2) == 0 { _ = kim[0].lost("import", "import", import) } else { _ = kim[0].ok("import", import) }
     // What was gone before is still gone when the folder has heard of the import. Not so if a review
     // is the first that it hears of, with other files: then it may come back afterwards.

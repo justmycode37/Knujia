@@ -190,8 +190,8 @@ fn a_directory_that_never_was_is_not_believed() {
     let mut eve = world.agent("eve");
     let made_up = Hash::of(b"nothing");
     for desk in [
-        Desk { workspace: Some(WorkspaceId(i64::MAX)), tree: made_up, stamp: 1, turn: 1, edits: [].into(), read: vec![], stays: false },
-        Desk { workspace: Some(WorkspaceId(-1)), tree: *EMPTY_TREE, stamp: u64::MAX, turn: u64::MAX, edits: [("x".into(), Some(knujia_core::objects::FileRef { kind: Kind::File, hash: made_up }))].into(), read: vec![], stays: true },
+        Desk { workspace: Some(WorkspaceId(i64::MAX)), tree: made_up, stamp: 1, turn: 1, ..Desk::default() },
+        Desk { workspace: Some(WorkspaceId(-1)), tree: *EMPTY_TREE, stamp: u64::MAX, turn: u64::MAX, edits: [("x".into(), Some(knujia_core::objects::FileRef { kind: Kind::File, hash: made_up }))].into(), stays: true, ..Desk::default() },
     ] {
         let e = eve.raw("save", json!({}), &desk).err().unwrap();
         assert!(is_polite(&e) && e.status == 409, "{e:?}");

@@ -5,43 +5,51 @@
 
 mod access;
 mod api;
+mod door;
+mod clone;
 pub mod passkey;
+mod spent;
+mod straight;
 mod stream;
 
 use crate::hub::{Caller, Hub};
+use crate::open;
+use crate::people::asked_by;
 use crate::project::Project;
-use crate::{Topic, care, db};
+use crate::{Topic, care, db, doors};
 use access::Access;
 use axum::Router;
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::response::Response;
 use hyper::Request;
-use hyper::body::Incoming;
-use hyper::header::{CONTENT_TYPE, HOST, HeaderMap, HeaderValue, STRICT_TRANSPORT_SECURITY};
+use hyper::body::{Body as _, Incoming};
+use hyper::header::{ACCEPT, CONTENT_TYPE, HOST, HeaderMap, HeaderValue, RETRY_AFTER, STRICT_TRANSPORT_SECURITY};
 use hyper::server::conn::http1;
 use hyper::service::{Service, service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
-use knujia_checks::{Slots, Stop};
 use knujia_core::reply::Reply;
 use knujia_core::time::{ago, now};
 use knujia_core::{Error, Hash, Result, err, reply};
 use parking_lot::Mutex;
 use rustix::fs::{FlockOperation, flock};
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
-use std::collections::{HashMap, HashSet};
+pub use spent::aside;
+use spent::SPENT;
+use std::collections::HashMap;
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::{Duration, Instant};
 use stream::{Coming, Patient, UntilTheEnd};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::{Notify, Semaphore, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 use tokio::task::JoinSet;
 
 /// How many commands run at the same time. The others wait for their turn.
@@ -49,21 +57,34 @@ const AT_ONCE: usize = 24;
 /// Calls that the keeper answers. Each has a thread for as long as it takes, and asks the hub itself
 /// meanwhile. So they have threads of their own, or they would wait for each other for ever.
 const HERE: usize = 400;
+/// How many answers for a clone are worked out at the same time, and how many are on their way.
+const CLONES: usize = 2;
+const OUT: usize = 256;
 /// What goes on beside the commands, for all projects together.
-const BESIDE: usize = 16;
-/// What waits for an address that somebody has named to a hub for others. An account has one of these places: with
-/// more, whoever names addresses that never say anything could stop all others.
+pub(crate) const BESIDE: usize = 16;
+/// Histories that come in. An account has one of these places, so that nobody holds up all others.
 const FAR: usize = 4;
 /// How long somebody may take to say what they want, and how long an idle connection stays open.
 const PATIENCE: Duration = Duration::from_secs(60);
+const DAY: Duration = Duration::from_secs(24 * 3600);
 /// How often the projects are looked after.
 const TICK: Duration = Duration::from_secs(3);
 /// How long somebody without a token may take, on a hub for others: until it is clear what they want, and until
 /// all of it is there.
 const HEAD_OF_A_STRANGER: Duration = Duration::from_secs(if cfg!(debug_assertions) { 2 } else { 5 });
 const BODY_OF_A_STRANGER: Duration = Duration::from_secs(if cfg!(debug_assertions) { 2 } else { 10 });
+/// How long nothing may happen until a hub that can sleep does so. Waking up takes two seconds.
+const QUIET: Duration = Duration::from_secs(120);
+/// The same as long as nobody known has done anything. Anybody can open a page, and they can't keep it awake.
+const STRANGERS: Duration = Duration::from_secs(30);
+/// So long all of them together may have it awake on one day. Then they have to wait for the next, and nobody else has to.
+const VISITS: Duration = Duration::from_secs(30 * 60);
+/// And so much they may take away. What somebody needs to come in goes on after that.
+const TAKES: u64 = 100 << 20;
+/// And so long a processor may work for them. Each page by itself may be as slow as it is.
+const WORK: Duration = Duration::from_secs(120);
+const WAY_IN: [&str; 5] = ["in", "join", "get", "assets", "api"];
 const MINUTE: Duration = Duration::from_secs(60);
-const DAY: Duration = Duration::from_secs(24 * 3600);
 /// The header with the secret of what stands in front of a hub for others.
 const FRONT: &str = "knujia-front";
 const LOG: u64 = 8 << 20;
@@ -72,21 +93,57 @@ const HERE_LASTS: Duration = Duration::from_secs(1);
 /// How long what is running gets to finish when the hub ends.
 const LAST_CALL: Duration = Duration::from_secs(10);
 
+/// What has happened since the hub began, for one that can sleep.
+pub(crate) struct Seen {
+    begun: Instant,
+    /// Somebody whom it knows was here, if only to wait. Then it isn't the time of strangers that goes by.
+    pub(crate) is_known: bool,
+    /// When somebody known did something last, other than waiting or looking at an open page.
+    pub(crate) deed: Option<Instant>,
+}
+
+/// What time it is for a hub that can sleep. In a test it stands still, except when that says how much time goes by.
+#[derive(Default)]
+pub(crate) struct Clock(Mutex<Option<Instant>>);
+
+impl Clock {
+    pub(crate) fn now(&self) -> Instant {
+        self.0.lock().unwrap_or_else(Instant::now)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn goes(&self, time: Duration) {
+        let now = self.now();
+        *self.0.lock() = Some(now + time);
+    }
+}
+
 pub struct Server {
     pub hub: Arc<Hub>,
     access: Access,
     /// What proves that a request comes through what stands in front of a hub for others.
     front: OnceLock<Hash>,
+    /// When this computer is taken away from a hub that can sleep.
+    lasts: OnceLock<Instant>,
+    pub(crate) clock: Clock,
+    pub(crate) seen: Mutex<Seen>,
+    /// What strangers have taken away and sent since it began.
+    pub(crate) taken: AtomicU64,
+    /// How many microseconds a processor has worked for them since then.
+    spent: Arc<AtomicU64>,
+    tickets: Mutex<Vec<straight::Ticket>>,
     turns: Arc<Semaphore>,
+    /// For what Git works out for those who clone, and for what is on its way to them.
+    clones: Arc<Semaphore>,
+    out: Arc<Semaphore>,
     here: Arc<Semaphore>,
-    beside: Arc<Semaphore>,
+    pub(crate) beside: Arc<Semaphore>,
     far: Arc<Semaphore>,
     /// Whose something is out there right now.
     away: Mutex<HashMap<String, Arc<Semaphore>>>,
     /// Memory for what is on its way in, in kilobytes.
-    room: Semaphore,
+    pub(crate) room: Semaphore,
     ends: watch::Sender<bool>,
-    wake: Notify,
     /// What the log knows already.
     trouble: Mutex<HashMap<String, String>>,
     dir: PathBuf,
@@ -109,9 +166,34 @@ pub struct With {
 #[derive(Clone, Debug)]
 pub struct Person(pub Option<Caller>);
 
-/// How many checks of a project run at the same time. Most of them keep more than one core busy.
-fn at_once() -> usize {
-    std::thread::available_parallelism().map_or(1, |cores| cores.get() / 4).clamp(1, 8)
+/// What all strangers together may still have of a day.
+struct Left {
+    awake: Duration,
+    bytes: u64,
+    work: Duration,
+}
+
+/// What somebody needs to come in, whatever others have used up.
+fn is_way_in(path: &str) -> bool {
+    path.split('/').nth(1).is_some_and(|first| WAY_IN.contains(&first))
+}
+
+fn tomorrow() -> Response {
+    let said = "Visitors have had today what this hub can give them for nothing. Come back tomorrow, or as somebody who has access.\n";
+    Response::builder().status(503).header(CONTENT_TYPE, "text/plain; charset=utf-8").header(RETRY_AFTER, "3600").body(Body::from(said)).expect("this is fine")
+}
+
+fn today() -> i64 {
+    now() / DAY.as_millis() as i64
+}
+
+/// For the pages of a hub for others that let somebody in.
+#[derive(Clone, Debug, Default)]
+pub struct Entry {
+    /// Whose the link is that they have opened.
+    pub whose: Option<String>,
+    /// The browser that is asking, among all that opens an account.
+    pub id: Option<i64>,
 }
 
 impl Server {
@@ -128,14 +210,21 @@ impl Server {
             access: Access::new(hub.people.clone()),
             hub,
             front: OnceLock::new(),
+            lasts: OnceLock::new(),
+            clock: Clock::default(),
+            seen: Mutex::new(Seen { begun: Instant::now(), is_known: false, deed: None }),
+            taken: AtomicU64::new(0),
+            spent: Arc::default(),
+            tickets: Mutex::default(),
             turns: Arc::new(Semaphore::new(AT_ONCE)),
+            clones: Arc::new(Semaphore::new(CLONES)),
+            out: Arc::new(Semaphore::new(OUT)),
             here: Arc::new(Semaphore::new(HERE)),
             beside: Arc::new(Semaphore::new(BESIDE)),
             far: Arc::new(Semaphore::new(FAR)),
             away: Mutex::default(),
             room: Semaphore::new(api::ROOM_KB),
             ends: watch::Sender::new(false),
-            wake: Notify::new(),
             trouble: Mutex::default(),
             dir,
             pid,
@@ -162,6 +251,7 @@ impl Server {
         }
         self.hub.set_origin(origin);
         _ = self.front.set(Hash::of(front.as_bytes()));
+        _ = self.hub.people.front.set(front.into());
         Ok(())
     }
 
@@ -173,6 +263,101 @@ impl Server {
             Some(front) => Hash::of(access::text(headers, FRONT).as_bytes()) == *front,
             None => access::is_here(access::text(headers, HOST)),
         }
+    }
+
+    /// Makes this a hub that sleeps when nothing happens: it ends, and something else starts it again when somebody
+    /// needs it. That is worth it where every minute counts. After this time it is ended anyway.
+    pub fn lasts(&self, time: Duration) {
+        _ = self.lasts.set(self.clock.now() + time);
+    }
+
+    /// What is left for strangers today. `None` if it doesn't sleep.
+    fn visits(&self) -> Option<Left> {
+        self.lasts.get()?;
+        let file = std::fs::read(self.dir.join("visits.json")).ok().and_then(|file| serde_json::from_slice::<(i64, u64, u64, u64)>(&file).ok());
+        let (_, seconds, bytes, micros) = file.filter(|(day, ..)| *day == today()).unwrap_or_default();
+        Some(Left {
+            awake: VISITS.saturating_sub(Duration::from_secs(seconds)),
+            bytes: TAKES.saturating_sub(bytes + self.taken.load(Ordering::Relaxed)),
+            work: WORK.saturating_sub(Duration::from_micros(micros + self.spent.load(Ordering::Relaxed))),
+        })
+    }
+
+    /// An answer for a stranger, if there is enough left for it today. What is on its way is counted before it begins,
+    /// so many at the same time don't get more.
+    fn rations(&self, path: &str, answer: Response) -> Response {
+        let size = answer.body().size_hint().upper().unwrap_or(0);
+        if is_way_in(path) || self.visits().is_none_or(|left| size <= left.bytes) {
+            self.taken.fetch_add(size, Ordering::Relaxed);
+            return answer;
+        }
+        tomorrow()
+    }
+
+    /// Writes down what strangers have had: also how long it was awake, if nobody else came. That is in whole minutes,
+    /// because that is what it costs.
+    fn count_visit(&self) -> Result<()> {
+        let Seen { begun, is_known, .. } = *self.seen.lock();
+        let Some(left) = self.visits() else { return Ok(()) };
+        if is_known && self.taken.load(Ordering::Relaxed) + self.spent.load(Ordering::Relaxed) == 0 {
+            return Ok(());
+        }
+        let awake = if is_known { 0 } else { ((self.clock.now() - begun).as_secs() / 60 + 1) * 60 };
+        Ok(std::fs::write(self.dir.join("visits.json"), serde_json::to_vec(&(today(), (VISITS - left.awake).as_secs() + awake, TAKES - left.bytes, (WORK - left.work).as_micros() as u64))?)?)
+    }
+
+    /// Whether what the hub costs is for them. Only where it costs something does that have to be asked.
+    fn is_for(&self, who: &Caller) -> bool {
+        self.lasts.get().is_none() || self.hub.people.belongs(&who.owner)
+    }
+
+    /// Somebody did something, so the hub stays awake, if it is there for them.
+    fn did(&self, who: &Caller) {
+        if self.is_for(who) {
+            self.goes_on();
+        }
+    }
+
+    fn goes_on(&self) {
+        let mut seen = self.seen.lock();
+        (seen.is_known, seen.deed) = (true, Some(self.clock.now()));
+    }
+
+    /// Waits until it is time to sleep.
+    async fn is_tired(&self) {
+        while let Some(time) = self.stays() {
+            tokio::time::sleep(if cfg!(test) { Duration::from_millis(5) } else { time }).await;
+        }
+        log("nothing happens, so the hub sleeps");
+    }
+
+    /// When to ask again whether it is time to sleep, and `None` if it is. The nearer the end, the shorter the silence
+    /// that is taken for it, so that nobody is cut off in the middle of something.
+    pub(crate) fn stays(&self) -> Option<Duration> {
+        let Some(end) = self.lasts.get() else { return Some(DAY) };
+        let now = self.clock.now();
+        // Nobody asks while the hub merges what somebody has handed in. That is its own work, and ends by itself.
+        if self.hub.open.lands() && now < *end {
+            return Some(Duration::from_millis(100));
+        }
+        let Seen { begun, is_known, deed } = *self.seen.lock();
+        let (since, quiet, most) = match deed {
+            Some(deed) => (deed, QUIET, 5),
+            None if is_known => (begun, STRANGERS, 2),
+            // Whoever wakes it up says what they want within a few seconds.
+            None => (begun, STRANGERS.min(self.visits()?.awake.max(Duration::from_secs(5))), 2),
+        };
+        let quiet_for = now.saturating_duration_since(since);
+        let left = quiet.min(end.saturating_duration_since(now) / 4).saturating_sub(quiet_for);
+        let is_idle = self.turns.available_permits() == AT_ONCE && self.beside.available_permits() == BESIDE && self.far.available_permits() == FAR && self.out.available_permits() == OUT && !self.hub.is_busy();
+        // Strangers don't keep it awake with a lot of work either, also when somebody known was here before them.
+        let is_time = left.is_zero() && (is_idle || now >= *end || quiet_for >= quiet * most);
+        (!is_time).then(|| left.max(Duration::from_millis(20)))
+    }
+
+    /// Whom such a link would let in.
+    pub fn whose(&self, code: &str) -> Option<String> {
+        self.access.whose(code)
     }
 
     fn is_https(&self) -> bool {
@@ -190,9 +375,10 @@ impl Server {
         let most = more_files();
         listeners.iter().try_for_each(|listener| listener.set_nonblocking(true))?;
         let _guarded: Vec<_> = listeners.iter().filter_map(|listener| Some(knujia_checks::guard(listener.local_addr().ok()?.port()))).collect();
-        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(AT_ONCE + HERE + BESIDE + FAR).enable_all().build()?;
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(AT_ONCE + HERE + BESIDE + FAR + OUT).enable_all().build()?;
         log(&format!("hub {} begins, process {}", knujia_core::VERSION, std::process::id()));
         let result = runtime.block_on(self.clone().serve(listeners, Arc::new(with), most));
+        self.count_visit().unwrap_or_else(|e| self.said("visits", &e));
         self.end();
         // Whoever only waits for a hub elsewhere asks again, and is no reason to stay.
         let is_done = self.turns.available_permits() == AT_ONCE && self.beside.available_permits() == BESIDE;
@@ -213,6 +399,7 @@ impl Server {
             _ = term.recv() => {}
             _ = int.recv() => {}
             _ = ends.wait_for(|ends| *ends) => {}
+            () = self.is_tired() => {}
         }
         self.end();
         self.hub.stop();
@@ -260,20 +447,46 @@ impl Server {
                 }
             }
         };
-        let service = service_fn(|request: Request<Incoming>| {
-            let (server, with, is_known) = (self.clone(), with.clone(), is_known.clone());
+        // What somebody known takes away is a deed as long as it goes on, or the hub would fall asleep over it.
+        let is_deed = Arc::new(AtomicBool::new(false));
+        let goes_on = {
+            let (server, is_deed) = (self.clone(), is_deed.clone());
+            Box::new(move || if is_deed.load(Ordering::Relaxed) { server.goes_on() })
+        };
+        let service = service_fn(|mut request: Request<Incoming>| {
+            let (server, with, is_known, is_deed) = (self.clone(), with.clone(), is_known.clone(), is_deed.clone());
             async move {
-                let is_through = server.is_through(request.headers());
-                let has_token = server.caller(request.headers()).is_ok();
+                let has_ticket = server.takes_ticket(&mut request);
+                let is_through = has_ticket || server.is_through(request.headers());
+                let caller = server.caller(request.headers()).ok();
+                let has_token = caller.is_some();
+                let by = server.token(request.headers()).filter(|_| has_token);
                 is_known.fetch_or(is_through || has_token, Ordering::Relaxed);
+                let who = caller.map(|id| id.who.clone()).or_else(|| server.visitor(&request));
+                let is_stranger = !who.is_some_and(|who| server.is_for(&who));
+                let path = request.uri().path().to_string();
                 let (head, body) = request.into_parts();
                 let body = Coming::new(body, (server.hub.origin().is_some() && !has_token).then_some(BODY_OF_A_STRANGER));
-                let answer = server.answer(Request::from_parts(head, Body::new(body.clone())), &with, is_through).await;
-                body.read_on().await;
+                let is_quiet = head.headers.contains_key(api::QUIET) || access::text(&head.headers, ACCEPT) == "text/event-stream";
+                is_deed.store(!is_stranger && !is_quiet, Ordering::Relaxed);
+                let spent = if is_stranger { server.spent.clone() } else { Arc::default() };
+                let mut answer = match is_stranger && !is_way_in(&path) && server.visits().is_some_and(|left| left.work.is_zero()) {
+                    true => Ok(tomorrow()),
+                    false => SPENT.scope(spent, asked_by(by, server.clone().answer(Request::from_parts(head, Body::new(body.clone())), &with, is_through))).await,
+                };
+                if has_ticket {
+                    answer.iter_mut().for_each(|answer| server.lets_hear(answer));
+                } else if is_stranger {
+                    answer = answer.map(|answer| server.rations(&path, answer));
+                }
+                let took = body.read_on().await;
+                if is_stranger {
+                    server.taken.fetch_add(took, Ordering::Relaxed);
+                }
                 answer
             }
         });
-        let connection = http1::Builder::new().timer(TokioTimer::new()).header_read_timeout(PATIENCE).max_buf_size(64 << 10).serve_connection(TokioIo::new(Patient::new(stream, PATIENCE)), service);
+        let connection = http1::Builder::new().timer(TokioTimer::new()).header_read_timeout(PATIENCE).max_buf_size(64 << 10).serve_connection(TokioIo::new(Patient::new(stream, PATIENCE, goes_on)), service);
         let mut connection = pin!(connection);
         tokio::select! {
             // What goes wrong here is on the other side: they hung up, or don't speak HTTP.
@@ -292,7 +505,15 @@ impl Server {
         if !is_through {
             return Ok(Response::builder().status(421).body(Body::from("There is nothing here.\n")).expect("this is fine"));
         }
-        let mut answer = self.site(request, with).await;
+        // Somebody who is just coming in is no stranger any more. But to open an invitation isn't a deed, or whoever has one
+        // could keep the hub awake for all of its seven days.
+        if request.uri().path().split('/').any(|part| door::is_code(part) && (self.whose(part).is_some() || self.hub.people.invitation(part).is_ok())) {
+            self.seen.lock().is_known = true;
+        }
+        let mut answer = match clone::Wanted::of(&request) {
+            Some(wanted) => self.clone_of(wanted, request).await,
+            None => self.site(request, with).await,
+        };
         if self.is_https() {
             answer.headers_mut().insert(STRICT_TRANSPORT_SECURITY, HeaderValue::from_static("max-age=31536000"));
         }
@@ -304,32 +525,64 @@ impl Server {
         if let Some(answer) = self.sign_in(&head).await {
             return answer;
         }
+        if let Some(answer) = self.hand_out(&head).await {
+            return answer;
+        }
         let mut request = Request::from_parts(head, body);
+        if let Some(answer) = self.sends_on(&request) {
+            return answer;
+        }
         // Before it is asked who this is, so that nobody who is signed out meanwhile stays.
         let out = self.hub.people.out.subscribe();
         let mut who = self.visitor(&request);
         if who.is_some() && !request.method().is_safe() {
             // They decide how long the rest takes, and may be signed out until it is here.
             let (head, mut body) = request.into_parts();
+            let no = |e: Error| Response::builder().status(e.status).header("content-type", "application/json").body(Body::from(e.to_json().to_string())).expect("this is fine");
             let body = match self.receive(&head, &mut body, api::BODY).await {
-                Ok(body) => body,
-                Err(e) => return Response::builder().status(e.status).body(Body::from(e.message.clone())).expect("this is fine"),
+                Ok(body) => Bytes::from(body),
+                Err(e) => return no(e),
             };
-            request = Request::from_parts(head, Body::from(body));
+            request = Request::from_parts(head, Body::from(body.clone()));
             who = self.visitor(&request);
+            if let Some(Err(e)) = who.as_ref().map(|who| self.agreed(&who.name, &request, &body)) {
+                return no(e);
+            }
         }
-        request.extensions_mut().insert(Person(who));
+        let is_in = self.is_in(&request, who.is_some());
+        request.extensions_mut().insert(Person(who.clone()));
+        let entry = Entry {
+            whose: request.uri().path().strip_prefix("/in/").and_then(|code| self.whose(code)),
+            id: self.looking(request.headers()).and_then(|hash| self.hub.people.by_hash(hash)).map(|id| id.id),
+        };
+        request.extensions_mut().insert(entry);
         let answer = TowerToHyperService::new(with.site.clone()).call(request).await.unwrap_or_else(|never| match never {});
         match access::text(answer.headers(), CONTENT_TYPE).starts_with("text/event-stream") {
-            true => answer.map(|body| Body::new(UntilTheEnd::new(body, self.ends.subscribe(), out))),
-            false => answer,
+            true => answer.map(|body| Body::new(UntilTheEnd::new(body, self.ends.subscribe(), out, is_in))),
+            false => {
+                who.iter().for_each(|who| self.did(who));
+                answer
+            }
+        }
+    }
+
+    /// Whether somebody who looks at a page could still open it, whenever that is asked.
+    fn is_in(&self, request: &Request<Body>, is_known: bool) -> impl Fn() -> bool + Send + Sync + 'static {
+        let hash = self.looking(request.headers()).filter(|_| is_known);
+        let (people, path) = (self.hub.people.clone(), request.uri().path().to_string());
+        move || {
+            let id = hash.and_then(|hash| people.by_hash(hash));
+            is_known == id.is_some() && doors::enter(&people, "GET", &path, id.as_ref().map(|id| &id.who), None).is_ok()
         }
     }
 
     /// Runs something that uses the disk. It comes to its end also if nobody waits for it any more.
     async fn work<T: Send + 'static>(&self, turns: &Arc<Semaphore>, f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
-        let turn = turns.clone().acquire_owned().await?;
-        let work = tokio::task::spawn_blocking(move || {
+        Server::with(turns.clone().acquire_owned().await?, f).await
+    }
+
+    async fn with<T: Send + 'static>(turn: OwnedSemaphorePermit, f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+        let work = aside(move || {
             let _turn = turn;
             f()
         });
@@ -337,7 +590,7 @@ impl Server {
         work.await.unwrap_or_else(|e| Err(err!("internal", "A command broke: {e}").status(500)))
     }
 
-    /// The same for what waits for an address from elsewhere, on a hub for others.
+    /// The same for a history that comes in or is changed, which may take long or wait for a network.
     pub(crate) async fn far<T: Send + 'static>(&self, owner: String, f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
         let own = {
             let mut away = self.away.lock();
@@ -352,13 +605,13 @@ impl Server {
         .await
     }
 
-    /// Whatever goes on by itself. Projects do so also if nobody has asked for them since the hub
-    /// started.
+    /// Whatever goes on by itself for the projects that are open, and closes those that nobody uses.
     async fn look_after(self: Arc<Self>) {
         let mut ends = self.ends.subscribe();
-        let mut known = HashSet::new();
+        let rounds = tokio::spawn(self.clone().rounds());
         let mut lines = JoinSet::new();
-        for round in 0u64.. {
+        let mut copied = Instant::now();
+        loop {
             // Whoever works with it now works for nothing, and nobody would find it to stop it.
             if self.pid.is_lost(&self.dir.join("hub.pid")) {
                 log("the home of this hub is gone, so it ends");
@@ -370,122 +623,186 @@ impl Server {
                 self.end();
                 break;
             }
+            let is_late = copied.elapsed() > 60 * MINUTE;
+            if is_late {
+                copied = Instant::now();
+            }
             let server = self.clone();
-            let names = self.work(&self.beside, move || {
+            let opened = self.work(&self.beside, move || {
                 server.trim_log()?;
-                // Once an hour is enough.
-                if round % 1200 == 10 {
+                if is_late {
                     server.hub.people.back_up()?;
                 }
-                server.hub.projects()
+                let opened = server.hub.open.new_ones();
+                server.hub.close(open::QUIET);
+                server.hub.delete_old().unwrap_or_else(|e| server.said("deleting", &e));
+                Ok(opened)
             });
-            for name in names.await.map_err(|e| self.said("hub", &e)).unwrap_or_default() {
-                if known.contains(&name) {
-                    continue;
-                }
-                let (server, wanted) = (self.clone(), name.clone());
-                match self.work(&self.beside, move || server.hub.project(&wanted)).await {
-                    Ok(project) => {
-                        self.attend(&project);
-                        lines.spawn(self.clone().line(project));
-                        known.insert(name);
-                    }
-                    // The others go on, and so does this one when it is well again.
-                    Err(e) => self.said(&name, &e),
-                }
+            for project in opened.await.map_err(|e| self.said("hub", &e)).unwrap_or_default() {
+                self.attend(&project);
+                lines.spawn(self.clone().line(Arc::downgrade(&project)));
             }
+            while lines.try_join_next().is_some() {}
             tokio::select! {
                 () = tokio::time::sleep(TICK) => {}
-                () = self.wake.notified() => {}
+                () = self.hub.open.opened.notified() => {}
                 _ = ends.wait_for(|ends| *ends) => break,
             }
         }
-        // Checks are programs, and none may go on when the hub is gone.
+        _ = rounds.await;
         while lines.join_next().await.is_some() {}
     }
 
-    /// The way to trunk has a thread of its own, because a check may take an hour. It begins again
-    /// if it breaks.
-    async fn line(self: Arc<Self>, project: Arc<Project>) {
+    /// Goes from project to project, also to those that nobody uses: there may be work in line from before the hub
+    /// started, once a day each gets its copy, and what has failed is tried again. The next one is opened when
+    /// this one is closed again, so they never are all open for it.
+    async fn rounds(self: Arc<Self>) {
         let mut ends = self.ends.subscribe();
-        // Their checks are programs of strangers, and here are the data of all projects.
-        let is_for_others = self.hub.origin().is_some();
+        let mut next: HashMap<String, Instant> = HashMap::new();
         while !*ends.borrow() {
-            let stop = Stop::default();
-            let (says, mut said_so) = oneshot::channel();
-            let (this, until, home) = (project.clone(), stop.clone(), self.dir.clone());
-            std::thread::spawn(move || {
-                let run = || {
-                    let person = std::env::home_dir().unwrap_or_else(|| home.clone());
-                    if is_for_others {
-                        return this.run_line(None, &until);
+            let server = self.clone();
+            let files = self.work(&self.beside, move || server.hub.by_age()).await.map_err(|e| self.said("hub", &e)).unwrap_or_default();
+            next.retain(|file, _| files.contains(file));
+            for file in files {
+                // Whoever calls right after the start comes first, so nothing large begins then.
+                let is_first = !next.contains_key(&file);
+                if next.get(&file).is_some_and(|at| *at > Instant::now()) || !is_first && !self.hub.is_due(&file) {
+                    continue;
+                }
+                next.insert(file.clone(), Instant::now() + if is_first { MINUTE } else { 10 * MINUTE });
+                let (server, this) = (self.clone(), file.clone());
+                let done = self.work(&self.beside, move || {
+                    let project = server.hub.reach_file(&this)?;
+                    if !is_first {
+                        // It may be open still, and its line at rest.
+                        project.memory.bell.ring([Topic::Landing]);
+                        server.went(&project, "housekeeping", project.care(&|| *server.ends.borrow()));
                     }
-                    let slots = Slots::new(&home.join("slots").join(&this.file), at_once(), &person, &[home.parent().unwrap_or(&home)])?;
-                    slots.renew_after(DAY);
-                    this.run_line(&slots, &until)
-                };
-                _ = says.send(run());
+                    Ok(())
+                });
+                match done.await {
+                    Ok(()) => _ = self.trouble.lock().remove(&file),
+                    // The others go on, and so does this one when it is well again.
+                    Err(e) => self.said(&file, &e),
+                }
+                // What is stuck doesn't stop the others.
+                for _ in 0..600 {
+                    if !self.hub.will_close(&file) || *ends.borrow() {
+                        break;
+                    }
+                    self.hub.open.opened.notify_one();
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+            tokio::select! {
+                () = tokio::time::sleep(MINUTE) => {}
+                _ = ends.wait_for(|ends| *ends) => {}
+            }
+        }
+    }
+
+    /// The way to trunk has a thread of its own as long as there is something on it, because nobody should
+    /// wait for a turn of theirs before they hear how it went. It begins again if it breaks.
+    async fn line(self: Arc<Self>, project: Weak<Project>) {
+        let mut ends = self.ends.subscribe();
+        while !*ends.borrow() {
+            let Some(this) = project.upgrade() else { return };
+            let (memory, mut open, name) = (this.memory.clone(), this.open.subscribe(), this.name.clone());
+            // Before it looks, so that whatever comes at its end begins it once more.
+            let since = memory.bell.now();
+            let (says, mut said_so) = oneshot::channel();
+            let until = self.ends.subscribe();
+            std::thread::spawn(move || {
+                let done = this.run_line(&|| *until.borrow() || this.memory.off.load(Ordering::Relaxed));
+                drop(this);
+                _ = says.send(done);
             });
             let result = tokio::select! {
                 result = &mut said_so => result,
                 () = async { _ = ends.wait_for(|ends| *ends).await } => {
-                    stop.stop();
-                    project.bell.ring([Topic::Landing]);
+                    memory.bell.ring([Topic::Landing]);
                     said_so.await
                 }
             };
             // The panic itself is in the log already.
             if let Err(e) = result.unwrap_or_else(|_| Err(err!("internal", "It broke."))) {
-                self.said(&format!("{}: landing", project.name), &e);
+                self.said(&format!("{name}: landing"), &e);
                 tokio::time::sleep(TICK).await;
+                continue;
+            }
+            if memory.is_quiet(open::QUIET) {
+                // Now nothing holds it any more.
+                self.hub.open.opened.notify_one();
+            }
+            let until = memory.look_again.lock().unwrap_or_else(|| Instant::now() + DAY);
+            tokio::select! {
+                () = memory.bell.wait(&[Topic::Landing], since, until.into()) => {}
+                _ = open.changed() => {}
+                _ = ends.wait_for(|ends| *ends) => {}
             }
         }
     }
 
     fn attend(self: &Arc<Self>, project: &Arc<Project>) {
-        let again = |what, topics, first, pause, f| _ = tokio::spawn(self.clone().again(project.clone(), what, topics, first, pause, f));
-        again("team", vec![Topic::Tasks], Duration::ZERO, TICK, |project, _| project.tick());
-        again("Git", vec![Topic::Landing], Duration::ZERO, MINUTE, |project, _| project.reflect());
-        again("numbers", vec![Topic::Landing], Duration::ZERO, MINUTE, |project, stopped| project.count(stopped));
-        again("housekeeping", vec![], MINUTE, 10 * MINUTE, |project, stopped| project.care(stopped));
+        let jobs: [(&'static str, Topic, Duration, Job); 3] = [
+            ("team", Topic::Tasks, TICK, |project, _| project.tick()),
+            ("Git", Topic::Landing, MINUTE, |project, _| project.reflect()),
+            ("numbers", Topic::Landing, MINUTE, |project, stopped| project.count(stopped)),
+        ];
+        // Each of them once, before it is closed again.
+        project.busy.store(jobs.len(), Ordering::Relaxed);
+        for (what, topic, pause, f) in jobs {
+            tokio::spawn(self.clone().again(Arc::downgrade(project), what, topic, pause, f));
+        }
     }
 
-    /// Does something for a project again and again: after a pause, or when one of the topics rings.
+    /// Does something for a project again and again until it is closed: after a pause, or when the topic rings.
     /// If it fails or even panics, that is in the log once, and it is tried again.
-    async fn again(self: Arc<Self>, project: Arc<Project>, what: &'static str, topics: Vec<Topic>, first: Duration, pause: Duration, f: Job) {
+    async fn again(self: Arc<Self>, project: Weak<Project>, what: &'static str, topic: Topic, pause: Duration, f: Job) {
+        let Some((memory, mut open)) = project.upgrade().map(|this| (this.memory.clone(), this.open.subscribe())) else { return };
         let mut ends = self.ends.subscribe();
-        let about = format!("{}: {what}", project.name);
-        let mut failed = 0;
-        let mut wait = first;
-        let mut since = project.bell.now();
+        let mut failed: Option<u32> = None;
+        let mut wait = Duration::ZERO;
+        let mut since = memory.bell.now();
         loop {
-            let debounce = if failed > 0 { wait / 20 } else { (wait / 20).min(Duration::from_millis(50)) };
+            let debounce = if failed > Some(0) { wait / 20 } else { (wait / 20).min(Duration::from_millis(50)) };
             tokio::select! {
                 () = async {
                     // Not at once again, so that many landings in a row are one piece of work.
                     tokio::time::sleep(debounce).await;
-                    project.bell.wait(&topics, since, tokio::time::Instant::now() + wait.saturating_sub(debounce)).await;
+                    memory.bell.wait(std::slice::from_ref(&topic), since, tokio::time::Instant::now() + wait.saturating_sub(debounce)).await;
                 } => {}
+                _ = open.changed() => return,
                 _ = ends.wait_for(|ends| *ends) => return,
             }
-            since = project.bell.now();
-            let (server, this) = (self.clone(), project.clone());
-            let work = move || f(&this, &|| *server.ends.borrow());
-            let done = if what == "Git" && project.is_for_others() && project.policy().mirror.is_some() {
-                match self.hub.people.owner_of(&project.file) {
-                    Ok(owner) => self.far(owner, work).await,
-                    Err(e) => Err(e),
+            since = memory.bell.now();
+            let Some(this) = project.upgrade() else { return };
+            let (server, is_first) = (self.clone(), failed.is_none());
+            let work = move || {
+                // While its history comes in there is nothing to do for it, and all of this would wait for that.
+                let run = || if this.memory.is_ready().is_ok() { f(&this, &|| *server.ends.borrow() || this.memory.off.load(Ordering::Relaxed)) } else { Ok(()) };
+                let done = catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|_| Err(err!("internal", "It broke.")));
+                let is_done = done.is_ok();
+                server.went(&this, what, done);
+                if is_first {
+                    this.busy.fetch_sub(1, Ordering::Relaxed);
                 }
-            } else {
-                self.work(&self.beside, work).await
+                Ok(is_done)
             };
-            project.went(what, &done);
-            failed = if done.is_ok() { 0 } else { failed + 1 };
-            wait = (pause * (1 << failed.min(5))).min((pause * 6).max(10 * MINUTE));
-            match done {
-                Ok(()) => _ = self.trouble.lock().remove(&about),
-                Err(e) => self.said(&about, &e),
-            }
+            let done = self.work(&self.beside, work).await;
+            let times = if done.unwrap_or(false) { 0 } else { failed.unwrap_or(0) + 1 };
+            failed = Some(times);
+            wait = (pause * (1 << times.min(5))).min((pause * 6).max(10 * MINUTE));
+        }
+    }
+
+    /// How something went that goes on by itself.
+    fn went(&self, project: &Project, what: &'static str, done: Result<()>) {
+        project.went(what, &done);
+        let about = format!("{}: {what}", project.name);
+        match done {
+            Ok(()) => _ = self.trouble.lock().remove(&about),
+            Err(e) => self.said(&about, &e),
         }
     }
 
@@ -546,8 +863,9 @@ fn tell(error: Error) -> Error {
     }
     let number = now() % 1_000_000;
     log(&format!("error {number}: {}", error.message));
-    if error.message.contains("disk is full") || error.message.contains("No space left") {
-        return db::disk_full();
+    let error = db::if_full(error);
+    if error.is("disk_full") {
+        return error;
     }
     if db::is_damaged(&error) {
         return db::damaged(&["the file of the project can't be read".into()]);

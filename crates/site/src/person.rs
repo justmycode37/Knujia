@@ -1,11 +1,12 @@
 //! Who somebody is: since when, every day of a year, what they are working on, and what they like.
 
-use crate::days::{Shown, said, year};
+use crate::days::{Shown, inside, said, year};
 use crate::heart::hearts;
 use crate::page::{Page, count, home, lines, many, time};
 use crate::people::{face, me};
 use knujia_core::time::day;
 use knujia_hub::counts::Sum;
+use knujia_hub::people::Role;
 use knujia_hub::profile::{Day, Listed, Profile};
 use maud::{Html, html};
 
@@ -65,17 +66,14 @@ pub fn person(p: &Profile, shown: &Shown, chosen: Option<(i64, &Day)>, is_mine: 
     Page { title: p.name.clone(), class: "wide", own: &["days", "numbers", "heart", "person"], parts: vec![("person", head), ("days", days), ("projects", projects), ("agents", agents), ("likes", likes)], foot: None }
 }
 
-/// The same in the middle of a sentence.
-fn inside(day: i64, today: i64) -> String {
-    if today - day < 2 { said(day, today).to_lowercase() } else { said(day, today) }
-}
-
 fn project(p: &Listed, on: &str, more: &str) -> Html {
     let says = if p.says.is_empty() { more } else { &p.says };
     html! {
         li class="plain" {
-            a href=(home(&p.place)) { b { @if p.place.owner != on { (p.place.owner) "/" } (p.place.name) } @if !says.is_empty() { small { (says) } } }
-            @if p.place.since.is_none() { small { "Private" } } @else if p.hearts > 0 { (hearts(p.hearts)) }
+            a href=(home(&p.place)) {
+                b { @if p.place.owner != on { (p.place.owner) "/" } (p.place.name) @if p.place.since.is_none() { " " small { "Private" } } @else if p.hearts > 0 { " " (hearts(p.hearts)) } }
+                @if !says.is_empty() { small { (says) } }
+            }
         }
     }
 }
@@ -91,7 +89,9 @@ fn one_day(day: i64, n: usize, all: &Day, is_mine: bool, today: i64) -> Html {
                 ul class="rows" {
                     @for (c, size) in made { li {
                         (face(&c.who.name, c.who.n, "landed", "", None))
-                        a href={ (home(place)) "/change/" (c.id) } { b { (c.title) } small { @if is_mine { (c.who.name) " · " } (time(c.at)) } }
+                        @let what = html! { b { (c.title) } small { @if is_mine { (c.who.name) " · " } (time(c.at)) } };
+                        // Only the team has a page for it, and its number says how many there were before.
+                        @if place.role == Role::Outside { div { (what) } } @else { a href={ (home(place)) "/" (c.id) } { (what) } }
                         @if let Some((added, removed)) = size { (lines(*added, *removed)) }
                     } }
                 }

@@ -6,9 +6,10 @@ use knujia_core::objects::{self, NewObjects, Source};
 use knujia_core::time::now;
 use rusqlite::Connection;
 use serde_json::json;
+use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 const NEVER: &dyn Fn() -> bool = &|| false;
@@ -91,8 +92,8 @@ fn old_states_go_but_not_the_way_back() {
     world.project.forget(now() + 15 * 86_400_000, NEVER).unwrap();
     // The beginning, the one that was wanted, and the last.
     assert_eq!(count(&world, states), 3);
-    // And the last that was heard of the directory.
-    assert_eq!(count(&world, "SELECT 10 * (SELECT count(*) FROM calls) + (SELECT count(*) FROM desks WHERE agent = 'ann')"), 1);
+    // And the last that was heard of the directory and of ann: that call may come again after weeks without a hub.
+    assert_eq!(count(&world, "SELECT 10 * (SELECT count(*) FROM calls WHERE agent = 'ann') + (SELECT count(*) FROM desks WHERE agent = 'ann')"), 11);
     sweep(&world);
     ann.ok("undo", json!({}));
     assert_eq!(ann.read("a.txt"), "2\n");
@@ -101,18 +102,31 @@ fn old_states_go_but_not_the_way_back() {
 }
 
 #[test]
+fn a_call_that_comes_again_after_days_gets_its_answer_also_if_it_had_several_steps() {
+    let world = World::with(&[("a.txt", "0\n")]);
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ben.ok("task", json!({ "tasks": [{ "title": "One" }, { "title": "Two" }, { "title": "Three" }] }));
+    ann.ok("start", json!({}));
+    let done = || json!({ "state": "done", "note": "Nothing to do." });
+    let first = ann.lost("1", "task", done());
+    // Each step has its own moment.
+    world.project.write(|tx| tx.run("UPDATE calls SET at = at - 5 WHERE id = '1'", ())).unwrap();
+    world.project.forget(now() + 15 * 86_400_000, NEVER).unwrap();
+    assert_eq!(ann.again("1", "task", done())["task"], first["task"]);
+    assert_eq!(world.column("SELECT title || ' ' || state FROM tasks WHERE title IN ('One', 'Two', 'Three') ORDER BY id"), ["One done", "Two taken", "Three open"]);
+}
+
+#[test]
 fn nothing_is_lost_when_it_is_swept_while_agents_work() {
     let world = World::with(&[("a.txt", "0\n"), ("d/b.txt", "0\n")]);
-    let done = AtomicBool::new(false);
-    std::thread::scope(|scope| {
+    let (done, swept) = (AtomicBool::new(false), AtomicUsize::new(0));
+    let last = std::thread::scope(|scope| {
         let sweeper = scope.spawn(|| {
-            let mut swept = 0;
             while !done.load(Ordering::Relaxed) {
                 // Everything is old at once, and what isn't needed any more is deleted right away.
                 world.project.forget(now() + 15 * 86_400_000, NEVER).unwrap();
-                swept += world.project.sweep(Duration::ZERO, NEVER).unwrap();
+                swept.fetch_add(world.project.sweep(Duration::ZERO, NEVER).unwrap(), Ordering::Relaxed);
             }
-            swept
         });
         let agents: Vec<_> = (0..4).map(|who| {
             let mut agent = world.agent(&format!("agent{who}"));
@@ -124,8 +138,11 @@ fn nothing_is_lost_when_it_is_swept_while_agents_work() {
                     other => break other.map(drop).unwrap(),
                 }
             };
+            let swept = &swept;
             scope.spawn(move || {
-                for round in 0..12 {
+                let mut round = 0;
+                // On a busy computer it takes longer until something is swept.
+                while round < 12 || round < 500 && swept.load(Ordering::Relaxed) == 0 {
                     ask(&mut agent, "start", json!({ "what": format!("Round {who} {round}") }));
                     let path = format!("d/{who}.txt");
                     // Back and forth, so that what was just let go is needed again.
@@ -135,19 +152,38 @@ fn nothing_is_lost_when_it_is_swept_while_agents_work() {
                     }
                     agent.write(&path, &format!("{round}\n"));
                     ask(&mut agent, "land", json!({ "summary": format!("Round {who} {round}"), "why": "Because." }));
+                    round += 1;
                 }
+                round - 1
             })
         }).collect();
         let all: Vec<_> = agents.into_iter().map(|agent| agent.join()).collect();
         // Also if one of them failed, or this would never end.
         done.store(true, Ordering::Relaxed);
-        all.into_iter().for_each(|agent| agent.unwrap());
-        assert!(sweeper.join().unwrap() > 0);
+        sweeper.join().unwrap();
+        all.into_iter().map(|agent| agent.unwrap()).collect::<Vec<_>>()
     });
+    assert!(swept.into_inner() > 0);
     assert_eq!(world.project.problems(NEVER).unwrap(), Vec::<String>::new());
     world.project.sweep(Duration::ZERO, NEVER).unwrap();
     let trunk = world.trunk();
-    assert!((0..4).all(|who| trunk[&format!("d/{who}.txt")] == "11\n"), "{trunk:?}");
+    assert!(last.iter().enumerate().all(|(who, round)| trunk[&format!("d/{who}.txt")] == format!("{round}\n")), "{last:?} {trunk:?}");
+}
+
+#[test]
+fn the_housekeeping_ends_also_while_an_agent_goes_on() {
+    let world = World::with(&[("a.txt", "0\n")]);
+    let (ann, steps) = (RefCell::new(world.agent("ann")), Cell::new(0));
+    // Before each step there is one more call and one more state of a directory, and both are old at once.
+    let goes_on = || {
+        ann.borrow_mut().write("a.txt", &format!("{}\n", steps.get()));
+        ann.borrow_mut().ok("keep", json!({}));
+        steps.set(steps.get() + 1);
+        steps.get() > 20
+    };
+    ann.borrow_mut().ok("start", json!({}));
+    world.project.forget(now() + 15 * 86_400_000, &goes_on).unwrap();
+    assert!(steps.get() < 10, "{} steps", steps.get());
 }
 
 #[test]

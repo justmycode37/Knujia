@@ -103,4 +103,5 @@ fn wait_for<T>(what: &str, mut get: impl FnMut() -> Option<T>) -> T {
 mod endings;
 mod escapes;
 mod output;
+mod runner;
 mod warm;

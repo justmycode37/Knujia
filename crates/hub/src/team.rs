@@ -4,12 +4,14 @@ use crate::hub::Caller;
 use crate::people::name_taken;
 use crate::project::{Project, Tx};
 use crate::rows::Agent;
-use crate::{called, landing, mind, models, talk, work};
+use crate::{called, care, landing, mind, talk, work};
 use knujia_core::ids::{SubmissionId, WorkspaceId, parse_ref};
 use knujia_core::time::{Millis, now, zone};
 use knujia_core::{Result, err};
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::sync::OnceLock;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 /// Whoever has been silent for so long has gone, and others go on with what it was on.
@@ -21,9 +23,9 @@ pub const PATIENCE: Duration = Duration::from_secs(30 * 60);
 pub struct Presence {
     started: Instant,
     /// What the clock showed then.
-    start: Mutex<Duration>,
+    start: OnceLock<Duration>,
     /// Time that only a test says has passed.
-    skipped: Mutex<Duration>,
+    pub(crate) skipped: Mutex<Duration>,
     heard: Mutex<HashMap<String, Heard>>,
     /// How far the clock of whoever has called is ahead of the one in Greenwich.
     zones: Mutex<HashMap<String, Millis>>,
@@ -44,25 +46,30 @@ struct Heard {
 
 impl Default for Presence {
     fn default() -> Presence {
-        Presence { started: Instant::now(), start: Mutex::default(), skipped: Mutex::default(), heard: Mutex::default(), zones: Mutex::default(), ended: Mutex::default() }
+        Presence { started: Instant::now(), start: OnceLock::new(), skipped: Mutex::default(), heard: Mutex::default(), zones: Mutex::default(), ended: Mutex::default() }
     }
 }
 
 impl Presence {
     /// The time in which the hub was awake, as it goes on now.
     pub fn clock(&self) -> Duration {
-        self.started.elapsed() + *self.start.lock() + *self.skipped.lock()
+        self.started.elapsed() + self.start() + *self.skipped.lock()
+    }
+
+    fn start(&self) -> Duration {
+        self.start.get().copied().unwrap_or_default()
     }
 
     /// The hub has started again. Its agents couldn't call while it was gone, but who was silent
-    /// before that still is.
+    /// before that still is. If only the project was closed, all but whose they are is known.
     pub fn goes_on(&self, agents: Vec<Agent>) {
         let time = |heard: Millis| Duration::from_millis(heard.max(0) as u64);
-        *self.start.lock() = agents.iter().map(|a| time(a.heard)).max().unwrap_or_default();
-        self.heard.lock().extend(agents.into_iter().map(|Agent { name, owner, person, model, session, heard, .. }| {
-            let at = time(heard);
-            (name.clone(), Heard { who: Caller { name, owner, model, session, person }, at, written: true })
-        }));
+        _ = self.start.set(agents.iter().map(|a| time(a.heard)).max().unwrap_or_default());
+        let mut all = self.heard.lock();
+        for Agent { name, owner, person, model, computer, session, heard, .. } in agents {
+            let known = all.entry(name.clone()).or_insert_with(|| Heard { who: Caller { name, model, computer: computer.clone(), session, person, owner: String::new() }, at: time(heard), written: true });
+            (known.who.owner, known.who.computer) = (owner, computer);
+        }
     }
 
     /// Where somebody is, by their clock. If nobody has said it, they are where the hub is.
@@ -77,9 +84,25 @@ impl Presence {
         }
     }
 
+    /// The keeper of its directory has seen that an agent's program has ended. `false` if nobody knows that agent.
+    pub fn has_ended(&self, who: &Caller) -> bool {
+        let is_known = self.heard.lock().contains_key(&who.name);
+        if is_known && !who.person {
+            self.ended.lock().entry(who.name.clone()).or_insert_with(|| self.clock());
+        }
+        is_known
+    }
+
+    /// When the next of those who are here counts as gone, if nobody says anything more.
+    pub fn next_leaves(&self) -> Option<Duration> {
+        let (clock, ended) = (self.clock(), self.ended.lock().clone());
+        let left = |heard: &Heard| PATIENCE.checked_sub(clock.saturating_sub(heard.at)).filter(|left| !left.is_zero());
+        self.heard.lock().iter().filter(|(name, _)| !ended.contains_key(*name)).filter_map(|(_, heard)| left(heard)).min()
+    }
+
     /// When an agent was last heard from. Whoever is new gets some time to say something.
     fn last(&self, heard: &HashMap<String, Heard>, agent: &str) -> Duration {
-        heard.get(agent).map_or_else(|| *self.start.lock(), |heard| heard.at)
+        heard.get(agent).map_or_else(|| self.start(), |heard| heard.at)
     }
 }
 
@@ -126,13 +149,15 @@ impl Project {
             let name = match (known, &new.name) {
                 (Some(agent), _) => agent.name,
                 (None, Some(name)) if !new.person && self.is_person(name)? => return Err(name_taken(name)),
+                // Whoever has it keeps it.
+                (None, Some(name)) if !new.person && name.eq_ignore_ascii_case("kiwi") => return Err(err!("name_taken", "Kiwi is who answers people on the home page.").status(409).next("Choose another name, such as Basil.")),
                 (None, Some(name)) => good_name(name)?.into(),
                 (None, None) => {
                     let others: i64 = tx.value("SELECT count(*) FROM agents WHERE NOT person", ())?.unwrap_or_default();
                     called::new_name(others as usize, |name| Ok(tx.value::<i64>("SELECT 1 FROM agents WHERE name = ?1 COLLATE NOCASE", (name,))?.is_none() && !self.is_person(name)?))?
                 }
             };
-            let who = Caller { name, owner: new.owner.clone(), model, session: new.session.clone(), person: new.person };
+            let who = Caller { name, owner: new.owner.clone(), model, session: new.session.clone(), person: new.person, ..Caller::default() };
             tx.meet(&who)?;
             if !new.program.is_empty() {
                 tx.run("UPDATE agents SET program = ?1 WHERE name = ?2", (&new.program, &who.name))?;
@@ -141,8 +166,8 @@ impl Project {
             Ok(who)
         };
         let who = self.write_then(work, |who| {
-            let mut heard = self.presence.heard.lock();
-            let at = self.presence.last(&heard, &who.name);
+            let mut heard = self.memory.presence.heard.lock();
+            let at = self.memory.presence.last(&heard, &who.name);
             heard.insert(who.name.clone(), Heard { who: who.clone(), at, written: true });
             who
         })?;
@@ -154,12 +179,12 @@ impl Project {
     /// named with a call counts from then on, and whoever names none still has the last one.
     pub fn meet(&self, who: &Caller, in_person: bool) -> Result<Caller> {
         if in_person {
-            self.presence.ended.lock().remove(&who.name);
+            self.memory.presence.ended.lock().remove(&who.name);
         }
-        let mut heard = self.presence.heard.lock();
+        let mut heard = self.memory.presence.heard.lock();
         let mut who = who.clone();
         if let Some(Heard { who: known, .. }) = heard.get(&who.name) {
-            for (new, old) in [(&mut who.model, &known.model), (&mut who.owner, &known.owner)] {
+            for (new, old) in [(&mut who.model, &known.model), (&mut who.owner, &known.owner), (&mut who.computer, &known.computer)] {
                 if new.is_empty() {
                     new.clone_from(old);
                 }
@@ -168,14 +193,14 @@ impl Project {
         match heard.get_mut(&who.name) {
             Some(known) if known.who == who => {
                 if in_person {
-                    (known.at, known.written) = (self.presence.clock(), false);
+                    (known.at, known.written) = (self.memory.presence.clock(), false);
                 }
             }
             // The first call since the hub started, or it has another model now.
             _ => {
-                let at = if in_person { self.presence.clock() } else { self.presence.last(&heard, &who.name) };
+                let at = if in_person { self.memory.presence.clock() } else { self.memory.presence.last(&heard, &who.name) };
                 drop(heard);
-                self.write_then(|tx| tx.meet(&who), |()| self.presence.heard.lock().insert(who.name.clone(), Heard { who: who.clone(), at, written: !in_person }))?;
+                self.write_then(|tx| tx.meet(&who), |()| self.memory.presence.heard.lock().insert(who.name.clone(), Heard { who: who.clone(), at, written: !in_person }))?;
                 self.up_to_date.forget(&who.name);
             }
         }
@@ -185,14 +210,7 @@ impl Project {
     /// For how long an agent has been silent.
     pub fn silence(&self, agent: &str) -> Duration {
         // It may have called while we waited for the lock.
-        self.presence.clock().saturating_sub(self.presence.last(&self.presence.heard.lock(), agent))
-    }
-
-    /// The keeper of its directory has seen that an agent's program has ended.
-    pub fn has_ended(&self, who: &Caller) {
-        if !who.person {
-            self.presence.ended.lock().entry(who.name.clone()).or_insert_with(|| self.presence.clock());
-        }
+        self.memory.presence.clock().saturating_sub(self.memory.presence.last(&self.memory.presence.heard.lock(), agent))
     }
 
     /// Somebody isn't in the project any more. What they have in line stays off trunk, and what they were
@@ -203,39 +221,42 @@ impl Project {
             works.into_iter().try_for_each(|w| landing::withdraw(tx, w, SubmissionId(0)).map(drop))?;
             tx.all("WHERE owner = ?1", (person,))
         })?;
-        theirs.into_iter().for_each(|Agent { name, person, .. }| self.has_ended(&Caller { name, person, ..Caller::default() }));
+        theirs.into_iter().for_each(|Agent { name, person, .. }| _ = self.memory.presence.has_ended(&Caller { name, person, ..Caller::default() }));
         Ok(())
     }
 
     /// Its program has ended, and it hasn't come back so far.
     pub fn seems_gone(&self, agent: &str) -> bool {
-        self.presence.ended.lock().contains_key(agent)
+        self.memory.presence.ended.lock().contains_key(agent)
     }
 
     pub fn is_here(&self, agent: &str) -> bool {
-        let is_gone = self.presence.ended.lock().get(agent).is_some_and(|ended| self.presence.clock().saturating_sub(*ended) >= COMES_BACK);
+        let is_gone = self.memory.presence.ended.lock().get(agent).is_some_and(|ended| self.memory.presence.clock().saturating_sub(*ended) >= COMES_BACK);
         !is_gone && self.silence(agent) < PATIENCE
     }
 
     /// As if this much time had passed: no test waits for half an hour.
     pub fn let_pass(&self, time: Duration) {
-        *self.presence.skipped.lock() += time;
+        *self.memory.presence.skipped.lock() += time;
     }
 
     /// What has to be looked after all the time. The server calls it every few seconds.
     pub fn tick(&self) -> Result<()> {
         let mut news = vec![];
-        let clock = self.presence.clock();
-        for (name, heard) in self.presence.heard.lock().iter().filter(|(_, heard)| !heard.written) {
+        let clock = self.memory.presence.clock();
+        for (name, heard) in self.memory.presence.heard.lock().iter().filter(|(_, heard)| !heard.written) {
             news.push((name.clone(), now() - clock.saturating_sub(heard.at).as_millis() as Millis, heard.at));
         }
         if !news.is_empty() {
             self.write(|tx| news.iter().try_for_each(|(name, seen, at)| tx.run("UPDATE agents SET seen = ?1, heard = ?2 WHERE name = ?3", (seen, at.as_millis() as Millis, name)).map(drop)))?;
-            let mut heard = self.presence.heard.lock();
+            let mut heard = self.memory.presence.heard.lock();
             // Whoever has called meanwhile is written down the next time.
             news.iter().for_each(|(name, _, at)| _ = heard.get_mut(name).filter(|heard| heard.at == *at).map(|heard| heard.written = true));
         }
         work::sweep(self)?;
+        if self.is_for_others() {
+            self.memory.bytes.store(care::weight(&self.dir, &self.file), Ordering::Relaxed);
+        }
         self.index.catch_up(self, Duration::from_secs(2))
     }
 }
@@ -249,14 +270,14 @@ impl crate::project::Tx<'_> {
             mind::forget(self, &who.name)?;
         }
         self.run(
-            "INSERT INTO agents (name, person, model, session, at, seen, heard, owner) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7)
-             ON CONFLICT (name) DO UPDATE SET model = excluded.model, session = excluded.session, owner = excluded.owner",
-            (&who.name, who.person, &who.model, &who.session, now(), self.project.presence.clock().as_millis() as Millis, &who.owner),
+            "INSERT INTO agents (name, person, model, session, at, seen, heard, owner, computer) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8)
+             ON CONFLICT (name) DO UPDATE SET model = excluded.model, session = excluded.session, owner = excluded.owner, computer = excluded.computer",
+            (&who.name, who.person, &who.model, &who.session, now(), self.project.memory.presence.clock().as_millis() as Millis, &who.owner, &who.computer),
         )?;
         if joins && !who.person {
             talk::catch_up(self, &who.name)?;
         }
-        models::note(self, who)
+        Ok(())
     }
 }
 
@@ -266,7 +287,7 @@ const NOT_NAMES: &[&str] = &["admin", "agents", "all", "chat", "everyone", "hub"
 pub(crate) fn good_name(name: &str) -> Result<&str> {
     let letters = name.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c));
     if !letters || !(1..=40).contains(&name.len()) || !name.as_bytes()[0].is_ascii_alphanumeric() || parse_ref(name).is_some() || NOT_NAMES.contains(&name.to_lowercase().as_str()) {
-        return Err(err!("bad_name", "\"{}\" can't be a name.", knujia_core::reply::short(name, 40)).next("Use letters, digits and dashes, such as Kiwi."));
+        return Err(err!("bad_name", "\"{}\" can't be a name.", knujia_core::reply::short(name, 40)).next("Use letters, digits and dashes, such as Basil."));
     }
     Ok(name)
 }
@@ -289,7 +310,7 @@ mod tests {
             project.let_pass(COMES_BACK);
             project.tick().unwrap();
         };
-        project.has_ended(&ann);
+        project.memory.presence.has_ended(&ann);
         project.tick().unwrap();
         assert!(project.is_here("ann"), "she may come back");
         let wait = call(&bob, "start", json!({}));
@@ -298,7 +319,7 @@ mod tests {
         soon_after();
         assert!(project.is_here("ann"), "she has come back");
         assert_eq!(call(&bob, "start", json!({}))["nothing"], "Nothing is left for you.");
-        project.has_ended(&ann);
+        project.memory.presence.has_ended(&ann);
         soon_after();
         assert!(!project.is_here("ann") && project.is_here("bob"));
         let next = call(&bob, "start", json!({}));

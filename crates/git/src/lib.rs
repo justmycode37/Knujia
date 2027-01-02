@@ -7,17 +7,23 @@
 //!
 //! Git is called as a program. Without it everything else works, and a mirror says `no_git`.
 
+mod far;
 mod import;
 mod mirror;
 mod objects;
+mod open;
+mod pack;
 mod past;
 mod program;
-mod public;
 mod write;
 
-pub use mirror::Mirror;
-pub use past::Past;
-pub use public::host as public_host;
+pub use far::{Link, Look, is_newest, look, origin};
+pub use import::Arrived;
+pub use mirror::{Came, Mirror, Old};
+pub use open::{Ask, Open, PART, refusal};
+pub use pack::{Packed, addresses, pack};
+pub use past::{Past, is_all_in};
+pub use program::{no_room, size};
 
 use knujia_core::Hash;
 use knujia_core::ids::{ChangeId, TaskId};
@@ -25,7 +31,7 @@ use knujia_core::objects::NewObjects;
 use knujia_core::time::Millis;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// A change of trunk on its way out.
 #[derive(Clone, Debug)]
@@ -56,6 +62,10 @@ pub struct Change {
 pub struct Commit {
     pub author: String,
     pub at: Millis,
+    /// How far its clock was ahead of UTC.
+    pub zone: Millis,
+    /// The address of its author, in small letters. Only to find out whose it is, and never to be stored.
+    pub address: String,
     pub summary: String,
     /// The rest of the message, without lines that only programs read.
     pub why: String,
@@ -99,7 +109,7 @@ pub struct Incoming {
 pub struct Repository {
     /// The branch it is on.
     pub branch: Option<String>,
-    /// Where its `origin` is.
+    /// Where its `origin` is, if that isn't another folder.
     pub remote: Option<String>,
 }
 
@@ -117,6 +127,9 @@ pub struct Shared {
 /// in the folder, so where Git has something else for that, a submodule or what a filter makes of a file
 /// (Git LFS, git-crypt, another encoding), it would be replaced there, and what is encrypted could be read by everybody.
 /// Nothing is pushed, nobody is asked for a password, and it takes seconds at most.
+///
+/// An origin that is another folder isn't one. It may have come along with this one, and Git runs programs that are
+/// named there when somebody pushes. Whoever wants that can still say so.
 pub fn shared(dir: &Path) -> Option<Shared> {
     let line = |args: &[&str]| program::ask(dir, args).map(|text| text.trim().to_string()).filter(|text| !text.is_empty());
     let Repository { branch: Some(branch), .. } = repository(dir)? else { return None };
@@ -129,16 +142,13 @@ pub fn shared(dir: &Path) -> Option<Shared> {
     if !with_other_ends(dir).is_empty() || program::ask(dir, &["ls-files", "--stage"])?.lines().any(|line| line.starts_with("160000 ")) {
         return None;
     }
-    let mut remote = line(&["remote", "get-url", "--push", "origin"])?;
-    if !remote.contains(':') {
-        remote = dir.join(remote).canonicalize().ok()?.to_str()?.into();
-    }
+    let remote = line(&["remote", "get-url", "--push", "origin"])?;
     let head = program::ask_far(dir, &["ls-remote", "--symref", "--", &remote, "HEAD"])?;
     let main = head.lines().find_map(|line| line.strip_prefix("ref: refs/heads/")?.strip_suffix("\tHEAD"));
     if main.is_some_and(|main| main != branch) {
         return None;
     }
-    program::ask_far(dir, &["push", "--dry-run", "--no-verify", "--quiet", "--recurse-submodules=no", "--", &remote, "HEAD:refs/heads/knujia-may-push"])?;
+    program::ask_far(dir, &["push", "--dry-run", "--no-verify", "--quiet", "--recurse-submodules=no", "--", &remote, &format!("{}:refs/heads/knujia-may-push", line(&["rev-parse", "HEAD"])?)])?;
     let person = line(&["config", "user.name"]).zip(line(&["config", "user.email"])).map(|(name, address)| format!("{name} <{address}>"));
     Some(Shared { remote, branch, person })
 }
@@ -158,6 +168,13 @@ pub fn with_other_ends(dir: &Path) -> Vec<String> {
     files.split_terminator('\0').filter_map(differs).collect()
 }
 
+/// Where the hooks of a person's repository are, whatever their configuration says.
+pub fn hooks(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors().find(|above| above.join(".git").exists())?;
+    let hooks = program::ask(dir, &["rev-parse", "--git-path", "hooks"])?;
+    Some(dir.join(hooks.trim_end_matches('\n')))
+}
+
 /// An address without what stands before the @, for that may be a password. In one can be every
 /// character that would end it elsewhere, so it rather hides too much.
 pub fn without_password(address: &str) -> String {
@@ -170,6 +187,11 @@ pub fn without_password(address: &str) -> String {
 /// The same for every address in a text.
 fn without_passwords(text: &str) -> String {
     text.split_inclusive(char::is_whitespace).map(without_password).collect()
+}
+
+/// Whether an address is none of a folder. For Git it is one if a slash comes before the first colon.
+fn is_elsewhere(address: &str) -> bool {
+    !address.starts_with("file:") && address.split('/').next().is_some_and(|first| first.contains(':'))
 }
 
 /// What people call the place that an address leads to.
@@ -192,7 +214,7 @@ pub fn repository(dir: &Path) -> Option<Repository> {
     let top = ask(&["rev-parse", "--show-cdup", "--verify", "HEAD"])?;
     top.starts_with('\n').then(|| {
         let line = |args| ask(args).map(|text| text.trim_end().to_string());
-        Repository { branch: line(&["symbolic-ref", "--short", "HEAD"]), remote: line(&["remote", "get-url", "origin"]) }
+        Repository { branch: line(&["symbolic-ref", "--short", "HEAD"]), remote: line(&["remote", "get-url", "origin"]).filter(|remote| is_elsewhere(remote)) }
     })
 }
 

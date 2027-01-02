@@ -80,3 +80,13 @@ fn endless_repetition_is_given_up() {
     }
     assert!(slow.is_empty(), "{slow:?}");
 }
+
+#[test]
+fn long_names_inside_of_each_other_take_no_more_room_than_their_text() {
+    let around = |i: usize| format!("mod {}{i} {{", "m".repeat(180));
+    let text = format!("{}{}{}", (0..20).map(around).collect::<String>(), (0..500).map(|i| format!("fn k{i}(){{}}")).collect::<String>(), "}".repeat(20));
+    let file = knujia_code::read("a.rs", text.as_bytes());
+    assert_eq!(file.outline.len(), 520);
+    assert!(file.outline.iter().all(|s| s.name.len() < 700) && file.size() < 60 * text.len(), "{}", file.size());
+    assert!(file.outline[519].name.ends_with("::k499"));
+}

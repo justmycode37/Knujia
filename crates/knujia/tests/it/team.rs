@@ -277,22 +277,24 @@ fn a_model_that_changes_in_the_middle_arrives() {
         let said = ask(json!({ "id": 1, "method": "tools/call", "params": { "name": "save", "arguments": model } }));
         assert!(!said.contains("isError"), "{said}");
     };
+    let runs_on = |model: &str| {
+        let said = world.ok(&["show"]);
+        assert!(said.contains(&format!("Chili ({model})")), "{said}");
+    };
     save(json!({}));
     world.hook("s1", "PostToolUse", "Bash", json!({ "command": "true" }));
+    runs_on("opus");
     save(json!({ "_model": "claude-sonnet-5-6" }));
     save(json!({}));
+    runs_on("sonnet");
     let (said, ok) = world.run(Some("s1"), &["save", "--as", "Chili", "--model", "claude-haiku-5-5"], "");
     assert!(ok, "{said}");
     // A helper runs on what it likes.
     let helper = json!({ "hook_event_name": "PostToolUse", "session_id": "s1", "agent_id": "h", "cwd": world.dir, "model": "claude-fable-5-2", "tool_name": "Bash", "tool_input": { "command": "true" } });
     assert!(world.run(Some("s1"), &["hook"], &helper.to_string()).1);
+    runs_on("haiku");
     drop(to);
     server.wait().unwrap();
-    world.kill_hub();
-    let hub = knujia_hub::Hub::open(&world.home()).unwrap();
-    let project = hub.project("p").unwrap();
-    let models: Vec<String> = project.read(|view| view.column("SELECT model FROM models WHERE agent = 'Chili' ORDER BY id", ())).unwrap();
-    assert_eq!(models, ["claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"]);
 }
 
 /// `git clean -fdx` does that.
@@ -487,11 +489,14 @@ fn a_person_brings_a_damaged_project_back_with_one_button() {
     let world = damaged();
     world.serve("");
     let (host, cookie, token) = signed_in(&world);
-    let look = |world: &World, path: &str| raw(world, "GET", path, &format!("host: {host}\r\ncookie: knujia={cookie}\r\n"), "");
+    let look = |world: &World, path: &str| raw(world, "GET", path, &format!("host: {host}\r\naccept: text/html\r\ncookie: knujia={cookie}\r\n"), "");
     let press = |world: &World| raw(world, "POST", "/ann/p/back", &format!("host: {host}\r\norigin: http://{host}\r\nauthorization: Bearer {token}\r\n"), "");
     let pid = |world: &World| look(world, "/api").split_once("\"pid\":").unwrap().1.to_string();
     let page = look(&world, "/ann/p");
     assert!(page.contains("less than an hour ago") && page.contains("/ann/p/back"), "{page}");
+    // Also for a browser that doesn't say what it wants.
+    let odd = raw(&world, "GET", "/ann/p", &format!("host: {host}\r\ncookie: knujia={cookie}\r\n"), "");
+    assert!(odd.contains("<html") && odd.contains("/ann/p/back"), "{odd}");
     let before = pid(&world);
     let said = press(&world);
     assert!(said.starts_with("HTTP/1.1 204"), "{said}");

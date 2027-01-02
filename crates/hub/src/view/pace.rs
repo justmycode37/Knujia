@@ -2,9 +2,11 @@
 
 use super::{Faces, HOUR, Mood, landed, title_and_say};
 use crate::project::Project;
+use crate::rows::Json;
 use knujia_core::Result;
 use knujia_core::ids::ChangeId;
 use knujia_core::time::Millis;
+use serde_json::{Map, Value};
 use std::collections::HashSet;
 
 const DAY: Millis = 24 * HOUR;
@@ -30,6 +32,9 @@ pub struct Square {
     pub agent: String,
     /// As in a `Face`.
     pub n: Option<u32>,
+    pub at: Millis,
+    pub added: i64,
+    pub removed: i64,
 }
 
 impl Pace {
@@ -45,21 +50,21 @@ impl Project {
         self.read(|view| {
             let all = landed(view)?;
             let since = |each: Millis, columns: i64| ((now + zone).div_euclid(each) - columns + 1) * each;
-            let is_busy = all.iter().filter(|(_, at, _)| at + zone >= since(HOUR, 24)).count() >= BUSY;
-            let days = all.iter().map(|(_, at, _)| (now + zone).div_euclid(DAY) - (at + zone).div_euclid(DAY) + 1).max().unwrap_or(0);
+            let is_busy = all.iter().filter(|(_, at, ..)| at + zone >= since(HOUR, 24)).count() >= BUSY;
+            let days = all.iter().map(|(_, at, ..)| (now + zone).div_euclid(DAY) - (at + zone).div_euclid(DAY) + 1).max().unwrap_or(0);
             let (each, columns) = if is_busy { (HOUR, 24) } else { (DAY, days.clamp(7, 30)) };
             let begins = since(each, columns);
-            let here: HashSet<ChangeId> = all.iter().filter(|(_, at, _)| (begins..=now + zone).contains(&(at + zone))).map(|(id, ..)| *id).collect();
+            let here: HashSet<ChangeId> = all.iter().filter(|(_, at, ..)| (begins..=now + zone).contains(&(at + zone))).map(|(id, ..)| *id).collect();
             let people = Faces::read(view)?;
             let mut pace = Pace { each, begins, columns: vec![vec![]; columns as usize], lines: (0, 0) };
             let first = here.iter().min().copied().unwrap_or(ChangeId(i64::MAX));
-            let sql = "SELECT id, at, agent, people, summary, ifnull(added, 0), ifnull(removed, 0) FROM changes WHERE id >= ?1 ORDER BY id";
-            for (id, at, agent, words, summary, added, removed) in view.rows::<(ChangeId, Millis, String, String, String, i64, i64)>(sql, (first,))? {
+            let sql = "SELECT id, at, agent, people, summary, ifnull(added, 0), ifnull(removed, 0), detail FROM changes WHERE id >= ?1 ORDER BY id";
+            for (id, at, agent, words, summary, added, removed, Json(detail)) in view.rows::<(ChangeId, Millis, String, String, String, i64, i64, Json<Map<String, Value>>)>(sql, (first,))? {
                 if here.contains(&id) {
                     let title = title_and_say(if words.is_empty() { &summary } else { &words }).0.into();
                     pace.lines = (pace.lines.0 + added, pace.lines.1 + removed);
-                    let n = people.face(&agent, Mood::Landed).n;
-                    pace.columns[((at + zone - begins) / each) as usize].push(Square { id, title, agent, n });
+                    let n = people.author(&agent, &detail, Mood::Landed).n;
+                    pace.columns[((at + zone - begins) / each) as usize].push(Square { id, title, agent, n, at, added, removed });
                 }
             }
             for column in &mut pace.columns {

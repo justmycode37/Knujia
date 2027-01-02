@@ -1,7 +1,8 @@
 //! What nobody has to think about: a project stays small, and there is a good copy of it. All of it
 //! happens beside the work of others, in small steps, once a day.
 
-use crate::mirror;
+use crate::{clones, mirror};
+use crate::open::Memory;
 use crate::db::{Db, damaged, is_damaged};
 use crate::project::{Project, View, chain, select};
 use crate::rows::{Change, Row};
@@ -15,11 +16,13 @@ use rusqlite::types::ValueRef;
 use std::collections::HashSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const HOUR: Millis = 3_600_000;
 const DAY: Millis = 24 * HOUR;
-/// How long a call may be made again and still get its first answer.
+/// How long a call may be made again and still get its first answer. The last one of an agent always may: the hub
+/// may have been away since.
 const CALLS: Millis = DAY;
 /// How long every little state of some work is kept, and not only those that somebody wanted.
 pub const CHECKPOINTS: Millis = 14 * DAY;
@@ -34,7 +37,7 @@ pub const LONG: Duration = Duration::from_secs(3600);
 const STEP: usize = 500;
 
 /// Where the copy of a project is.
-fn backup(dir: &Path, project: &str) -> PathBuf {
+pub(crate) fn backup(dir: &Path, project: &str) -> PathBuf {
     dir.join("backups/projects").join(format!("{project}.db"))
 }
 
@@ -42,6 +45,24 @@ fn backup(dir: &Path, project: &str) -> PathBuf {
 pub fn copied(dir: &Path, project: &str) -> Option<Millis> {
     let at = std::fs::metadata(backup(dir, project)).and_then(|m| m.modified()).ok()?;
     Some(at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as Millis))
+}
+
+/// Whether a project has no copy of today. A clock that was wrong for a while must not stop this for years.
+pub fn is_due(dir: &Path, project: &str) -> bool {
+    copied(dir, project).is_none_or(|at| !(0..DAY).contains(&(now() - at)))
+}
+
+/// How much room a project takes on the disk: its data, what makes them quick to search, its life in Git, and what
+/// everybody may clone. The answers to those who do have a limit of their own, or strangers could fill somebody's room.
+/// Its daily copy comes on top, and is only made while there is room for all.
+pub fn weight(dir: &Path, project: &str) -> u64 {
+    let of = |end| std::fs::metadata(dir.join("projects").join(format!("{project}.{end}"))).map_or(0, |file| file.len());
+    let git = mirror::place(dir, project);
+    // A history that is still coming in is there as well.
+    let git = [&git, &git.with_extension("past"), &git.with_extension("sent")].map(|dir| knujia_git::size(dir));
+    let open = std::fs::read_dir(clones::place(dir, project)).into_iter().flatten().flatten().map(|entry| entry.path());
+    let open = open.filter(|path| path.extension().is_some_and(|end| end == "git")).map(|repo| knujia_git::size(&repo));
+    ["db", "db-wal", "index", "index-wal"].map(of).into_iter().chain(git).chain(open).sum()
 }
 
 /// Puts the last good copy next to the project. They change places when the next hub begins, because
@@ -75,16 +96,22 @@ pub fn change_places(dir: &Path) -> Result<()> {
         }
         // Git may know more than the copy. It grows back out of it, and what came before stays.
         _ = std::fs::rename(mirror::place(dir, &project), aside.join("git"));
+        _ = std::fs::remove_dir_all(clones::place(dir, &project));
         plug::moment();
         std::fs::rename(new, new.with_extension("db"))?;
     }
     Ok(())
 }
 
+/// What [`change_places`] has put aside of a project, in `damaged`.
+pub(crate) fn set_aside(dir: &Path, project: &str) -> Vec<String> {
+    let names = std::fs::read_dir(dir.join("damaged")).into_iter().flatten().flatten().filter_map(|entry| entry.file_name().into_string().ok());
+    names.filter(|name| name.rsplit_once('-').is_some_and(|(of, at)| of == project && at.bytes().all(|c| c.is_ascii_digit()))).collect()
+}
+
 /// What the housekeeping of a project knows.
 pub struct Care {
-    /// Objects up to this one may go, and up to which one tomorrow.
-    old: Mutex<(i64, i64, Instant)>,
+    memory: Arc<Memory>,
     /// While it is worked out what can go: objects that came into use meanwhile.
     used: Mutex<Option<Vec<Hash>>>,
 }
@@ -92,9 +119,10 @@ pub struct Care {
 impl Care {
     /// Whoever wanted to use an object that is there now is gone with the hub before this one, or
     /// sends it again.
-    pub fn new(db: &Db) -> Result<Care> {
+    pub fn new(db: &Db, memory: Arc<Memory>) -> Result<Care> {
         let newest = db.read(newest_object)?;
-        Ok(Care { old: Mutex::new((newest, newest, Instant::now())), used: Mutex::default() })
+        memory.old.lock().get_or_insert((newest, newest, Instant::now()));
+        Ok(Care { memory, used: Mutex::default() })
     }
 
     /// Somebody relies on these from now on.
@@ -108,7 +136,7 @@ impl Care {
 impl Project {
     /// How something went that goes on by itself.
     pub fn went(&self, what: &'static str, result: &Result<()>) {
-        let mut failing = self.failing.lock();
+        let mut failing = self.memory.failing.lock();
         match result {
             Ok(()) => _ = failing.remove(what),
             Err(e) => failing.entry(what).or_insert_with(|| (Instant::now(), e.clone())).1 = e.clone(),
@@ -122,12 +150,12 @@ impl Project {
 
     /// Whether something has found the data damaged since the hub began.
     pub fn is_damaged(&self) -> bool {
-        self.failing.lock().values().any(|(_, why)| is_damaged(why))
+        self.memory.failing.lock().values().any(|(_, why)| is_damaged(why))
     }
 
     /// What people should know, because it doesn't get well by itself. The reason is in the log.
     pub fn failing(&self, long: Duration) -> Option<String> {
-        let failing = self.failing.lock();
+        let failing = self.memory.failing.lock();
         let for_long = |what| Some(failing.get(what)?.0.elapsed()).filter(|time| *time >= long).map(|time| span(time.as_millis() as Millis));
         let no_copy = for_long("housekeeping").map(|time| format!("This project has had no safety copy for {time}. Ask one of your agents to look into it."));
         // Without another place, only our own repository is behind, and nobody misses anything.
@@ -138,24 +166,33 @@ impl Project {
     /// Does what is due, once a day: as old as the copy is. `stopped` says that there is no more
     /// time. Everything is done in steps that can be interrupted anywhere, also by `kill -9`.
     pub fn care(&self, stopped: &dyn Fn() -> bool) -> Result<()> {
-        // A clock that was wrong for a while must not stop this for years.
-        if self.copied().is_some_and(|at| (0..DAY).contains(&(now() - at))) {
+        self.mirror()?.forget_sent();
+        self.forget_clones()?;
+        self.clean_up()?;
+        if !is_due(&self.dir, &self.file) {
             return Ok(());
         }
         self.forget(now(), stopped)?;
         self.sweep(FRESH, stopped)?;
+        self.db.shrink(stopped)?;
         self.back_up(&backup(&self.dir, &self.file), stopped)
     }
 
     /// Deletes rows that have done what they were for.
     pub fn forget(&self, now: Millis, stopped: &dyn Fn() -> bool) -> Result<()> {
-        let calls = format!("DELETE FROM calls WHERE (agent, id) IN (SELECT agent, id FROM calls WHERE at < ?1 LIMIT {STEP})");
+        // The steps of a call are called "<its id>, <which>", and the last one stays with all of them.
+        let calls = format!(
+            "DELETE FROM calls WHERE (agent, id) IN
+             (SELECT agent, c.id FROM calls c JOIN (SELECT agent, id, max(at) AS at FROM calls GROUP BY agent) last USING (agent)
+              WHERE c.at < ?1 AND c.at < last.at AND substr(c.id, 1, instr(c.id || ',', ',') - 1) <> substr(last.id, 1, instr(last.id || ',', ',') - 1) LIMIT {STEP})"
+        );
         let desks = format!(
             "DELETE FROM desks WHERE (agent, stamp) IN
              (SELECT agent, stamp FROM desks d WHERE at < ?1 AND rowid < (SELECT max(rowid) FROM desks WHERE agent = d.agent) LIMIT {STEP})"
         );
         for (sql, age) in [(calls, CALLS), (desks, DESKS)] {
-            while !stopped() && self.write(|tx| tx.run(&sql, (now - age,)))? > 0 {}
+            // Until there are fewer than it takes at once: while agents work there is always one more.
+            while !stopped() && self.write(|tx| tx.run(&sql, (now - age,)))? >= STEP {}
         }
         let old: Vec<i64> = self.read(|view| {
             view.column(
@@ -188,7 +225,8 @@ impl Project {
     /// than `fresh`. Says how many.
     pub fn sweep(&self, fresh: Duration, stopped: &dyn Fn() -> bool) -> Result<usize> {
         let up_to = {
-            let mut old = self.care.old.lock();
+            let mut old = self.care.memory.old.lock();
+            let old = old.as_mut().expect("it is there since the project was opened");
             if old.2.elapsed() >= fresh {
                 *old = (old.1, self.db.read(newest_object)?, Instant::now());
             }
@@ -221,7 +259,7 @@ impl Project {
                 marks.keep(tx, used)?;
                 let mut gone = 0;
                 for i in some.iter().filter(|i| !marks.kept[**i]) {
-                    gone += tx.run("DELETE FROM objects WHERE id = ?1", (marks.objects[*i].id,))?;
+                    gone += tx.run("DELETE FROM objects WHERE id = ?1 AND hash NOT IN (SELECT hash FROM forgotten)", (marks.objects[*i].id,))?;
                 }
                 tx.swept()?;
                 Ok(gone)
@@ -270,7 +308,12 @@ impl Project {
             return Err(damaged(&problems));
         }
         if !stopped() {
+            let before = self.read(crate::forget::last)?;
             self.db.copy_to(to)?;
+            if self.read(crate::forget::last)? != before {
+                crate::forget::remove(to)?;
+                return Err(err!("busy", "Something was taken out of the project for good while it was copied.").status(503));
+            }
         }
         Ok(())
     }

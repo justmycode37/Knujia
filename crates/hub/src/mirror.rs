@@ -4,18 +4,22 @@
 use crate::hub::Ctx;
 use crate::{landing, tasks, work};
 use crate::project::{Project, Tx, View};
-use crate::rows::{Change, ChangeKind, Json, Landing, Submission, TaskState, Workspace};
-use knujia_core::commands::Import;
+use crate::rows::{Change, ChangeKind, Json, Landing, Submission, TaskState, WorkState, Workspace};
+use knujia_core::commands::{Import, OpenThere, TakeOver};
 use knujia_core::ids::ChangeId;
-use knujia_core::objects::{Draft, Edits, NewObjects, Source, Tree, files};
-use knujia_core::paths::fold_name;
-use knujia_core::reply::Reply;
+use knujia_core::objects::{Draft, Edits, NewObjects, Source, Tree, diff_trees, files};
+use knujia_core::paths::{fold_name, is_secret, leading, runs_by_itself, tells_agents};
+use knujia_core::reply::{Reply, some};
 use knujia_core::wire::Desk;
-use knujia_core::{Hash, Result, err, reply};
-use knujia_git::{Commit, Incoming, Mirror, Origin};
+use knujia_core::time::day;
+use knujia_core::{Error, Hash, Result, err, fail, reply};
+use knujia_git::{Arrived, Came, Commit, Incoming, Mirror, Origin, no_room};
 use std::collections::HashMap;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 /// So many changes go to Git at once.
 const STEP: u32 = 200;
@@ -31,7 +35,7 @@ impl Project {
     /// What only a person can settle, so they hear it at once: what goes out is refused, or this
     /// computer isn't known there any more. A network that is gone comes back by itself.
     pub fn not_mirrored(&self) -> Option<String> {
-        let code = self.failing.lock().get("Git")?.1.code.clone();
+        let code = self.memory.failing.lock().get("Git")?.1.code.clone();
         let place = knujia_git::place(&self.policy().mirror.as_ref()?.remote);
         Some(match &*code {
             "git_protected" => format!("{place} doesn't take anything new, because a rule there forbids it. Allow yourself to pass it in the settings there, and it goes on by itself."),
@@ -47,12 +51,13 @@ impl Project {
 
     /// The same in the words of whoever refuses it, for agents.
     pub fn refusal(&self) -> Option<String> {
-        self.not_mirrored().and_then(|_| Some(self.failing.lock().get("Git")?.1.message.clone()))
+        self.not_mirrored().and_then(|_| Some(self.memory.failing.lock().get("Git")?.1.message.clone()))
     }
 
     /// The project's repository, as its rules want it now.
     pub fn mirror(&self) -> Result<Arc<Mirror>> {
-        let rule = self.policy().mirror.clone();
+        // A project that comes from somebody's own hub may still have one.
+        let rule = self.policy().mirror.clone().filter(|_| !self.is_for_others());
         let mut open = self.mirror.lock();
         if let Some((known, mirror)) = &*open
             && *known == rule
@@ -65,10 +70,24 @@ impl Project {
         Ok(mirror)
     }
 
+    /// How much more may come from another repository: see [`crate::Hub::has_room`].
+    fn room(&self) -> u64 {
+        self.memory.left.lock().unwrap_or(u64::MAX)
+    }
+
     /// Gives Git what has landed, and takes what people have pushed. Talks to the network if the
     /// project has a copy somewhere else, so it may take long.
     pub fn reflect(&self) -> Result<()> {
         let mirror = self.mirror()?;
+        mirror.may_take(self.room());
+        self.grow(&mirror)?;
+        if let Some(commit) = mirror.exchange()? {
+            self.take_in(&mirror, &commit)?;
+        }
+        Ok(())
+    }
+
+    fn grow(&self, mirror: &Mirror) -> Result<()> {
         loop {
             let added = self.read(|view| {
                 let changes: Vec<Change> = view.all("WHERE id > ?1 ORDER BY id LIMIT ?2", (mirror.last(), STEP))?;
@@ -77,13 +96,9 @@ impl Project {
                 Ok(changes.len())
             })?;
             if added < STEP as usize {
-                break;
+                return Ok(());
             }
         }
-        if let Some(commit) = mirror.exchange()? {
-            self.take_in(&mirror, &commit)?;
-        }
-        Ok(())
     }
 
     /// What people have pushed goes the way of all work. One push after the other, because the
@@ -187,24 +202,69 @@ impl Source for Inside<'_> {
     }
 }
 
+/// How large the pack can be that a history is sent in.
+const MOST_SENT: u64 = 4 << 30;
+
+impl Project {
+    /// Keeps a piece of a history until all of it is here, see [`import`].
+    pub fn receive(&self, head: &str, at: u64, piece: &[u8]) -> Result<()> {
+        if self.read(|view| view.head())?.id != ChangeId(1) {
+            return Err(not_empty());
+        }
+        if at.saturating_add(piece.len() as u64) > MOST_SENT {
+            return Err(err!("git_too_large", "This history is too large: it has more than {} GB.", MOST_SENT >> 30).status(413));
+        }
+        self.mirror()?.receive(head, at, piece)
+    }
+}
+
+fn not_empty() -> Error {
+    err!("not_empty", "This project has a history already.").status(409).next("Make a new project for it.")
+}
+
+/// A folder of whoever calls, on this computer. A hub reads what its person may read, so somebody else could
+/// ask for a folder that isn't theirs. But they can't write into it, and nothing in theirs may lead to another.
+fn folder<'a>(path: &'a str, slip: Option<&str>) -> Result<&'a Path> {
+    let path = Path::new(path);
+    let there = path.join(".knujia/slip");
+    let is_ours = || std::fs::symlink_metadata(&there).is_ok_and(|file| file.is_file() && file.len() < 1000 && file.uid() == rustix::process::getuid().as_raw());
+    let is_theirs = path.is_absolute() && slip.is_some_and(|slip| slip.len() > 20 && is_ours() && std::fs::read_to_string(&there).is_ok_and(|text| text == slip));
+    if is_theirs && knujia_git::is_all_in(path) { Ok(path) } else { Err(err!("elsewhere", "The hub can't look into this folder.").status(404).next("Send its history instead: knujia init does.")) }
+}
+
 /// The history of a Git repository becomes the beginning of a project: all of it, or nothing. `desk` is the
 /// folder it is made of.
 pub fn import(ctx: &Ctx, a: &Import, desk: Option<&Desk>) -> Result<Reply> {
     let mirror = ctx.project.mirror()?;
+    let room = ctx.project.room();
+    let came = match (&a.from, &a.head) {
+        (Some(from), _) => Came::Folder(folder(from, a.slip.as_deref().filter(|_| !ctx.project.is_for_others()))?),
+        (None, Some(head)) => Came::Sent { head, shallow: &a.shallow },
+        _ => fail!("bad_input", "It needs to know where the history is."),
+    };
+    let mut until = None;
+    // Others wait for it.
+    let limit = Duration::from_secs(if ctx.project.is_for_others() { 600 } else { 3600 });
     let done = ctx.commit(|tx| {
+        until = Some(ComesIn::new(ctx.project));
         if tx.head()?.id != ChangeId(1) {
-            return Err(err!("not_empty", "This project has a history already.").status(409).next("Make a new project for it."));
+            return Err(not_empty());
         }
         let keep = |inside: &mut Inside, new: NewObjects, commit: Option<Commit>| {
             let tx = inside.0;
             tx.put(&tx.pack(new)?)?;
-            if let Some(Commit { author, at, summary, why, tree, origin }) = commit {
+            // A small pack can become large.
+            if tx.bytes()? > room {
+                return Err(no_room());
+            }
+            if let Some(Commit { author, at, zone, address, summary, why, tree, origin }) = commit {
                 let detail = [(ORIGIN.to_string(), serde_json::to_value(origin)?)].into_iter().collect();
-                tx.add_change(Change { agent: author, summary, why, detail: Json(detail), at, ..Change::new(ChangeKind::Import, tree) })?;
+                let person = a.addresses.contains(&address).then(|| ctx.who.owner.clone()).filter(|owner| !owner.is_empty());
+                tx.add_change(Change { agent: author, person, day: Some(day(at, zone)), summary, why, detail: Json(detail), at, ..Change::new(ChangeKind::Import, tree) })?;
             }
             Ok(())
         };
-        mirror.import(&a.from, &mut Inside(tx), keep)?;
+        let Arrived { same, others } = mirror.import(came, limit, &mut Inside(tx), keep)?;
         go_on_from(tx, &ctx.who.name, &a.other_ends)?;
         let head = tx.head()?;
         if let Some(desk) = desk {
@@ -212,8 +272,9 @@ pub fn import(ctx: &Ctx, a: &Import, desk: Option<&Desk>) -> Result<Reply> {
         }
         tx.event("imported", &ctx.who.name, head.id, "")?;
         tx.ring(crate::Topic::Landing);
-        Ok(reply! { "changes": head.id.0 - 1, "newest": head.summary })
+        Ok(reply! { "changes": head.id.0 - 1, "newest": head.summary, "same": same, "others": others.into_iter().take(100).collect::<Vec<_>>() })
     });
+    drop(until);
     if done.is_err() {
         // In a transaction, as somebody else may be at it already.
         _ = ctx.project.write(|tx| if tx.head()?.id == ChangeId(1) { mirror.forget() } else { Ok(()) });
@@ -221,6 +282,82 @@ pub fn import(ctx: &Ctx, a: &Import, desk: Option<&Desk>) -> Result<Reply> {
     // All of it went through the log, which would stay as large as that.
     _ = ctx.project.db.settle();
     done
+}
+
+/// See the command of this name. An issue is only words, and so is a pull request on a hub that talks to nobody.
+pub fn take_over(ctx: &Ctx, a: &TakeOver) -> Result<Reply> {
+    let project = ctx.project;
+    let is_new = |view: &View, it: &OpenThere| Ok::<_, Error>(view.value::<i64>("SELECT 1 FROM tasks WHERE instr(spec, ?1) LIMIT 1", (format!("{}\n", it.link),))?.is_none());
+    let new = project.read(|view| a.open.iter().filter_map(|it| is_new(view, it).map(|new| new.then_some(it)).transpose()).collect::<Result<Vec<_>>>())?;
+    let mut work = HashMap::new();
+    let pulls: Vec<u32> = new.iter().filter_map(|it| it.pull.as_ref()?.parse().ok()).collect();
+    if let Some(from) = a.from.as_ref().filter(|_| !project.is_for_others() && !pulls.is_empty()) {
+        let mirror = project.mirror()?;
+        mirror.may_take(project.room());
+        project.grow(&mirror)?;
+        // Without it there is still the task, and its link.
+        for (pull, commit) in mirror.pulls(from, &pulls).unwrap_or_default() {
+            if let Ok(incoming) = project.read(|view| mirror.incoming(&commit, view)) {
+                work.insert(pull.to_string(), incoming);
+            }
+        }
+    }
+    ctx.commit(|tx| {
+        let (mut tasks, mut with_work) = (0, 0);
+        for it in new {
+            if !is_new(tx, it)? {
+                continue;
+            }
+            tasks += 1;
+            let done = it.pull.as_ref().and_then(|pull| work.remove(pull));
+            let left = done.map(|Incoming { base, commit, objects }| {
+                tx.put(&tx.pack(objects)?)?;
+                let (tree, out) = without_orders(tx, base, commit.tree)?;
+                Ok::<_, Error>((commit.author, base, tree, out))
+            });
+            let left = left.transpose()?;
+            let mut spec = it.spec.clone();
+            if let Some((.., out)) = left.as_ref().filter(|(.., out)| !out.is_empty()) {
+                spec += &format!("\n\nLeft out of its edits, as programs or agents would follow it by themselves, or as it may be a secret: {}", some(out.iter().map(|path| leading(path)), 9));
+            }
+            let id = tasks::add_from_elsewhere(tx, ctx.who, &it.title, &spec)?;
+            if let Some((author, base, tree, _)) = left.filter(|(_, base, tree, _)| base != tree) {
+                with_work += 1;
+                let w = landing::from_git(tx, &author, base, tree, Some(id))?;
+                work::close(tx, &w, WorkState::Closed)?;
+            }
+        }
+        tx.ring(crate::Topic::Tasks);
+        Ok(reply! { "tasks": tasks, "with_work": with_work })
+    })
+}
+
+/// What a stranger has made, without the files that programs run and agents obey before anybody has read them. It
+/// comes into the directory of somebody's own agent, where nobody asks whose it is.
+fn without_orders(tx: &Tx, base: Hash, tree: Hash) -> Result<(Hash, Vec<String>)> {
+    let view: &View = tx;
+    let orders: Edits = diff_trees(view, base, tree)?.into_iter().filter(|d| runs_by_itself(&d.path) || tells_agents(&d.path) || is_secret(&d.path)).map(|d| (d.path, d.before)).collect();
+    let mut draft = Draft::new(view);
+    let tree = draft.apply(tree, &orders)?.tree;
+    tx.put(&tx.pack(draft.new)?)?;
+    Ok((tree, orders.into_keys().collect()))
+}
+
+/// As long as this is there, a history comes in. Only whoever has the one place to write gets it, so all who wait for
+/// that place hear that it takes longer: see [`crate::db::Db::write_then`].
+struct ComesIn<'a>(&'a Project);
+
+impl ComesIn<'_> {
+    fn new(project: &Project) -> ComesIn<'_> {
+        project.memory.comes_in.store(true, Ordering::Relaxed);
+        ComesIn(project)
+    }
+}
+
+impl Drop for ComesIn<'_> {
+    fn drop(&mut self) {
+        self.0.memory.comes_in.store(false, Ordering::Relaxed);
+    }
 }
 
 /// A text with "\n" wherever it had "\r\n".

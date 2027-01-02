@@ -1,7 +1,9 @@
 //! Contents of files, and directories: compressed, each only once, and checked when they are read.
 
+use crate::forget::GONE;
 use crate::project::{Tx, View};
 use knujia_core::objects::{EMPTY_TREE, NewObjects, Node, SMALL, Source, Tree, find, missing};
+use knujia_core::sealed::shown;
 use knujia_core::{Error, Hash, Result, err};
 use parking_lot::Mutex;
 use rayon::prelude::*;
@@ -73,7 +75,7 @@ const IN_GIT: &[u8] = b"git:";
 impl View<'_> {
     /// A file of a snapshot as text, if it is there.
     pub fn text(&self, tree: Hash, path: &str) -> Option<String> {
-        Some(String::from_utf8_lossy(&self.blob(find(self, tree, path).ok()??.hash).ok()?).into_owned())
+        Some(String::from_utf8_lossy(&shown(self, find(self, tree, path).ok()??).ok()?).into_owned())
     }
 
     /// The files right in a directory of a snapshot, such as "" or "src/". None if it isn't there.
@@ -102,6 +104,11 @@ impl View<'_> {
 
     fn object(&self, hash: Hash, is_tree: bool) -> Result<Option<Vec<u8>>> {
         let row: Option<(i64, Vec<u8>)> = self.row("SELECT size, data FROM objects WHERE hash = ?1 AND is_tree = ?2", (hash, is_tree))?;
+        if let Some((size, data)) = &row
+            && let Some(word) = data.strip_prefix(GONE).filter(|_| data.len() as i64 != *size)
+        {
+            return Ok(Some(word.into()));
+        }
         let row = row.map(|(size, data)| match data.strip_prefix(IN_GIT).filter(|_| data.len() as i64 != size) {
             Some(name) => Ok((size, self.project.past.content(&String::from_utf8_lossy(name))?)),
             None => Ok::<_, Error>((size, data)),
@@ -112,7 +119,7 @@ impl View<'_> {
     /// Reads an object to see whether that still works. Git looks after its own.
     pub fn check(&self, id: i64) -> Result<()> {
         let row: Option<(Hash, bool, i64, Vec<u8>)> = self.row("SELECT hash, is_tree, size, data FROM objects WHERE id = ?1", (id,))?;
-        let row = row.filter(|(.., size, data)| data.len() as i64 == *size || !data.starts_with(IN_GIT));
+        let row = row.filter(|(.., size, data)| data.len() as i64 == *size || ![IN_GIT, GONE].iter().any(|begins| data.starts_with(begins)));
         row.map(|(hash, is_tree, size, data)| unpacked(hash, is_tree, size, data)).transpose().map(drop)
     }
 
@@ -160,6 +167,12 @@ impl Source for View<'_> {
 }
 
 impl View<'_> {
+    /// How large the file is, with what isn't committed yet.
+    pub fn bytes(&self) -> Result<u64> {
+        let bytes: Option<i64> = self.value("SELECT page_count * page_size FROM pragma_page_count, pragma_page_size", ())?;
+        Ok(bytes.unwrap_or(0) as u64)
+    }
+
     pub fn pack(&self, new: NewObjects) -> Result<Packed> {
         let mut packed = Packed { sweeps: self.sweeps()?, ..Packed::default() };
         let mut todo: Vec<(Hash, bool, Arc<[u8]>)> = vec![];

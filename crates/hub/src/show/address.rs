@@ -2,8 +2,11 @@
 //! `C12`, `src/queue.rs:120-140`, `src/queue.rs:next`. An agent gets a text, a person a page, and
 //! both mean the same thing by it.
 
+use super::code::Spot;
 use super::*;
+use crate::outside::outside;
 use crate::project::Project;
+use crate::view::about;
 
 /// Who comes by address.
 #[derive(Clone, Copy)]
@@ -17,8 +20,12 @@ pub struct Visit<'a> {
 }
 
 impl Visit<'_> {
-    fn to(&self, what: &str) -> String {
-        let mut out = format!("{}/", self.base);
+    pub fn to(&self, what: &str) -> String {
+        Visit::address(self.base, what)
+    }
+
+    pub fn address(base: &str, what: &str) -> String {
+        let mut out = format!("{base}/");
         for b in what.bytes() {
             match b {
                 b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => out.push(b as char),
@@ -33,31 +40,51 @@ impl Visit<'_> {
 impl Project {
     /// What an agent reads at an address. It is about the project as everybody has it, trunk.
     pub fn text(&self, visit: &Visit, what: &str) -> Result<String> {
-        self.index.catch_up(self, Duration::from_millis(200))?;
-        self.read(|view| {
-            let what = what.trim_matches('/');
+        self.visited(|view| {
             // `C12/src/queue.rs` is what C12 changed there.
             let (what, path) = match what.split_once('/') {
-                Some((id, path)) if matches!(parse_ref(id), Some(Ref::Change(_))) => (id, Some(path.to_string())),
+                Some((id, path)) if !path.is_empty() && matches!(parse_ref(id), Some(Ref::Change(_))) => (id, Some(path.to_string())),
                 _ => (what, None),
             };
-            let mut look = Look::new(view, visit.who, &Show { what: Some(what.into()), at: Some("trunk".into()), path })?;
-            (look.at, look.visit) = (String::new(), Some(*visit));
-            Ok(render(&found(&mut look, what)?.into()))
+            Ok(render(&found(&mut Look::by(view, visit, what, path)?, what)?.into()))
         })
+    }
+
+    pub(super) fn visited<T>(&self, f: impl FnOnce(&View) -> Result<T>) -> Result<T> {
+        self.index.catch_up(self, Duration::from_millis(200))?;
+        self.read(f)
     }
 }
 
 /// Unlike for `show`, nothing is searched for: an address either is one or it isn't.
 fn found(look: &mut Look, what: &str) -> Result<Reply> {
+    // A folder can have the name of anything: `team/`, `C1/`.
+    if what.ends_with('/') && !what.trim_matches('/').is_empty() {
+        return spot(look, what.trim_matches('/'))?.0.reply(look);
+    }
+    let what = what.trim_matches('/');
     match what {
         "" => return front(look),
         // The pages by name win over files.
-        "team" if look.is_inside() => return things::glance(look),
+        "team" if look.is_inside() => return things::team(look),
+        "chat" if look.is_inside() => return things::chat(look, None),
+        _ if let Some(before) = what.strip_prefix("chat:").filter(|_| look.is_inside()).and_then(|id| id.parse().ok()) => return things::chat(look, Some(before)),
+        "about" => {
+            let readme = about::first(look.view)?.ok_or_else(|| unknown(what))?;
+            return code::lines(look, &readme, 1..=usize::MAX);
+        }
         _ => {}
     }
-    if let Some(name) = what.strip_prefix('@').filter(|_| look.is_inside()) {
-        let agent = things::agent_named(look.view, name)?.ok_or_else(|| unknown(what))?;
+    // The page of the chat, at a message or at something that it points at.
+    let what = what.strip_prefix("chat/").map(|id| id.split_once('/').filter(|(_, n)| n.parse::<usize>().is_ok()).map_or(id, |(id, _)| id)).filter(|id| matches!(parse_ref(id), Some(Ref::Message(_)))).unwrap_or(what);
+    // A folder can have that name, too, unless the path is from the top.
+    if let Some(path) = what.strip_prefix("about/") && (path.starts_with('/') || look.node(what)?.is_none()) {
+        let path = path.trim_start_matches('/');
+        if look.file(path)?.is_some() {
+            return code::lines(look, path, 1..=usize::MAX);
+        }
+    }
+    if let Some(name) = what.strip_prefix('@').filter(|_| look.is_inside()) && let Some(agent) = things::agent_named(look.view, name)? {
         return things::agent(look, &agent.name);
     }
     if look.is_inside() || what.starts_with(['C', 'c']) {
@@ -68,43 +95,51 @@ fn found(look: &mut Look, what: &str) -> Result<Reply> {
             _ => {}
         }
     }
+    let (spot, lines) = spot(look, what)?;
+    match lines {
+        Some(lines) => code::lines(look, &spot.path, lines),
+        None => spot.reply(look),
+    }
+}
+
+/// The place in the code that an address means, and which lines of it.
+pub(super) fn spot(look: &mut Look, what: &str) -> Result<(Spot, Option<Lines>)> {
+    let nothing = || unknown(what);
     if look.node(what)?.is_some() {
-        return code::place(look, what, vec![]);
+        return Ok((Spot { path: what.into(), part: None, also: vec![] }, None));
     }
-    if let Some((path, rest)) = what.split_once(':').filter(|(_, rest)| !rest.starts_with(':')) {
-        look.within = code::named(look, path)?.into_iter().next().ok_or_else(|| unknown(what))?;
-        if let Some(lines) = code::lines(look, &look.within, rest)? {
-            return Ok(lines);
-        }
-        return code::called(look, rest)?.ok_or_else(|| unknown(what));
+    let Some((path, rest)) = what.split_once(':').filter(|(_, rest)| !rest.starts_with(':')) else {
+        return Ok((Spot::called(look, what)?.ok_or_else(nothing)?, None));
+    };
+    let path = code::named(look, path)?.into_iter().next().ok_or_else(nothing)?;
+    if let Some(lines) = code::range(rest) {
+        return Ok((Spot { path, part: None, also: vec![] }, Some(lines)));
     }
-    code::called(look, what)?.ok_or_else(|| unknown(what))
+    look.within = path;
+    Ok((Spot::called(look, rest)?.ok_or_else(nothing)?, None))
 }
 
 /// What somebody needs who comes for the first time.
 fn front(look: &Look) -> Result<Reply> {
-    let root = look.view.tree(look.tree)?;
-    let readme = root.entries().iter().find(|e| matches!(&*e.name.to_ascii_lowercase(), "readme.md" | "readme" | "readme.txt"));
-    let about = readme.map(|e| look.file(&e.name)).transpose()?.flatten().map(|f| begins(&f.str())).unwrap_or_default();
     let last: Vec<Change> = look.view.all("WHERE id >= ?1 ORDER BY id DESC LIMIT 5", (look.since(),))?;
     let to = |what: &str| look.how(what);
+    let clone = look.visit.filter(|visit| visit.since.is_some()).zip(look.view.project.origin()).map(|(visit, origin)| format!("git clone {origin}{}.git", visit.base));
     Ok(reply! {
         "project": look.view.project.name.clone(),
-        "about": about,
-        "landed": look.fit(last.into_iter().map(|c| change_line(&look.known(c))), 5, ""),
-        "has": code::directory(look, "", look.tree)?,
+        "get": clone,
+        "about": about::says(look.view)?,
+        "landed": look.fit(things::known_lines(look, &last, 5)?, 5, ""),
+        "has": code::contents_of(look, "", look.tree)?,
         "addresses": format!("{}, {}, {} (a function) and {} (a change)", to("<path>"), to("<path>:120-140"), to("<path>:<name>"), to("C12")),
     })
 }
 
-/// The first thing that a README says in a sentence, and not with a title, a picture or a badge.
-fn begins(text: &str) -> String {
-    let start = &text[..text.floor_char_boundary(20_000)];
-    let parts = start.split("\n\n").map(str::trim);
-    one_line(parts.into_iter().find(|p| p.starts_with(|c: char| c.is_alphanumeric() || "*_".contains(c))).unwrap_or_default(), 500)
-}
+impl<'a> Look<'a> {
+    pub(super) fn by(view: &'a View<'a>, visit: &Visit<'a>, what: &str, path: Option<String>) -> Result<Look<'a>> {
+        let look = Look::new(view, visit.who, &Show { what: Some(what.into()), at: Some("trunk".into()), path })?;
+        Ok(Look { at: String::new(), visit: Some(*visit), ..look })
+    }
 
-impl Look<'_> {
     /// Whether they are in the project. Others see what landed, and nothing of what was said about
     /// it, of what is being done or of what a check has printed.
     pub(super) fn is_inside(&self) -> bool {
@@ -116,17 +151,14 @@ impl Look<'_> {
         self.visit.and_then(|v| v.since).unwrap_or(ChangeId(0))
     }
 
-    /// The change with which a project became public is all that was there by then. What it says
-    /// itself, and whatever was before it, is the past, and stays with the team.
+    /// The change with which a project became public is all that was there by then.
     pub(super) fn is_first(&self, id: ChangeId) -> bool {
         self.since().0 > 0 && id == self.since()
     }
 
-    pub(super) fn known(&self, c: Change) -> Change {
-        if !self.is_first(c.id) {
-            return c;
-        }
-        Change { summary: "The project as it was when it became public".into(), why: String::new(), ruled_out: String::new(), agent: String::new(), task: None, submission: None, detail: Default::default(), ..c }
+    /// Every change goes through here before anybody reads it.
+    pub(super) fn known(&self, c: Change) -> Result<Change> {
+        outside(self.view, c, self.since())
     }
 
     /// How to get to something: by command, or by address.

@@ -13,10 +13,11 @@
 //! knows about everything up to the change `at`. What it learns from an answer is `learned`.
 
 use crate::hub::Ctx;
+use crate::meant::only_opens;
 use crate::project::{Tx, View};
 use crate::rows::*;
 use crate::view::taken_back;
-use crate::{near, talk, work};
+use crate::{called, near, talk, work};
 use knujia_code::{Change as What, Kind, SymbolChange};
 use knujia_core::commands::{Keep, Moment};
 use knujia_core::ids::*;
@@ -26,7 +27,7 @@ use knujia_core::wire::Read;
 use knujia_core::{Hash, Result, reply};
 use parking_lot::Mutex;
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 /// For which state of trunk and of its own work each agent has heard everything. Whoever holds the
@@ -92,7 +93,7 @@ pub fn wrote(tx: &Tx, s: &Submission, change: ChangeId) -> Result<()> {
 /// Its conversation is over, or was shortened. So it has to hear again who is in its way, too.
 pub fn forget(tx: &Tx, who: &str) -> Result<()> {
     tx.run("DELETE FROM seen WHERE agent = ?1", (who,))?;
-    tx.run("DELETE FROM told WHERE workspace IN (SELECT id FROM workspaces WHERE agent = ?1 AND state = 'active')", (who,))?;
+    tx.run("DELETE FROM told WHERE what NOT LIKE 'has %' AND workspace IN (SELECT id FROM workspaces WHERE agent = ?1 AND state = 'active')", (who,))?;
     Ok(())
 }
 
@@ -182,7 +183,7 @@ pub fn outdated(ctx: &Ctx, base: Option<ChangeId>) -> Result<()> {
             }
             found.learned.iter().try_for_each(|r| remember(tx, who, r, now.0, true))?;
             if !found.items.is_empty() {
-                talk::tell(tx, &[who], &say(&found), None)?;
+                talk::tell(tx, &[who], &say(tx, &found)?, None)?;
             }
             Ok(())
         })?;
@@ -218,7 +219,7 @@ fn look(view: &View, who: &str, w: Option<&Workspace>, base: ChangeId, head: &Ch
     let mut paths: BTreeSet<String> = found.paths.iter().cloned().collect();
     // Its own edits rely on things too, also on some it hasn't read.
     let mine = w.map(|w| near::footprint(view, w)).transpose()?;
-    let calls = mine.as_deref().map(|mine| near::Calls::of(view, mine)).transpose()?;
+    let calls = w.zip(mine.as_deref()).map(|(w, mine)| near::Calls::of(view, w.tree, mine)).transpose()?;
     if base < head.id && mine.as_ref().is_some_and(|mine| !mine.files.is_empty()) {
         let changed = diff_trees(view, view.get_change(base)?.tree, head.tree)?;
         if changed.len() <= MANY {
@@ -336,7 +337,7 @@ impl Concerns<'_> {
         // For each name: the first and the last step that matters, and why.
         let mut names: BTreeMap<String, (usize, usize, Concern)> = BTreeMap::new();
         for (i, step) in steps.iter().enumerate() {
-            for change in self.view.changes_between(self.path, step.before, step.after)? {
+            for change in self.changes(step.before, step.after)? {
                 if let Some(concern) = self.concern(&change, step, &read)?.filter(|c| c.wants(&change) && !(self.collides && change.change == What::Body)) {
                     let steps = names.entry(change.name).or_insert((i, i, concern));
                     (steps.1, steps.2) = (i, steps.2.min(concern));
@@ -351,7 +352,7 @@ impl Concerns<'_> {
             let all = match since.entry(first) {
                 Entry::Occupied(all) => all.into_mut(),
                 // Of two with one name the first counts.
-                Entry::Vacant(new) => new.insert(self.view.changes_between(self.path, steps[first].before, Some(now))?.into_iter().rev().map(|c| (c.name.clone(), c)).collect()),
+                Entry::Vacant(new) => new.insert(self.changes(steps[first].before, Some(now))?.into_iter().rev().map(|c| (c.name.clone(), c)).collect()),
             };
             if let Some(change) = all.remove(&name).filter(|c| concern.wants(c)) {
                 said.push(Said { concern, text: String::new(), change, first });
@@ -359,8 +360,9 @@ impl Concerns<'_> {
             }
         }
         let Some(concern) = said.iter().map(|s| s.concern).min() else { return Ok(None) };
-        let learned = said.iter().map(|Said { change, .. }| {
-            let hash = if change.change == What::Removed { steps.iter().rev().find_map(|s| s.before).unwrap_or(now) } else { now };
+        let learned = said.iter().map(|Said { change, first, .. }| {
+            // Of what is gone, its lines are those in the version that still had it.
+            let hash = if change.change == What::Removed { steps[*first].before.unwrap_or(now) } else { now };
             Read { path: self.path.into(), hash, lines: Some((*change.lines.start() as u32, *change.lines.end() as u32)) }
         });
         let learned = learned.collect();
@@ -372,6 +374,21 @@ impl Concerns<'_> {
             }
         }
         Ok(Some((Item { concern, text: format!("{}: {}", self.path, in_words(&said)), by: steps[by].change.clone() }, learned)))
+    }
+
+    /// What is different between two versions. That more files may use something is no news, as those who could
+    /// before still can, and then only what is inside counts.
+    fn changes(&self, before: Option<Hash>, after: Option<Hash>) -> Result<Vec<SymbolChange>> {
+        let mut changes = self.view.changes_between(self.path, before, after)?;
+        let opens = |c: &SymbolChange| matches!(&c.change, What::Signature { before, after } if only_opens(before, after));
+        if changes.iter().any(opens) {
+            let (old, new) = (self.view.file(self.path, before)?, self.view.file(self.path, after)?);
+            let inside: HashSet<(&str, u64)> = old.outline.iter().map(|s| (s.name.as_str(), s.inside)).collect();
+            let same: HashSet<&str> = new.outline.iter().filter(|s| inside.contains(&(s.name.as_str(), s.inside))).map(|s| s.name.as_str()).collect();
+            changes.retain(|c| !opens(c) || !same.contains(c.name.as_str()));
+            changes.iter_mut().filter(|c| opens(c)).for_each(|c| c.change = What::Body);
+        }
+        Ok(changes)
     }
 
     /// What it has read of the file: all of it, or some names.
@@ -487,19 +504,19 @@ fn in_words(said: &[Said]) -> String {
 const LINES: usize = 6;
 
 /// `Changed, C41 by opus-land: src/land.rs: land() …`
-fn say(found: &Found) -> String {
+fn say(view: &View, found: &Found) -> Result<String> {
     let how = if found.is_behind { "Trunk (save to pull)" } else { "Changed" };
     let (first, more) = found.items.split_at(found.items.len().min(LINES));
-    let mut changes: BTreeMap<ChangeId, (&str, Vec<&str>)> = BTreeMap::new();
+    let mut changes: BTreeMap<ChangeId, (&Change, Vec<&str>)> = BTreeMap::new();
     for item in first {
-        changes.entry(item.by.id).or_insert((&item.by.agent, vec![])).1.push(&item.text);
+        changes.entry(item.by.id).or_insert((&item.by, vec![])).1.push(&item.text);
     }
-    let parts = changes.iter().map(|(id, (agent, texts))| format!("{how}, {id} by {agent}:{}{}", if texts.len() > 1 { "\n- " } else { " " }, texts.join("\n- ")));
-    let mut text = parts.collect::<Vec<_>>().join("\n");
+    let part = |(id, (by, texts)): (&ChangeId, &(&Change, Vec<&str>))| Ok(format!("{how}, {id} {}:{}{}", called::author(view, &by.agent, &by.detail)?, if texts.len() > 1 { "\n- " } else { " " }, texts.join("\n- ")));
+    let mut text = changes.iter().map(part).collect::<Result<Vec<_>>>()?.join("\n");
     if !more.is_empty() {
         text += &format!("\nAlso changed: {}", some(more.iter().map(|i| i.text.split([':', ' ']).next().unwrap_or_default()), 6));
     }
-    text
+    Ok(text)
 }
 
 // --- What a hook may say ---
@@ -518,7 +535,7 @@ pub fn moment(ctx: &Ctx, a: &Keep) -> Result<Reply> {
 fn in_the_making(ctx: &Ctx) -> Result<Option<String>> {
     ctx.project.read(|view| {
         let others = near::others(view, &ctx.who.name, None)?;
-        let on: Vec<String> = others.iter().filter(|w| w.task.is_some()).take(5).map(|w| Ok(format!("{} is on {}", w.agent, work::doing(view, w)?))).collect::<Result<_>>()?;
+        let on: Vec<String> = others.iter().filter(|w| w.task.is_some()).take(5).map(|w| Ok(format!("{} is on {}", called::by(view, &w.agent)?, work::doing(view, w)?))).collect::<Result<_>>()?;
         Ok((!on.is_empty()).then(|| format!("{}. If you miss what one of them makes, wait for it instead of asking your person: task --state open --needs <their task>, then start.", on.join(", "))))
     })
 }
@@ -568,7 +585,7 @@ pub fn recall(ctx: &Ctx) -> Result<Reply> {
     let who = &ctx.who.name;
     ctx.project.write(|tx| forget(tx, who))?;
     ctx.project.up_to_date.forget(who);
-    ctx.project.team_told.lock().remove(who);
+    ctx.project.memory.team_told.lock().remove(who);
     ctx.project.read(|view| {
         let mut reply = reply! { "you": who };
         match work::current(view, who)? {
@@ -581,7 +598,7 @@ pub fn recall(ctx: &Ctx) -> Result<Reply> {
                     "You are on no task. Call start for the next one."
                 });
                 reply.put("you_landed", done.iter().map(landed).collect::<Vec<_>>());
-                reply.put("not_on_trunk", crate::taken::not_on_trunk(view, false)?);
+                reply.put("not_on_trunk", crate::taken::left_for(view, who, "")?);
             }
         }
         Ok(reply)

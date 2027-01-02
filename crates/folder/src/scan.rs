@@ -6,13 +6,13 @@ use crate::index::{Dir, Entry, Now};
 use crate::private;
 use crate::watch::{Dirty, EVERYTHING};
 use knujia_core::objects::{Kind, MAX_FILE};
-use knujia_core::paths::{fold_name, is_private_key, is_reserved_name, is_secret, path_problem};
+use knujia_core::paths::{fold_name, is_env, is_mine, is_private_key, is_reserved_name, is_secret, path_problem, runs_by_itself};
 use knujia_core::{Hash, Result, fail};
 use rayon::prelude::*;
 use rustix::fd::{AsFd, BorrowedFd};
 use rustix::io::Errno;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use unicode_normalization::UnicodeNormalization;
@@ -30,6 +30,12 @@ pub struct Found {
     pub change: Dir,
     pub left_out: Vec<(String, String)>,
     pub contents: Contents,
+    /// Links that are ignored, and ignored directories that programs know. Nobody hears of them, but programs go
+    /// through them.
+    pub links: BTreeSet<String>,
+    /// Private keys that aren't what the snapshot has, because by their names nobody would take them for secrets. And
+    /// what is only for this person.
+    pub secrets: Vec<String>,
 }
 
 struct Look<'a> {
@@ -38,8 +44,12 @@ struct Look<'a> {
     kept: AtomicU64,
     contents: Mutex<Contents>,
     left_out: Mutex<Vec<(String, String)>>,
+    links: Mutex<BTreeSet<String>>,
     /// What stays here, though no `.gitignore` says so any more.
     private: &'a HashMap<String, String>,
+    /// Whether secrets are sealed before they leave the directory. Otherwise they stay here.
+    seals: bool,
+    secrets: Mutex<Vec<String>>,
 }
 
 /// What became of one name in a directory.
@@ -52,8 +62,8 @@ enum Seen {
 
 /// Looks only where `dirty` says, and what isn't looked at counts as unchanged. Every directory on
 /// the way there is listed, because only the list has the true names.
-pub fn look(root: impl AsFd, known: &Dir, dirty: &Dirty, private: &HashMap<String, String>) -> Result<Found> {
-    let look = Look { settled: disk::settled(), kept: AtomicU64::new(0), contents: Mutex::default(), left_out: Mutex::default(), private };
+pub fn look(root: impl AsFd, known: &Dir, dirty: &Dirty, private: &HashMap<String, String>, seals: bool) -> Result<Found> {
+    let look = Look { settled: disk::settled(), kept: AtomicU64::new(0), contents: Mutex::default(), left_out: Mutex::default(), links: Mutex::default(), private, seals, secrets: Mutex::default() };
     let change = match look.dir(root.as_fd(), "", known, &Ignore::defaults(), false, dirty) {
         Ok(change) => change,
         Err(e) => fail!("unreadable", "The directory can't be read: {e}."),
@@ -61,7 +71,7 @@ pub fn look(root: impl AsFd, known: &Dir, dirty: &Dirty, private: &HashMap<Strin
     let mut left_out = look.left_out.into_inner().unwrap_or_default();
     left_out.sort();
     left_out.dedup();
-    Ok(Found { change, left_out, contents: look.contents.into_inner().unwrap_or_default() })
+    Ok(Found { change, left_out, contents: look.contents.into_inner().unwrap_or_default(), links: look.links.into_inner().unwrap_or_default(), secrets: look.secrets.into_inner().unwrap_or_default() })
 }
 
 /// Whether a program says of this directory that it can make everything in it again, as cargo, pytest,
@@ -71,7 +81,7 @@ fn is_cache(dir: BorrowedFd) -> bool {
 }
 
 /// Whether a scan would pass over a new file.
-pub fn is_ignored(root: BorrowedFd, path: &str, private: &HashMap<String, String>) -> bool {
+pub fn is_ignored(root: BorrowedFd, path: &str, private: &HashMap<String, String>, seals: bool) -> bool {
     let mut way = Way::new(root);
     let mut ignore = Ignore::defaults();
     let ends = path.match_indices('/').map(|(i, _)| i).chain([path.len()]);
@@ -85,10 +95,12 @@ pub fn is_ignored(root: BorrowedFd, path: &str, private: &HashMap<String, String
         if start > 0 && way.to(&path[..end]).is_ok_and(|to| to.is_some_and(|(dir, _)| is_cache(dir))) {
             return true;
         }
-        if ignore.ignores(&path[..end], end < path.len()) || private::is_listed(private, &path[..end]) {
+        let is_file = end == path.len();
+        if private::is_listed(private, &path[..end]) || !(seals && is_file && is_env(path)) && ignore.ignores(&path[..end], !is_file) {
             return true;
         }
-        if let Ok(Some((dir, name))) = way.to(&path[..end])
+        if !(seals && is_file && !is_mine(path))
+            && let Ok(Some((dir, name))) = way.to(&path[..end])
             && private::is_secret(dir, name)
         {
             return true;
@@ -130,12 +142,15 @@ impl Look<'_> {
                 Err(_) => return Err(Errno::ACCESS),
             }
         }
-        let ignores = |name: &str, is_dir| {
-            let path = format!("{path}{name}");
-            if ignored || is_reserved_name(name) || ignore.ignores(&path, is_dir) {
+        let ignores = |name: &str, kind: Option<Kind>| {
+            let (path, seals) = (format!("{path}{name}"), self.seals && kind.is_some_and(|kind| kind != Kind::Link));
+            if seals && !ignored && is_mine(name) && is_secret(name) {
+                self.secret(path.clone());
+            }
+            if ignored || is_reserved_name(name) || !(seals && is_env(&path)) && ignore.ignores(&path, kind.is_none()) {
                 return true;
             }
-            let why = if is_secret(name) {
+            let why = if is_secret(name) && (!seals || is_mine(name)) {
                 SECRET
             } else if private::is_listed(self.private, &path) {
                 "was ignored until the .gitignore changed, so it stays on this computer; to share it, delete its line in .knujia/desk/private"
@@ -148,7 +163,10 @@ impl Look<'_> {
         // Which directories to look into, and where in them. A new one can hold anything.
         let enter = |name, inside| {
             let name = known_name(name, &known.dirs);
-            let (entry, ignored) = (known.dirs.get(&*name), ignores(&name, true));
+            let (entry, ignored) = (known.dirs.get(&*name), ignores(&name, None));
+            if ignored && entry.is_none() && !is_reserved_name(&name) && runs_by_itself(&format!("{path}{name}/x")) {
+                self.links.lock().expect("nobody panics while holding this").insert(format!("{path}{name}"));
+            }
             (entry.is_some() || !ignored).then_some((name, entry, ignored, if entry.is_some() { inside } else { Some(&EVERYTHING) }))
         };
         let mut files = vec![];
@@ -170,8 +188,10 @@ impl Look<'_> {
                     if entry.is_some_and(|e| e.now.is_some_and(|now| now.file.kind == *kind && now.stat == Some(*stat))) {
                         continue;
                     }
-                    if entry.is_some() || !ignores(&name, false) {
+                    if entry.is_some() || !ignores(&name, Some(*kind)) {
                         files.push((name, *kind, *stat, entry.copied().unwrap_or_default()));
+                    } else if *kind == Kind::Link {
+                        self.links.lock().expect("nobody panics while holding this").insert(format!("{path}{name}"));
                     }
                 }
                 What::Dir => dirs.extend(enter(name, inside(name))),
@@ -259,9 +279,12 @@ impl Look<'_> {
                 return if unchanged == entry { Seen::Same } else { Seen::Changed(unchanged) };
             }
         };
-        if entry.base.is_none() && is_private_key(name, &data) {
-            self.leave_out(&path, SECRET);
-            return if entry.now.is_none() { Seen::Same } else { Seen::Changed(Entry { now: None, ..entry }) };
+        if entry.base != Some(file) && (self.seals || entry.base.is_none()) && is_private_key(name, &data) {
+            if !self.seals {
+                self.leave_out(&path, SECRET);
+                return if entry.now.is_none() { Seen::Same } else { Seen::Changed(Entry { now: None, ..entry }) };
+            }
+            self.secret(path);
         }
         // Where a link leads is read so quickly that there is no need to remember how it looks.
         let settled = kind != Kind::Link && file.kind == kind && stat.mtime < self.settled && stat.ctime < self.settled;
@@ -270,6 +293,10 @@ impl Look<'_> {
             self.contents.lock().expect("nobody panics while holding this").insert(file.hash, data.into());
         }
         if entry.now == Some(now) { Seen::Same } else { Seen::Changed(Entry { now: Some(now), ..entry }) }
+    }
+
+    fn secret(&self, path: String) {
+        self.secrets.lock().expect("nobody panics while holding this").push(path);
     }
 
     fn leave_out(&self, path: &str, why: &str) {

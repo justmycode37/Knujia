@@ -77,7 +77,7 @@ impl Project {
                 let counted = counts::count(view, &deltas, 0)?;
                 size.lines = Some((counted.added, counted.removed));
             }
-            let who = Faces::read(view)?.face(&s.agent, Mood::Waiting);
+            let who = Faces::read(view)?.author(&s.agent, &s.detail, Mood::Waiting);
             Ok(Handed { who, at: s.at, title: title.into(), say, why: s.why, ruled_out: s.ruled_out, state: s.state, change: s.change, size })
         })
     }

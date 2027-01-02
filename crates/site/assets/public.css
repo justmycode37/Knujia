@@ -1,0 +1,16 @@
+/* ---------- Before everybody sees it ---------- */
+.public { display: grid; gap: 3rem; width: 100%; max-width: 40rem; margin: 0 auto; } .public .lead b { font-weight: 500; color: var(--text); }
+.public :is(p, ul) { margin-top: .75rem; } .public a { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: .18em; }
+.public .seen { display: grid; gap: .5rem; padding-left: 1.25rem; list-style: disc; } .public .seen ::marker { color: var(--muted); }
+.odd { display: grid; gap: .75rem; } .odd :is(b, small) { display: block; overflow-wrap: anywhere; } .odd b { font-weight: 500; }
+.public .trouble { margin: 0; text-align: left; }
+.choice { margin: 0 0 1.5rem; padding: 0; border: 0; } .choice legend { padding: 0; margin-bottom: .75rem; font-size: 1.25rem; font-weight: 600; letter-spacing: -.02em; }
+.choice label { display: flex; align-items: center; gap: 1rem; padding: .875rem 1.125rem; border-radius: 18px; background: var(--surface); } .choice label + label { margin-top: .5rem; } .choice small { display: block; } .choice b { font-weight: 500; }
+.choice label:has(:checked) { box-shadow: 0 0 0 2px var(--blue); } .choice input { flex: none; width: 1.25rem; height: 1.25rem; accent-color: var(--blue); }
+.rules { overflow-wrap: anywhere; } .rules :is(b, small, code) { display: block; } .rules b { font-weight: 500; } .rules ul { margin-top: 1rem; }
+.rules li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 1rem; align-items: center; padding: .75rem 0; } .rules li:has(> .me) { grid-template-columns: 1.75rem minmax(0, 1fr) auto; } .rules .me { font-size: 1.75rem; } .rules li .trouble { margin-bottom: .25rem; font-size: .9375rem; }
+.rules .reply { margin-top: 0; } .rules ul + .reply { margin-top: 1rem; } .rules .quiet-link { color: var(--muted); font-size: .9375rem; } .rules .quiet-link:hover { color: var(--text); }
+.rules .many { justify-content: end; } .many .trouble { width: 100%; text-align: right; }
+.rules code { margin: .5rem 0; white-space: break-spaces; }
+/* Every letter stands where it is written: Hebrew or Arabic ones would turn a command around. */
+.rules li :is(b, small, code) { direction: ltr; unicode-bidi: bidi-override; } .rules small { color: var(--muted); }

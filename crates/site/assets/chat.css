@@ -1,10 +1,6 @@
-/* ---------- The chat: who, whose, when, and what they say ---------- */
-.talk, .say > div, .line { display: grid; grid-template-columns: minmax(0, 1fr); }
-.talk { gap: 1.75rem; width: 100%; max-width: 45rem; margin: 0 auto; }
-.say { display: grid; grid-template-columns: 2.25rem minmax(0, 1fr); gap: 0 1rem; } .say > div { gap: .5rem; }
-.who { display: flex; align-items: baseline; gap: .5rem; margin-bottom: -.375rem; } .who small:last-child { margin-left: auto; white-space: nowrap; }
-.line { position: relative; justify-items: start; gap: .25rem; } .line > * { max-width: 100%; }
-.words { width: auto; max-width: 100%; margin: 0; line-height: inherit; overflow-wrap: anywhere; } .words > * + * { margin-top: .5rem; } .words pre { padding: .75rem 1rem; border-radius: 14px; } .words img { max-height: 24rem; border-radius: 14px; } .written { white-space: pre-wrap; }
+/* ---------- The chat (who says what is in document.css) ---------- */
+/* An answer stands below what it answers, its face below those words. */
+.say[style] { margin: -.75rem 0 0 calc(var(--deep) * 3.25rem); }
 /* What is meant for whoever reads it */
 .mine > .words { margin: .125rem 0 .125rem -.875rem; padding: .5rem .875rem; border-radius: 18px; background: var(--blue-tint); }
 .at { display: inline-flex; align-items: center; gap: .25rem; padding: 0 .5rem 0 .25rem; border-radius: 99px; background: var(--soft); font-weight: 600; font-size: .9375em; line-height: 1.5; white-space: nowrap; vertical-align: -.08em; } .at :is(.mark, .me) { font-size: 1.125rem; }
@@ -13,14 +9,31 @@
 .reply { position: absolute; top: -.125rem; right: 0; padding: .125rem .75rem; border-radius: 99px; background: var(--raised); box-shadow: var(--edge), var(--drop); font-size: .875rem; font-weight: 500; opacity: 0; pointer-events: none; transition: opacity .15s; }
 /* With a finger: whoever touches a message has the focus on it. */
 .line { outline: 0; } .line:is(:hover, :focus, :focus-within) > .reply { opacity: 1; pointer-events: auto; }
-.older { width: fit-content; margin: 0 auto 2rem; padding: .375rem 1rem; border-radius: 99px; background: var(--surface); font-size: .9375rem; font-weight: 500; }
+/* What somebody points at, and what they show. It opens on top of the chat. */
+.words a.place { padding: 0 .4em; border-radius: .4em; background: var(--soft); color: inherit; font-weight: 500; text-decoration: none; } .words a.place:hover { background: var(--soft-hover); } .words code > a.place { padding: 0; background: none; }
+.place.shown img { display: block; max-width: 100%; max-height: 24rem; border-radius: 14px; } .others { display: flex; flex-wrap: wrap; gap: .375rem; }
+:is(.words, .shown, #place) img { outline: 1px solid var(--active); outline-offset: -1px; }
+#place { gap: 1.25rem; } #place .path h1 { overflow-wrap: anywhere; } #place .path p { color: var(--muted); } #place .document { margin-inline: 0; } #place .document > h1:first-child { font-size: 1.75rem; letter-spacing: -.025em; }
+#place :is(img, video, iframe) { display: block; max-width: 100%; border-radius: 14px; } #place iframe { width: 100%; height: 70vh; border: 0; }
+dialog, dialog:focus-visible { outline: 0; } dialog { width: min(60rem, 100vw - 2rem); max-height: 85dvh; padding: 2rem 2.5rem; overflow: auto; border: 0; border-radius: 28px; background: var(--raised); color: inherit; box-shadow: var(--edge), var(--drop); margin: auto; } dialog::backdrop { background: rgba(0, 0, 0, .4); } .back { display: inline-block; } dialog .back { display: none; } dialog #place { display: grid; grid-template-columns: minmax(0, 1fr); }
+.source > summary { width: fit-content; color: var(--muted); font-size: .9375rem; } .source > summary:hover { color: var(--text); } .source[open] { margin-bottom: 1.5rem; } .source[open] > summary { margin-bottom: 1rem; }
+.cross { position: sticky; z-index: 1; top: -.25rem; display: block; width: 2.25rem; height: 2.25rem; margin: -.25rem -.5rem -2rem auto; padding-bottom: .125rem; border-radius: 99px; background: var(--raised); color: var(--muted); font-size: 1.5rem; line-height: 1; } dialog .path { padding-right: 2.5rem; }
+@media (pointer: fine) { .cross:not(:focus-visible) { opacity: 0; pointer-events: none; } }
+.older { width: fit-content; margin: 0 auto; padding: .375rem 1rem; border-radius: 99px; background: var(--surface); font-size: .9375rem; font-weight: 500; }
+
+/* What the hub says to all: no face, and no answer */
+.told { text-align: center; font-size: .9375rem; color: var(--muted); }
 
 /* Agents among themselves */
 summary { list-style: none; cursor: pointer; } summary::-webkit-details-marker { display: none; }
-.between > summary { display: flex; align-items: center; gap: .625rem; color: var(--muted); font-size: .9375rem; border-radius: 99px; } .between > summary:hover { color: var(--text); } .between > summary small { flex: none; margin-left: auto; }
+.between > summary { display: flex; align-items: center; gap: 1rem; color: var(--muted); font-size: .9375rem; border-radius: 99px; } .between > summary:hover { color: var(--text); } .between > summary small { flex: none; margin-left: auto; }
 .cast { display: flex; flex: none; min-width: 2.25rem; justify-content: center; } .cast :is(.mark, .me) { font-size: 1.25rem; } .cast :nth-child(n + 2) { margin-left: -.25rem; }
 .begins { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .begins b { color: var(--text); }
 .between > .talk { margin: 1.25rem 0 .5rem; gap: 1.25rem; }
+.between > .older-fold { margin: .75rem 0 .25rem 3.25rem; font-size: .9375rem; color: var(--said); }
+/* The newest of it, a line each. Open, it is a message like the others. */
+.lately { display: grid; grid-template-columns: minmax(0, 1fr); gap: .625rem; } .between + .lately { margin-top: .625rem; } .between:has(+ .lately) > summary { padding-left: 3.25rem; }
+.lately .line { margin: .25rem 0 .5rem 3.25rem; } .lately details:not([open]) > summary > small, .lately [open] > summary > .begins > span { display: none; }
 
 /* Below what it is about */
 .said { width: 100%; max-width: 50rem; margin: 0 auto; } .said > .talk { max-width: none; }
@@ -28,11 +41,19 @@ summary { list-style: none; cursor: pointer; } summary::-webkit-details-marker {
 /* The only field */
 .shell { position: sticky; z-index: 7; bottom: 1.25rem; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; width: calc(100% - 2.25rem); max-width: 45rem; margin: 0 auto 1.25rem; padding: .4375rem; border-radius: 28px; }
 .shell.still { position: relative; bottom: auto; width: calc(100% - 5rem); max-width: 50rem; margin-bottom: 4rem; background: var(--surface); }
-.shell textarea { width: 100%; max-height: 40vh; padding: .5rem .5rem .5rem 1rem; resize: none; outline: 0; field-sizing: content; } .shell ::placeholder { color: var(--muted); opacity: 1; } .shell:has(textarea:focus-visible) { box-shadow: 0 0 0 2px var(--blue); } .glass:has(textarea:focus-visible) { box-shadow: var(--edge), var(--drop), 0 0 0 2px var(--blue); }
+.write { display: grid; } .write > * { grid-area: 1 / 1; width: 100%; padding: .5rem .5rem .5rem 1rem; } .write textarea { max-height: 40vh; resize: none; outline: 0; field-sizing: content; }
+/* The same words once more, unseen, and on top of each tag's words how it looks in a message. It hides them, so nothing shines through. */
+.tags { contain: size; align-self: stretch; overflow: hidden; color: transparent; white-space: pre-wrap; overflow-wrap: break-word; pointer-events: none; user-select: none; } .tags > span { position: relative; }
+.tags .at { position: absolute; inset: 50% 0 auto -2px; translate: 0 -50%; background: linear-gradient(var(--soft) 0 0), var(--raised); color: var(--text); } .tags .next { left: 1px; /* beside the caret */ } .tags .chosen { background: linear-gradient(rgba(1, 155, 255, .35) 0 0), var(--raised); }
+.shell ::placeholder { color: var(--muted); opacity: 1; } .shell:has(textarea:focus) { outline: 1px solid var(--here); outline-offset: -1px; }
 .shell .primary { width: 2.5rem; padding: 0; visibility: hidden; } .shell:has(textarea:valid) .primary { visibility: visible; } .shell svg:not(.mark svg, .me svg) { width: 1.25rem; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 .to { grid-column: 1 / -1; display: flex; justify-content: space-between; padding: .25rem 1rem; color: var(--muted); font-size: .9375rem; } .to button { font-weight: 500; } .shell .trouble { grid-column: 1 / -1; margin: .25rem 1rem; text-align: left; }
 .pick { position: absolute; left: .5rem; bottom: calc(100% + .5rem); width: 18rem; max-width: calc(100% - 1rem); padding: .375rem; border-radius: 22px; background: var(--raised); box-shadow: var(--edge), var(--drop); }
 .pick li { display: flex; align-items: center; gap: .625rem; padding: .375rem .625rem; border-radius: 16px; cursor: pointer; } .pick li:hover, .pick [aria-selected=true] { background: var(--soft-hover); } .pick :is(.mark, .me) { font-size: 1.5rem; } .pick small { margin-left: auto; }
-main:has(+ .shell) { padding-bottom: 2rem; min-height: 0; } main:has(+ .glass) { min-height: calc(100dvh - 9rem); } #talk { justify-content: flex-end; } #talk h2 { margin-top: 2rem; font-size: 1.75rem; } #talk .quiet .lead { margin-top: .5rem; }
+/* The field stands at the bottom, however little has been said, and beside a long chat its project's name stays. */
+body:has(> .glass) { display: flex; flex-direction: column; min-height: 100dvh; } main:has(+ .shell) { min-height: 0; padding-bottom: 2rem; } main:has(+ .glass) { flex: 1; width: 100%; }
+@media (min-width: 75rem) { body:has(> .glass) > .name { position: fixed; z-index: 10; } }
+/* The last words stand right above the field, and what is empty is above them. */
+#talk { flex: 1 0 auto; justify-content: flex-end; gap: 1.75rem; } #names { display: none; } #talk h2 { margin-top: 2rem; font-size: 1.75rem; } #talk .quiet .lead { margin-top: .5rem; }
 @media (scripting: none) { .shell, .reply { display: none; } }
-@media (max-width: 47.99rem) { .shell { bottom: .625rem; width: calc(100% - 1.25rem); margin-bottom: .625rem; } .shell.still { width: calc(100% - 2.25rem); } .say { grid-template-columns: 1.75rem minmax(0, 1fr); gap: 0 .75rem; } .say > :is(.mark, .me) { font-size: 1.75rem; } }
+@media (max-width: 47.99rem) { dialog { padding: 1.25rem; } .shell { bottom: calc(.625rem + var(--under, 0rem)); width: calc(100% - 1.25rem); margin-bottom: .625rem; } .shell.still { width: calc(100% - 2.25rem); } .say { grid-template-columns: 1.75rem minmax(0, 1fr); gap: 0 .75rem; } .say[style] { margin-left: calc(var(--deep) * 1rem); } .say > :is(.mark, .me) { font-size: 1.75rem; } .between > summary { gap: .75rem; } .cast { min-width: 1.75rem; } .between:has(+ .lately) > summary { padding-left: 2.5rem; } .lately .line { margin-left: 2.5rem; } }

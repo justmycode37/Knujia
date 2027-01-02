@@ -6,16 +6,18 @@ use knujia_core::ids::WorkspaceId;
 use knujia_core::merge::has_markers;
 use knujia_core::objects::{self, EMPTY_TREE, Edits, FileRef, Kind};
 use knujia_core::time::now;
-use knujia_core::wire::{Blobs, Desk, Move, Read};
+use knujia_core::wire::{Blobs, Desk, Move, On, Read};
 use knujia_core::{Error, Hash, Result};
-use knujia_checks::{Slots, Stop};
+use knujia_checks::{Hub as Asked, Origin, Runner, Slots};
+use knujia_core::computer::{Here, News, Work};
+use knujia_hub::computers::Asking;
 use knujia_hub::people::{add_person, put_in};
 use knujia_hub::{Answer, Caller, Hub, Project, Topic};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -68,7 +70,7 @@ impl World {
     pub fn once_it_passed(&self) {
         let check = &self.project.policy().checks[0];
         let before = knujia_core::Hash::of(b"before");
-        self.project.write(|tx| tx.run("INSERT INTO check_runs (tree, name, run, passed, output, ms, at) VALUES (?1, ?2, ?3, 1, '', 1, 0)", (before, &check.name, &check.run)).map(drop)).unwrap();
+        self.project.write(|tx| tx.run("INSERT INTO check_runs (tree, name, run, passed, output, ms, at, computer) VALUES (?1, ?2, ?3, 1, '', 1, 0, ?4)", (before, &check.name, &check.run, COMPUTER)).map(drop)).unwrap();
     }
 
     /// Every snapshot has to pass this command, with sh.
@@ -76,23 +78,40 @@ impl World {
         self.rules(json!({ "checks": [{ "name": "test", "run": run }] }));
     }
 
-    /// The hub brings work onto trunk, until this is dropped.
+    /// The hub brings work onto trunk, and a computer runs the checks, until this is dropped.
     pub fn line(&self) -> Line {
         self.line_with(4)
     }
 
     /// The same with so many checks at once.
     pub fn line_with(&self, checks: usize) -> Line {
+        self.line_on(self.computer(COMPUTER, "slots", checks))
+    }
+
+    /// The same if a test has computers of its own.
+    pub fn line_on(&self, computer: Computer) -> Line {
+        let over = Arc::new(AtomicBool::new(false));
+        let thread = std::thread::spawn({
+            let (project, over) = (self.project.clone(), over.clone());
+            move || project.run_line(&|| over.load(Ordering::Relaxed)).unwrap()
+        });
+        Line { over, slots: computer.slots.clone(), project: self.project.clone(), thread: Some(thread), _computer: computer }
+    }
+
+    /// The computer of a person that runs so many checks at once in a directory.
+    pub fn computer(&self, name: &str, dir: &str, checks: usize) -> Computer {
         let home = self.home.path();
-        let slots = Slots::new(&home.join("slots"), checks, home, &[]).unwrap();
+        let slots = Slots::new(&home.join(dir), checks, home, &[]).unwrap();
         // A test isn't about the disk of whoever runs it.
         slots.keep_free(0);
-        let (stop, project) = (Stop::default(), self.project.clone());
-        let thread = std::thread::spawn({
-            let (stop, slots) = (stop.clone(), slots.clone());
-            move || project.run_line(&slots, &stop).unwrap()
-        });
-        Line { stop, slots, project: self.project.clone(), thread: Some(thread) }
+        let over = Arc::new(AtomicBool::new(false));
+        let (person, number) = name.split_once(' ').unwrap();
+        let hub = Near { project: self.project.clone(), person: person.into(), over: over.clone() };
+        let runner = Runner::new(Box::new(hub), slots.clone(), number);
+        let this = runner.clone();
+        let thread = std::thread::spawn(move || this.run());
+        self.wait_for("the computer", || self.project.memory.computers.is_there(name));
+        Computer { over, slots, runner, project: self.project.clone(), thread: Some(thread) }
     }
 
     /// Waits until nothing is in line any more.
@@ -130,7 +149,9 @@ impl World {
             let tree = on.map_or(tx.head()?.tree, |who| who.tree);
             let check = &tx.project.policy().checks[0];
             results.iter().try_for_each(|(passed, number)| {
-                tx.run("INSERT INTO check_runs (tree, name, run, passed, number, output, ms, at) VALUES (?1, ?2, ?3, ?4, ?5, 'Broken', 1, 1)", (tree, &check.name, &check.run, passed, number)).map(drop)
+                let run = "INSERT INTO check_runs (tree, name, run, passed, number, output, ms, at, computer, work)
+                    VALUES (?1, ?2, ?3, ?4, ?5, 'Broken', 1, 1, ?6, (SELECT json_group_array(id) FROM submissions WHERE state = 'open' AND tree = ?1))";
+                tx.run(run, (tree, &check.name, &check.run, passed, number, COMPUTER)).map(drop)
             })
         }).unwrap();
     }
@@ -178,6 +199,13 @@ impl World {
         self.hub.people.write(|db| people.iter().try_for_each(|name| add_person(db, name).and_then(|()| put_in(db, place.id, name, None)))).unwrap();
     }
 
+    /// Another person is in the project from now on.
+    pub fn shared_with(&self, name: &str) {
+        let people = &self.hub.people;
+        let place = people.find("test", Some(&people.home("").unwrap())).unwrap();
+        people.write(|db| add_person(db, name).and_then(|()| put_in(db, place.id, name, None))).unwrap();
+    }
+
     pub fn person(&self, name: &str) -> Agent {
         Agent::new(&self.project, Caller { name: name.into(), person: true, ..Caller::default() })
     }
@@ -211,20 +239,84 @@ impl World {
     }
 }
 
+/// The computer that runs the checks, if a test isn't about more of them.
+pub const COMPUTER: &str = "owner 1";
+
 /// The thread that brings work onto trunk.
 pub struct Line {
-    stop: Stop,
+    over: Arc<AtomicBool>,
     pub slots: Slots,
     project: Arc<Project>,
     thread: Option<JoinHandle<()>>,
+    _computer: Computer,
 }
 
 impl Drop for Line {
     fn drop(&mut self) {
-        self.stop.stop();
-        self.project.bell.ring([Topic::Landing]);
+        self.over.store(true, Ordering::Relaxed);
+        self.project.memory.bell.ring([Topic::Landing]);
         let ended = self.thread.take().unwrap().join();
         assert!(ended.is_ok() || std::thread::panicking(), "the line broke down");
+    }
+}
+
+/// Runs checks, until it is dropped.
+pub struct Computer {
+    over: Arc<AtomicBool>,
+    pub slots: Slots,
+    runner: Runner,
+    project: Arc<Project>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for Computer {
+    fn drop(&mut self) {
+        self.runner.end();
+        self.over.store(true, Ordering::Relaxed);
+        self.project.memory.bell.ring([Topic::Checks]);
+        let ended = self.thread.take().unwrap().join();
+        assert!(ended.is_ok() || std::thread::panicking(), "the computer broke down");
+    }
+}
+
+/// A computer asks what to do.
+pub fn asks(project: &Arc<Project>, person: &str, here: Here) -> Result<Asking> {
+    let this = project.clone();
+    project.memory.asks_for_work(person, here, Box::new(move || Ok(this.clone())))
+}
+
+/// The hub, for a computer that needs no network to get there.
+struct Near {
+    project: Arc<Project>,
+    person: String,
+    over: Arc<AtomicBool>,
+}
+
+impl Origin for Near {
+    fn between(&self, from: Hash, to: Hash) -> Result<(Edits, Blobs)> {
+        self.project.read(|view| view.between(from, to))
+    }
+
+    fn contents(&self, wanted: &[Hash]) -> Result<Blobs> {
+        self.project.read(|view| view.contents(wanted))
+    }
+}
+
+impl Asked for Near {
+    fn here(&self, here: &Here) -> Result<Work> {
+        let clock = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
+        let asking = asks(&self.project, &self.person, here.clone())?;
+        loop {
+            let since = self.project.memory.bell.now();
+            if let Some(work) = asking.has_work(self.over.load(Ordering::Relaxed))? {
+                return Ok(work);
+            }
+            clock.block_on(self.project.memory.bell.wait(&[Topic::Checks], since, (Instant::now() + Duration::from_secs(60)).into()));
+        }
+    }
+
+    fn news(&self, news: &News) -> Result<()> {
+        self.project.hears(&self.person, news)
     }
 }
 
@@ -250,6 +342,9 @@ fn copy(project: &Project) -> tempfile::TempDir {
     let home = tempfile::tempdir().unwrap();
     let to = home.path().join("hub/projects/test.db");
     std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+    let from: String = project.read(|view| view.value("SELECT file FROM pragma_database_list WHERE name = 'main'", ())).unwrap().unwrap();
+    // It is as old as the hub.
+    _ = std::fs::copy(Path::new(&from).ancestors().nth(2).unwrap().join("seal"), home.path().join("hub/seal"));
     // Nobody else writes meanwhile, so this is exactly what the last transaction left.
     let copied = project.write(|tx| {
         let from: String = tx.value("SELECT file FROM pragma_database_list WHERE name = 'main'", ())?.unwrap();
@@ -285,14 +380,16 @@ pub struct Agent {
     pub workspace: Option<WorkspaceId>,
     pub stamp: u64,
     pub turn: u64,
+    /// The change in that snapshot. After starting over, all that it was at.
+    pub on: Vec<On>,
     /// What its client has seen in it last.
     seen: Option<BTreeMap<String, (Kind, Arc<[u8]>)>>,
     /// What its program has read since the last call.
     pub has_read: Vec<Read>,
+    /// Files that are here as the snapshot has them, but that it can't offer a hub that doesn't know that.
+    pub not_offered: BTreeSet<String>,
     /// Calls whose answers have arrived since the last one.
     got: Vec<String>,
-    /// Every line that was in a conflict here.
-    pub disputed: BTreeSet<String>,
 }
 
 static COUNT: AtomicU64 = AtomicU64::new(1);
@@ -303,7 +400,7 @@ fn count() -> u64 {
 
 impl Agent {
     pub fn new(project: &Arc<Project>, who: Caller) -> Agent {
-        Agent { project: project.clone(), who, files: BTreeMap::new(), base: BTreeMap::new(), tree: *EMPTY_TREE, workspace: None, stamp: count(), turn: 0, seen: None, has_read: vec![], got: vec![], disputed: BTreeSet::new() }
+        Agent { project: project.clone(), who, files: BTreeMap::new(), base: BTreeMap::new(), tree: *EMPTY_TREE, workspace: None, stamp: count(), turn: 0, on: vec![], seen: None, has_read: vec![], not_offered: BTreeSet::new(), got: vec![] }
     }
 
     /// An agent of a project that is served by somebody else.
@@ -328,8 +425,9 @@ impl Agent {
 
     /// Forgets which snapshot the directory holds, so that every file counts as an edit.
     pub fn start_over(&mut self) {
-        self.base.clear();
+        self.base.retain(|path, _| self.not_offered.contains(path));
         (self.tree, self.workspace, self.stamp, self.turn, self.seen) = (*EMPTY_TREE, None, count(), 0, None);
+        self.on.clear();
     }
 
     // --- Its files ---
@@ -388,12 +486,13 @@ impl Agent {
             }
         }
         edits.extend(self.base.keys().filter(|path| !now.contains_key(*path)).map(|path| (path.clone(), None)));
+        let not_offered = self.base.iter().filter(|(path, _)| self.tree == *EMPTY_TREE && !edits.contains_key(*path)).map(|(path, file)| (path.clone(), *file)).collect();
         // Only something new is later than the last time.
         if self.seen.as_ref() != Some(&self.files) {
             self.turn += 1;
             self.seen = Some(self.files.clone());
         }
-        (Desk { workspace: self.workspace, tree: self.tree, stamp: self.stamp, turn: self.turn, edits, read: std::mem::take(&mut self.has_read), stays: false }, blobs)
+        (Desk { workspace: self.workspace, tree: self.tree, stamp: self.stamp, turn: self.turn, edits, read: std::mem::take(&mut self.has_read), on: self.on.clone(), not_offered, ..Desk::default() }, blobs)
     }
 
     pub fn send(&mut self, id: &str, command: &str, args: Value) -> Result<Answer> {
@@ -419,17 +518,10 @@ impl Agent {
         for (path, file) in to.files {
             match file {
                 None => _ = self.files.remove(&path),
-                Some(file) => {
-                    let data = &blobs[&file.hash];
-                    if has_markers(data) {
-                        let text = String::from_utf8_lossy(data);
-                        let sides = text.split("<<<<<<< yours: ").skip(1).filter_map(|rest| rest.split(">>>>>>> theirs: ").next());
-                        self.disputed.extend(sides.flat_map(str::lines).map(String::from));
-                    }
-                    self.files.insert(path, (file.kind, data.clone()));
-                }
+                Some(file) => _ = self.files.insert(path, (file.kind, blobs[&file.hash].clone())),
             }
         }
+        self.on = to.on.map_or_else(|| std::mem::take(&mut self.on), |on| vec![on]);
         self.base = self.files.iter().map(|(path, (kind, data))| (path.clone(), FileRef { kind: *kind, hash: Hash::of(data) })).collect();
         for (path, file) in to.left_out {
             match file {

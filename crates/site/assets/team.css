@@ -1,4 +1,23 @@
-/* Somebody, what they and their agents have made, and below it who is here */
-.member { padding-bottom: .5rem; } section > .member { align-items: center; gap: 1rem; } .member h2 { margin: 0; } .member p { margin-left: auto; text-align: right; } .member .lines { margin-left: .75rem; } .member .lines:empty { display: none; }
-.rows > li > small { position: relative; margin: 0; line-height: 1.75; }
-@media (max-width: 47.99rem) { .member .lines { display: block; margin: 0; font-size: .9375rem; } }
+/* Everybody, each with what they and their agents have made, what they are on and what waits for them */
+.people { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 26rem), 1fr)); gap: 4rem; } .people > section { min-width: 0; }
+.people .two { grid-template-columns: minmax(0, 1fr); } .people h3 { margin: 1.25rem 0 .25rem; font-size: .9375rem; font-weight: 500; color: var(--muted); }
+section > .member { flex-wrap: wrap; align-items: center; gap: .25rem 1rem; } .member > .me { font-size: 3rem; } .member > div:not(.pushed) { flex: 1; min-width: 8rem; } .member h2 { margin: 0; } .member p { font-size: .9375rem; color: var(--muted); } .member .lines { margin-left: .5rem; }
+.member .pushed { font-size: .72rem; }
+:is(.member, .invite) .quiet-link { color: var(--muted); font-size: .9375rem; } :is(.member, .invite) .quiet-link:hover { color: var(--text); } .member form { display: contents; } .member .trouble { order: 1; width: 100%; margin: 0; text-align: left; }
+.rows a:hover b { text-decoration: underline; text-underline-offset: .15em; } .people .rest a:hover { color: var(--text); }
+
+/* The life of the project: the squares of Today, for everybody and for each person. The ground below what somebody points at says which one it is. */
+.weeks > div > div { transition: border-color .15s; } .weeks > div > div:has(.on) { border-color: var(--text); } .weeks i { background: var(--agent); } .weeks { --agent: var(--light); }
+/* Smaller, and without a line and days: those stand above, in the chart for everybody. */
+.people .pace { grid-template-columns: repeat(var(--columns), minmax(0, 1fr)); max-width: calc(var(--columns) * 1.25rem); margin-top: 1.25rem; padding-top: 0; } .people .pace > div > div { grid-template-columns: minmax(0, 1fr); padding-right: 2px; } .people .pace > div > div:not(:has(.on)) { border-color: transparent; } .people .pace span { display: none; }
+.people .told { min-height: 1.5rem; margin-top: .375rem; font-size: .9375rem; } .people .told a { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .people .told small { display: none; }
+
+/* One more: it opens right below its button */
+#invite { display: contents; } .invite { inset: 4.25rem 4.5rem auto auto; width: min(25rem, 100vw - 2rem); margin: 0; padding: 1.5rem 1.625rem; border: 0; border-radius: 28px; background: var(--raised); color: inherit; box-shadow: var(--edge), var(--drop); } .invite:popover-open { animation: focus-in .24s var(--ease); }
+.invite > :is(div, form) { display: grid; justify-items: start; gap: 1rem; } .invite .lead { font-size: .9375rem; text-wrap: pretty; } .invite .line { width: 100%; padding: 1rem 1.25rem; border-radius: 22px; background: var(--soft); font-size: .9375rem; overflow-wrap: anywhere; user-select: all; } .invite > .lead + .line { margin-top: 1rem; } .invite .trouble { margin: 1rem 0 0; text-align: left; font-size: .9375rem; }
+@media (max-width: 47.99rem) { .invite { right: 1rem; } }
+/* The name and the number stand beside the middle of the face, however much there is to say below. */
+@media (min-width: 48rem) { .rows > li > :is(p, a) { padding-top: .365rem; } }
+@media (max-width: 47.99rem) { .people { gap: 3.5rem; } .two > li > a > p { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } }
+@media (max-width: 47.99rem) { .member .pushed { order: 1; width: 100%; margin: .5rem 0 0; } .member .trouble { order: 2; } .member .lines { margin-left: 0; } }
+.numbers dd small { font-size: 1.125rem; font-weight: 400; letter-spacing: 0; } .numbers + .lead { margin-top: .75rem; font-size: .9375rem; }

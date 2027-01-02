@@ -14,8 +14,10 @@ workspace = true
 
 [dependencies]
 getrandom.workspace = true
+knujia-checks.workspace = true
 knujia-core.workspace = true
 knujia-folder.workspace = true
+knujia-git.workspace = true
 libc.workspace = true
 rustix.workspace = true
 rustls.workspace = true

@@ -1,9 +1,9 @@
 //! Days as squares: the more happened, the larger. The best one looks at you.
 //!
 //! A day is a number, counted from 1970, as the hub counts them.
-use crate::people::thread;
 use crate::page::{count, lines};
 use knujia_hub::view::pace::Pace;
+use knujia_hub::view::short;
 use maud::{Html, html};
 use std::ops::RangeInclusive;
 
@@ -77,6 +77,12 @@ pub fn row(had: &[(i64, i64)], today: i64) -> Html {
     }
 }
 
+/// Where a day of somebody is on their page, which shows the last twelve months unless it is asked for a year.
+pub fn of_somebody(name: &str, day: i64, today: i64) -> String {
+    let year = if day < monday(today) - 7 * (WEEKS - 1) { format!("year={}&", date(day).0) } else { String::new() };
+    format!("/{name}?{year}day={day}#day")
+}
+
 fn square(n: i64, most: i64, is_best: bool) -> Html {
     let size = if is_best { 100.0 } else { 34.0 + 58.0 * (n as f64 / most as f64).min(1.0).sqrt() };
     html! {
@@ -113,6 +119,17 @@ pub fn said(day: i64, today: i64) -> String {
     }
 }
 
+/// The same in the middle of a sentence.
+pub fn inside(day: i64, today: i64) -> String {
+    if today - day < 2 { said(day, today).to_lowercase() } else { said(day, today) }
+}
+
+/// "23 Dec", where there is little room.
+pub fn brief(day: i64) -> String {
+    let (_, month, day) = date(day);
+    format!("{day} {}", &MONTHS[month as usize - 1][..3])
+}
+
 /// The first of January.
 fn first_of(year: i64) -> i64 {
     let before = year - 1;
@@ -134,8 +151,10 @@ fn date(day: i64) -> (i64, i64, i64) {
 
 /// So many squares can stand above each other before one can't tell them apart.
 const HIGH: usize = 10;
+/// So many letters of a title.
+const LONG: usize = 90;
 
-/// What has landed lately: every square is a change, in the colour of whoever made it.
+/// What has landed lately: every square is a change.
 pub fn pace(base: &str, pace: &Pace) -> Html {
     let hours = pace.each < 86_400_000;
     let most = pace.columns.iter().map(Vec::len).max().unwrap_or(0);
@@ -145,7 +164,7 @@ pub fn pace(base: &str, pace: &Pace) -> Html {
     let each = most.div_ceil(HIGH * wide).max(1);
     let label = |n: usize| {
         let at = pace.begins + pace.each * n as i64;
-        if hours { format!("{}:00", at.div_euclid(3_600_000).rem_euclid(24)) } else { let (_, month, day) = date(at.div_euclid(86_400_000)); format!("{day} {}", &MONTHS[month as usize - 1][..3]) }
+        if hours { format!("{}:00", at.div_euclid(3_600_000).rem_euclid(24)) } else { brief(at.div_euclid(86_400_000)) }
     };
     if most == 0 {
         return html! {};
@@ -154,16 +173,22 @@ pub fn pace(base: &str, pace: &Pace) -> Html {
         dl class="numbers" { div { dt { @if hours { "Changes since yesterday" } @else { "Changes in " (pace.columns.len()) " days" } } dd { (count(pace.count())) } }
             @if pace.lines != (0, 0) { div { dt { "Lines" } dd { (lines(pace.lines.0, pace.lines.1)) } } }
         }
-        div class="pace" style={ (format!("--columns:{};--wide:{wide};--narrow:{}", pace.columns.len(), wide - 1)) } {
-            @for (n, column) in pace.columns.iter().enumerate() {
-                div {
-                    @for square in column.iter().step_by(each) {
-                        a href={ (base) "/change/" (square.id) } tabindex="-1" style={ "--agent:" (thread(&square.agent, square.n)) } aria-label={ (square.agent) ": " (square.title) } {}
+        // On a phone two hours are one column, or nobody would see the squares.
+        div class={ "pace" @if hours { " hours" } } style={ (format!("--columns:{};--wide:{wide};--narrow:{}", pace.columns.len(), wide - 1)) } {
+            @for (i, two) in pace.columns.chunks(2).enumerate() {
+                div { @for (n, column) in (2 * i..).zip(two) {
+                    // What somebody points at stays the same square when something lands.
+                    div data-key={ "at " (pace.begins + pace.each * n as i64) } {
+                        // days.js says more of each as soon as somebody points at it, and with keys all of them are one stop.
+                        @for some in column.chunks(each) {
+                            @let square = &some[0];
+                            a href={ (base) "/" (square.id) } tabindex="-1" aria-label={ (square.agent) ": " (short(&square.title, LONG)) } data-at=(square.at) data-lines={ (square.added) " " (square.removed) } data-more=[(some.len() > 1).then(|| some.len() - 1)] {}
+                        }
+                        @if n % (if hours { 4 } else { 7 }) == 0 && n + 3 < pace.columns.len() { span { (label(n)) } }
                     }
-                    @if n % (if hours { 4 } else { 7 }) == 0 && n + 3 < pace.columns.len() { span { (label(n)) } }
-                }
+                } }
             }
         }
-        p class="lead" { "Every square is " @if each == 1 { "one change" } @else { (count(each).to_lowercase()) " changes" } ", in the colour of whoever made it." }
+        div class="told" { p class="lead" { "Every square is " @if each == 1 { "one change" } @else { (count(each).to_lowercase()) " changes" } "." } }
     } }
 }

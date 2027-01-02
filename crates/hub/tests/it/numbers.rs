@@ -42,7 +42,7 @@ impl Agent {
             blobs.insert(hash, text.as_bytes().into());
         }
         self.stamp += 1000;
-        let desk = Desk { workspace: self.workspace, tree: self.tree, stamp: self.stamp, turn: 1, edits, read, stays: false };
+        let desk = Desk { workspace: self.workspace, tree: self.tree, stamp: self.stamp, turn: 1, edits, read, ..Desk::default() };
         let call = Call::read(command, args).unwrap();
         let (started, before) = (Instant::now(), worked());
         let answer = project.call(&self.who, "", &call, Some(&desk), &blobs).unwrap();

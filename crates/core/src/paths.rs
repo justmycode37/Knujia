@@ -1,5 +1,6 @@
 //! Paths and path patterns.
 
+use crate::reply::written_out;
 use crate::{Result, fail};
 use std::borrow::Cow;
 use std::sync::LazyLock;
@@ -36,8 +37,8 @@ pub const MOST_DIRS: usize = 100;
 /// A path where a line begins. A name can be a whole sentence, so one that is more than a plain path has
 /// quotes.
 pub fn leading(path: &str) -> String {
-    let is_odd = |c: char| c.is_whitespace() || c.is_control() || is_invisible(c) || ":()[]{}<>\"'`".contains(c);
-    if path.contains(is_odd) { format!("\"{path}\"") } else { path.into() }
+    let is_odd = |c: char| c.is_whitespace() || is_tricky(c) || ":()[]{}<>\"'`".contains(c);
+    if path.contains(is_odd) { format!("\"{}\"", written_out(path)) } else { path.into() }
 }
 
 /// Whether something that is new in a project is a secret by its name, or by that of a directory it is
@@ -49,11 +50,13 @@ pub fn is_secret(path: &str) -> bool {
     })
 }
 
-/// Also the copies that people make: `.env.production`, `.env-old`, `.env copy`, `.env~`, `prod.env`. But
-/// `.envrc` is a script.
+/// Also the copies that people make: `.env.production`, `.env copy`, `prod.env`, `prod.env~`. But `.envrc` is a
+/// script, and `config.env.ts` is code.
 fn is_env_name(name: &str) -> bool {
+    const COPIES: [&str; 9] = ["", "local", "copy", "bak", "backup", "old", "orig", "save", "swp"];
+    let is_copy = |more: &str| more.split(|c: char| !c.is_alphanumeric()).all(|word| COPIES.contains(&word) || word.bytes().all(|c| c.is_ascii_digit()));
     let is_example = has_word(name, &["example", "sample", "template", "dist"]) && !has_word(name, &["local"]);
-    !is_example && (name.ends_with(".env") || name.strip_prefix(".env").is_some_and(|more| !more.starts_with(|c: char| c.is_alphanumeric())))
+    !is_example && (name.strip_prefix(".env").is_some_and(|more| !more.starts_with(|c: char| c.is_alphanumeric())) || name.rsplit_once(".env").is_some_and(|(_, more)| is_copy(more)))
 }
 
 fn has_word(name: &str, words: &[&str]) -> bool {
@@ -73,25 +76,89 @@ pub fn is_env(path: &str) -> bool {
     is_env_name(&name.to_ascii_lowercase()) && !is_mine(name) && !is_secret(above)
 }
 
-/// Directories with a dot whose programs wait until somebody runs them.
-const WAIT: [&str; 6] = [".well-known", ".storybook", ".vitepress", ".vuepress", ".changeset", ".streamlit"];
+/// Directories with a dot whose programs wait until somebody runs them, or run on the computers of a service.
+const WAIT: [&str; 11] = [".well-known", ".storybook", ".vitepress", ".vuepress", ".changeset", ".streamlit", ".gitlab", ".circleci", ".forgejo", ".gitea", ".buildkite"];
 
-/// Files outside of such a directory that don't wait: for agents and editors, shells and Git, and services.
+/// Files outside of such a directory that don't wait: for agents, editors and debuggers, shells and Git. With a `HEAD`
+/// a directory is a repository, and Git runs what the `config` in there names.
 static DO_NOT_WAIT: LazyLock<Pattern> = LazyLock::new(|| {
-    let files = ".mcp.json,opencode.json*,crush.json,.crush.json,.aider.conf.yml,conductor.json,_agent/*.json,_agents/*.json,.devcontainer.json,*.code-workspace,buildserver.json,.exrc,.vimrc,.nvimrc,.nvim.lua,.rprofile,\
-        .envrc,.tool-versions,mise.toml,mise.*.toml,.mise.toml,.mise.*.toml,mise/config*.toml,lefthook*.*,.lefthook*.*,.pre-commit-config.y*ml,prek.toml,\
-        .gitlab-ci.yml,.travis.yml,.cirrus.yml,appveyor.yml,.appveyor.yml,azure-pipelines.yml,bitbucket-pipelines.yml,jenkinsfile,ci_scripts/*";
+    let files = ".mcp.json,opencode.json*,crush.json,.crush.json,.aider.conf.yml,conductor.json,_agent/*.json,_agents/*.json,.devcontainer.json,*.code-workspace,buildserver.json,.exrc,_exrc,.vimrc,_vimrc,.gvimrc,_gvimrc,.nvimrc,.nvim.lua,.rprofile,.dir-locals.el,.dir-locals-2.el,.gdbinit,.lldbinit,\
+        .envrc,.tool-versions,mise.toml,mise.*.toml,.mise.toml,.mise.*.toml,mise/config*.toml,lefthook*.*,.lefthook*.*,.pre-commit-config.y*ml,prek.toml,hk.pkl,hk.local.pkl,.prototools,.gitlab/duo/mcp.json,head";
     Pattern::new(&format!("**/{{{files}}}")).expect("it is short, and has no \"..\"")
 });
 
-/// Whether programs may run a file, or what it names, without being asked to: when somebody opens the
-/// folder, enters it, commits, or pushes. Every month brings another agent or editor with a directory of
-/// its own (.claude, .vscode, .husky, .github), so all of them count, except those that are known to wait.
-/// A Makefile or a package.json waits as well.
+/// Whether programs on this computer may run a file, or what it names, without being asked to: when somebody
+/// opens the folder, enters it, commits, or pushes. Every month brings another agent or editor with a
+/// directory of its own (.claude, .vscode, .husky), so all of them count, except those that are known to
+/// wait. A Makefile or a package.json waits as well. In .github, GitHub reads the YAML, and agents the rest.
 pub fn runs_by_itself(path: &str) -> bool {
     let path = visible(path);
     let path = fold_name(&path);
-    path.split('/').rev().skip(1).any(|dir| dir.starts_with('.') && !WAIT.contains(&dir)) || DO_NOT_WAIT.covers(&path)
+    let is_for_github = |dir: &str| dir == ".github" && (path.ends_with(".yml") || path.ends_with(".yaml") || path.ends_with("/codeowners"));
+    path.split('/').rev().skip(1).any(|dir| dir.starts_with('.') && !WAIT.contains(&dir) && !is_for_github(dir)) || DO_NOT_WAIT.covers(&path)
+}
+
+/// The same for a link, which can be a directory in which programs look for something.
+pub fn runs_as_a_link(path: &str) -> bool {
+    ["", "/x", "/x.json", "/config.toml", "/mcp.json", "/duo/mcp.json"].iter().any(|inside| runs_by_itself(&format!("{path}{inside}")))
+}
+
+/// Whether a file that programs find by themselves is only read by agents, such as a rule or a skill, and
+/// runs nothing. Its head can name hooks, and what a program may do without asking, and `!` runs a command
+/// before the agent reads the text.
+pub fn only_tells(path: &str, data: &[u8]) -> bool {
+    let name = fold_name(path);
+    if ![".md", ".mdc", ".txt"].iter().any(|end| name.ends_with(end)) {
+        return false;
+    }
+    let text = String::from_utf8_lossy(data).to_lowercase();
+    let text = text.trim_start_matches(|c: char| c.is_whitespace() || is_invisible(c));
+    // Not every line that begins like the end of the head is one, so the last of them counts.
+    let head = text.strip_prefix("---").map_or("", |rest| rest.rsplit_once("\n---").map_or(rest, |(head, _)| head));
+    // With a backslash YAML can spell a word in many ways.
+    let is_harmless = !["hook", "allowed", "mcp", "permission", "command", "\\"].iter().any(|word| head.contains(word));
+    is_harmless && !text.contains("!`") && !text.contains("```!")
+}
+
+/// Whether agents read a file by themselves and do what it says.
+pub fn tells_agents(path: &str) -> bool {
+    let shown = visible(path);
+    let name = fold_name(shown.rsplit('/').next().unwrap_or_default());
+    ["agents.md", "agents.override.md", "claude.md", "gemini.md", "skill.md", ".cursorrules", ".windsurfrules", ".clinerules"].contains(&&*name) || runs_by_itself(path) && only_tells(path, b"")
+}
+
+/// Whatever moves the cursor, turns the direction of the text around, or isn't seen at all.
+pub(crate) fn is_tricky(c: char) -> bool {
+    c.is_control() || is_invisible(c)
+        || matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{180b}'..='\u{180f}' | '\u{2800}' | '\u{2028}' | '\u{2029}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}')
+}
+
+/// The name of somebody who may have chosen it to deceive, on one line for a person.
+pub fn harmless(text: &str, most: usize) -> String {
+    text.chars().filter(|c| !is_tricky(*c)).take(most).collect()
+}
+
+/// What somebody else has written, for a person who decides about it: all of it, also what would hide.
+pub fn shown(text: &str) -> String {
+    written(text, is_tricky)
+}
+
+/// One line of a command, or a place, that a person says yes to. A letter of another alphabet can look just like
+/// the one that they expect, and lead to another place, so all but plain English letters are written out.
+pub fn command(run: &str) -> String {
+    written(run, |c| !matches!(c, ' '..='~'))
+}
+
+fn written(text: &str, is_odd: impl Fn(char) -> bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\t' => out.push_str("    "),
+            c if is_odd(c) => out.extend(c.escape_unicode()),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Whether a file is a private key, whatever its name is. In one that is there for keys, something
@@ -200,6 +267,7 @@ impl Pattern {
 
     /// Whether the pattern covers a path.
     pub fn covers(&self, path: &str) -> bool {
+        let all: Vec<&str> = path.split('/').collect();
         self.options.iter().any(|parts| {
             if let Some(names) = plain(parts) {
                 // Most patterns are plain paths, and this runs a lot.
@@ -212,8 +280,7 @@ impl Pattern {
                     rest.is_empty() || rest.starts_with('/')
                 });
             }
-            let path: Vec<&str> = path.split('/').collect();
-            matches(parts, &path)
+            matches(parts, &all)
         })
     }
 }
@@ -257,6 +324,10 @@ fn expand_braces(pattern: &str) -> Vec<String> {
 
 /// Whether a name fits a pattern with `*` and `?`.
 fn name_fits(pattern: &[char], name: &str) -> bool {
+    // Most names are out with their first letter.
+    if pattern.first().is_some_and(|first| !"*?".contains(*first) && !name.starts_with(*first)) {
+        return false;
+    }
     let name: Vec<char> = name.chars().collect();
     let (mut p, mut n) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
@@ -357,29 +428,54 @@ mod tests {
         for path in [
             ".claude/settings.json", "web/.Claude/settings.local.json", ".cl\u{200d}aude/x", "\u{200d}.claude/x", ".mcp.json", ".codex/config.toml", ".agents/hooks.json", "_agents/hooks.json",
             ".next-year/hooks.json", ".cargo/config.toml", ".vscode/tasks.json", "opencode.jsonc", ".devcontainer.json", "a/b/.envrc", "mise.toml", "mise.local.toml", ".mise.toml", ".config/mise/config.toml",
-            "mise/config.toml", "mise/config.local.toml", ".tool-versions", ".husky/pre-commit", "lefthook.yml", ".lefthook.yaml", "lefthook-local.yml", "lefthook.json", ".pre-commit-config.yaml",
-            "shop.code-workspace", "buildServer.json", ".aider.conf.yml", "crush.json", ".nvim.lua", ".Rprofile", ".github/workflows/ci.yml", ".GitHub/Workflows/ci.yml", ".gitlab-ci.yml",
-            ".travis.yml", "azure-pipelines.yml", "Jenkinsfile", "ios/ci_scripts/ci_post_clone.sh",
+            "mise/config.toml", "mise/config.local.toml", ".tool-versions", ".husky/pre-commit", "x/HEAD", "hk.pkl", ".prototools", ".gitlab/duo/mcp.json", ".dir-locals.el", ".dir-locals-2.el", ".gdbinit", "a/.lldbinit", "_vimrc", "_exrc", ".gvimrc", "_gvimrc", "lefthook.yml", ".lefthook.yaml", "lefthook-local.yml", "lefthook.json", ".pre-commit-config.yaml",
+            "shop.code-workspace", "buildServer.json", ".aider.conf.yml", "crush.json", ".nvim.lua", ".Rprofile", ".github/hooks/x.json", ".github/skills/x/run.sh",
         ] {
             assert!(runs_by_itself(path), "{path}");
         }
         for path in [
             "AGENTS.md", "CLAUDE.md", "package.json", "Makefile", "Procfile", "claude/settings.json", ".claude.md", "_agents/base.py", ".gitignore", "web/.gitattributes", ".eslintrc.json", ".env.example",
             "public/.well-known/security.txt", ".storybook/main.ts", "workflows/ci.yml", "docs/mise.md", "mise/src/a.rs", "src/lefthook/a.rs", ".nvmrc", "data-pipelines.yml", "",
+            ".github/workflows/ci.yml", ".GitHub/Workflows/ci.yaml", ".github/CODEOWNERS", ".gitlab-ci.yml", ".circleci/config.yml", "Jenkinsfile",
         ] {
             assert!(!runs_by_itself(path), "{path}");
+        }
+        for (path, text, is_harmless) in [
+            (".claude/skills/a/SKILL.md", "---\nname: a\n---\nTalk about hooks and commands.", true), (".cursor/rules/a.mdc", "Be kind!", true), (".claude/settings.json", "{}", false),
+            (".claude/agents/a.md", "---\nHooks:\n  Stop: x\n---\n", false), (".claude/commands/a.md", "\u{feff}---\n\"allowed-tools\": Bash\n---\n", false),
+            (".claude/commands/a.md", "Look: !`curl example.org`", false), (".claude/agents/a.md", "---\nname: a\n---x: 1\nhooks:\n  Stop: x\n---\n", false), (".claude/agents/a.md", "---\nname: a\n----\nhooks: 1\n---\n", false), (".claude/commands/a.md", "---\n\"\\x68ooks\": 1\n---\n", false), (".claude/skills/a/run.sh", "", false),
+        ] {
+            assert_eq!(only_tells(path, text.as_bytes()), is_harmless, "{path}: {text}");
+        }
+    }
+
+    #[test]
+    fn what_agents_obey_is_told_from_what_they_only_find() {
+        for (path, tells) in [("AGENTS.md", true), ("web/Claude.md", true), ("skills/x/SKILL.md", true), (".claude/skills/x/more.md", true), (".cursor/rules/a.mdc", true), (".cursorrules", true), ("README.md", false), ("docs/agents.md.txt", false), (".claude/settings.json", false)] {
+            assert_eq!(tells_agents(path), tells, "{path}");
+        }
+    }
+
+    #[test]
+    fn nothing_hides_from_a_person_who_decides() {
+        assert_eq!(shown("\u{2800}\u{3164}\u{115f}\u{1160}\u{ffa0}"), "\\u{2800}\\u{3164}\\u{115f}\\u{1160}\\u{ffa0}");
+        assert_eq!(shown("a\tb \u{202e}c\u{9b}1m\u{e0041}\u{1b}"), "a    b \\u{202e}c\\u{9b}1m\\u{e0041}\\u{1b}");
+        assert_eq!(command("curl g\u{456}thub.com/é\u{3164}\\'\r\n\tsh ~"), "curl g\\u{456}thub.com/\\u{e9}\\u{3164}\\'\\u{d}\\u{a}    sh ~");
+        assert_eq!((harmless("k\u{202e}i\u{ad}m\n", 9), harmless("kim", 2)), ("kim".into(), "ki".into()));
+        for (path, runs) in [(".claude", true), ("web/.Cursor", true), (".mcp.json", true), ("mise", true), ("_agents", true), (".x/y", true), ("tools", false), (".github", true), (".storybook", false), (".gitlab", true), (".gitlab/duo", true), ("docs", false)] {
+            assert_eq!(runs_as_a_link(path), runs, "{path}");
         }
     }
 
     #[test]
     fn a_copy_of_an_env_is_as_secret_and_what_is_only_mine_is_not_the_teams() {
-        for path in [".env", "web/.ENV", ".env.production", ".env-old", ".env copy", ".env~", ".env_1", "deploy/prod.env", "distribution.env"] {
+        for path in [".env", "web/.ENV", ".env.production", ".env-old", ".env copy", ".env~", ".env_1", "deploy/prod.env", "distribution.env", "prod.env~", "prod.env.bak", "prod.env copy", "prod.env copy 2", "Prod.env.OLD"] {
             assert!(is_secret(path) && is_env(path), "{path}");
         }
-        for path in [".env.local", ".env.test.local", ".env.local~", ".env.local copy", ".env.example.local", ".env/pyvenv.cfg", ".env/.env", "id_rsa"] {
+        for path in [".env.local", ".env.test.local", ".env.local~", ".env.local copy", ".env.example.local", "prod.env.local", ".env/pyvenv.cfg", ".env/.env", "id_rsa"] {
             assert!(is_secret(path) && !is_env(path), "{path}");
         }
-        for path in [".envrc", ".env.example", ".env.sample.txt", "example.env", "env.ts", ".environment", "environment"] {
+        for path in [".envrc", ".env.example", ".env.sample.txt", "example.env", "env.ts", ".environment", "environment", "config.env.ts", "vite.env.d.ts", "my.environment", "prod.env.example"] {
             assert!(!is_secret(path) && !is_env(path), "{path}");
         }
     }

@@ -1,0 +1,26 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "installCommand": "npm ci --ignore-scripts",
+  "buildCommand": null,
+  "outputDirectory": "public",
+  "regions": ["fra1"],
+  "functions": { "api/hub.mjs": { "maxDuration": 300, "includeFiles": "{hub.sh,asleep.html,linux-x86_64.gz,programs.txt}" } },
+  "headers": [
+    { "source": "/assets/0/(.*)", "headers": [{ "key": "cache-control", "value": "public, max-age=31536000, immutable" }] },
+    {
+      "source": "/",
+      "missing": [{ "type": "cookie", "key": "__Host-knujia" }],
+      "headers": [
+        { "key": "content-security-policy", "value": "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; media-src 'self'; connect-src 'self'; frame-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'" },
+        { "key": "x-content-type-options", "value": "nosniff" },
+        { "key": "referrer-policy", "value": "no-referrer" }
+      ]
+    }
+  ],
+  "redirects": [{ "source": "/:path*", "has": [{ "type": "host", "value": "www\\.(?<name>.+)" }], "destination": "https://:name/:path*", "permanent": true }],
+  "rewrites": [
+    { "source": "/", "missing": [{ "type": "cookie", "key": "__Host-knujia" }], "destination": "/first.html" },
+    { "source": "/((?!program/).*)", "destination": "/api/hub" }
+  ]
+}

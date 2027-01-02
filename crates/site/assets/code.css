@@ -1,0 +1,26 @@
+/* A file as people read it. It is the only page with code on it, and as calm as the others: beside each part stands the change that made it. */
+:root { --word: light-dark(#7a4fb5, #b99cf0); --value: light-dark(#1f7a4d, #7fc79a); }
+.path h1 { font-size: 1.375rem; font-weight: 400; letter-spacing: -.015em; color: var(--muted); } .path b { color: var(--text); } .path a:hover { color: var(--said); }
+#code { gap: 2rem; }
+
+.code { display: grid; }
+.code section { display: grid; grid-template-columns: minmax(0, 1fr) 17rem; gap: 0 3rem; align-items: start; }
+.code pre { grid-area: 1 / 1; margin: 0 0 0 -2.5rem; overflow-x: auto; overflow-y: hidden; font: .8125rem/1.7 ui-monospace, "SF Mono", Menlo, Consolas, monospace; tab-size: 4; font-variant-ligatures: none; }
+.code code { display: block; width: max-content; min-width: 100%; padding-right: 3rem; font: inherit; }
+/* A line that goes on fades out, and can be pushed all the way in front of that. Sentences wrap. */
+.code:not(.prose) pre { mask-image: linear-gradient(to left, transparent, #000 3rem); } .prose code { width: auto; padding: 0; } .prose span { white-space: pre-wrap; overflow-wrap: anywhere; }
+.code span { display: block; padding-left: 2.5rem; scroll-margin: 40vh 0; outline: 0; } .code span:hover::before { content: attr(data-n); position: absolute; margin-left: -2.5rem; width: 2rem; text-align: right; color: var(--muted); }
+.code .chosen { background: var(--blue-tint); }
+.code i { font-style: normal; } .c { color: var(--muted); } .w { color: var(--word); } .v { color: var(--value); } .n { font-weight: 600; }
+
+/* It stays beside its part for as long as one reads it. */
+.code aside { grid-area: 1 / 2; position: sticky; top: 5rem; font-size: .9375rem; line-height: 1.45; } .code aside a { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: var(--room); overflow: hidden; border-radius: 8px; }
+.code aside b { display: block; font-weight: 500; } .code aside a:hover b { color: var(--said); } .code aside p { color: var(--muted); } .code aside small { display: block; line-height: 1.3125rem; font-size: .8125rem; }
+
+#code .files a { display: grid; grid-template-columns: minmax(0, 16rem) minmax(0, 1fr); gap: 0 2rem; align-items: baseline; padding: .5rem 0; border-radius: 8px; } #code .files a:hover b { color: var(--said); } #code .files b { font-weight: 500; }
+.picture { display: block; max-width: 100%; margin: 0 auto; border-radius: 12px; }
+
+@media (max-width: 63.99rem) {
+  .code { gap: 1.5rem; } .code section { grid-template-columns: minmax(0, 1fr); gap: .75rem; } .code :is(pre, aside) { grid-area: auto; position: static; } .code pre { margin: 0; } .code span { padding-left: 0; } .code span:hover::before { content: none; }
+  #code .files a { grid-template-columns: minmax(0, 1fr); }
+}
