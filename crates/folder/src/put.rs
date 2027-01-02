@@ -17,7 +17,7 @@ use knujia_core::{Hash, Result, err, fail};
 use rayon::prelude::*;
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::io::Errno;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
 
@@ -64,6 +64,8 @@ enum Cleared {
 
 const WAITING: &str = "moving";
 const NEW: &str = "new";
+/// Maximum unique hashes requested per content fetch, matching the write batch limit.
+pub(crate) const FETCH_WINDOW: usize = 4096;
 
 /// Opens `waiting` and `new`, and makes them if they aren't there.
 pub fn open(own: &Own) -> Result<(OwnedFd, OwnedFd)> {
@@ -167,15 +169,75 @@ impl Mover<'_> {
         self.made = steps.iter().map(|step| cloned.get(&step.path).copied()).collect();
         let files: Vec<New> = steps.iter().enumerate().filter(|(i, _)| self.made[*i].is_none()).filter_map(|(i, step)| Some((i, step.path.as_str(), step.after?))).collect();
         let wanted: Vec<Hash> = files.iter().map(|(.., file)| file.hash).collect();
+        let mut remaining: HashMap<Hash, usize> = HashMap::with_capacity(wanted.len().min(FETCH_WINDOW));
+        for &hash in &wanted {
+            *remaining.entry(hash).or_insert(0) += 1;
+        }
         let (mut have, mut next) = (Blobs::new(), 0);
+        // Bounded lookahead of unique uncached hashes in first-appearance order so misses never
+        // re-scan the whole tail or re-request blobs already held in `have`.
+        let mut missing_buf: Vec<Hash> = Vec::new();
+        let mut in_missing: HashSet<Hash> = HashSet::new();
+        let (mut missing_head, mut dead_in_buf, mut scan_pos) = (0usize, 0usize, 0usize);
         while next < files.len() {
             let (mut batch, mut size) = (vec![], 0);
-            while next < files.len() && size < 32 << 20 && batch.len() < 4096 {
+            while next < files.len() && size < 32 << 20 && batch.len() < FETCH_WINDOW {
                 let hash = wanted[next];
                 if !have.contains_key(&hash) {
-                    have = content(&wanted[next..])?;
+                    while missing_head < missing_buf.len() && !in_missing.contains(&missing_buf[missing_head]) {
+                        missing_head += 1;
+                        dead_in_buf -= 1;
+                    }
+                    if missing_head == missing_buf.len() {
+                        missing_buf.clear();
+                        missing_head = 0;
+                    } else if dead_in_buf > 0 {
+                        let mut write = 0;
+                        for read in missing_head..missing_buf.len() {
+                            let h = missing_buf[read];
+                            if in_missing.contains(&h) {
+                                missing_buf[write] = h;
+                                write += 1;
+                            }
+                        }
+                        missing_buf.truncate(write);
+                        missing_head = 0;
+                        dead_in_buf = 0;
+                    } else if missing_head > 0 && missing_buf.len() - missing_head < FETCH_WINDOW / 2 && scan_pos < wanted.len() {
+                        missing_buf.drain(..missing_head);
+                        missing_head = 0;
+                    }
+                    scan_pos = scan_pos.max(next);
+                    while missing_buf.len() - missing_head < FETCH_WINDOW && scan_pos < wanted.len() {
+                        let h = wanted[scan_pos];
+                        scan_pos += 1;
+                        if !have.contains_key(&h) && in_missing.insert(h) {
+                            missing_buf.push(h);
+                        }
+                    }
+                    let fetched = content(&missing_buf[missing_head..])?;
+                    if !fetched.contains_key(&hash) {
+                        return Err(missing("File content", hash));
+                    }
+                    for (h, data) in fetched {
+                        if remaining.contains_key(&h) {
+                            have.entry(h).or_insert(data);
+                            if in_missing.remove(&h) {
+                                dead_in_buf += 1;
+                            }
+                        }
+                    }
                 }
-                let data = have.get(&hash).ok_or_else(|| missing("File content", hash))?.clone();
+                let data = match remaining.get_mut(&hash) {
+                    Some(count) if *count > 1 => {
+                        *count -= 1;
+                        have.get(&hash).ok_or_else(|| missing("File content", hash))?.clone()
+                    }
+                    _ => {
+                        remaining.remove(&hash);
+                        have.remove(&hash).ok_or_else(|| missing("File content", hash))?
+                    }
+                };
                 size += data.len();
                 batch.push((files[next], data));
                 next += 1;
@@ -362,39 +424,56 @@ impl Mover<'_> {
         if self.is_whole(&to.path) {
             return Ok(true);
         }
+        // Fast path: when every ancestor directory already exists, avoid walking prefixes from root
+        // so `way` and `new` keep their cached directory descriptors open.
+        if way.to(&to.path)?.is_some() {
+            return Ok(self.place_at(way, new, &to.path, to)?.unwrap_or(true));
+        }
         let ends = to.path.match_indices('/').map(|(end, _)| end).chain([to.path.len()]);
         for part in ends.map(|end| &to.path[..end]) {
-            let is_dir = part.len() < to.path.len();
-            for attempt in 0.. {
-                let (Some((dir, name)), Some((waiting, _))) = (way.to(part)?, new.to(part)?) else { return Ok(false) };
-                if is_dir && disk::stat(dir, name)?.is_some_and(|(what, _)| what == What::Dir) {
-                    break;
-                }
-                crate::step()?;
-                match disk::move_to(waiting, name, dir, name) {
-                    Err(Errno::NOENT) => return Ok(false),
-                    Err(Errno::EXIST | Errno::NOTEMPTY) if attempt < 3 => {}
-                    moved => {
-                        moved?;
-                        self.whole = is_dir.then(|| part.into()).or(self.whole.take());
-                        return Ok(true);
-                    }
-                }
-                // Written by somebody in the same moment, but it is what we wanted to write.
-                if !is_dir && disk::read(dir, name).is_ok_and(|found| found.map(|(file, _)| file) == to.after) {
-                    return Ok(true);
-                }
-                match self.clear(way, part, &to.path)? {
-                    Cleared::Yes => {}
-                    Cleared::Stays => {
-                        self.hides = true;
-                        return Ok(true);
-                    }
-                    Cleared::Edited => return Ok(false),
-                }
+            if let Some(done) = self.place_at(way, new, part, to)? {
+                return Ok(done);
             }
         }
         Ok(true)
+    }
+
+    /// Places one component (`part == to.path` for the leaf, shorter for an ancestor directory).
+    /// Returns `None` when `part` is already a directory and the caller should descend further.
+    fn place_at(&mut self, way: &mut Way, new: &mut Way, part: &str, to: &Step) -> Result<Option<bool>> {
+        let is_dir = part.len() < to.path.len();
+        let mut attempt = 0;
+        loop {
+            let (Some((dir, name)), Some((waiting, _))) = (way.to(part)?, new.to(part)?) else { return Ok(Some(false)) };
+            if is_dir && disk::stat(dir, name)?.is_some_and(|(what, _)| what == What::Dir) {
+                return Ok(None);
+            }
+            crate::step()?;
+            match disk::move_to(waiting, name, dir, name) {
+                Err(Errno::NOENT) => return Ok(Some(false)),
+                Err(Errno::EXIST | Errno::NOTEMPTY) if attempt < 3 => {}
+                moved => {
+                    moved?;
+                    if is_dir {
+                        self.whole = Some(part.into());
+                    }
+                    return Ok(Some(true));
+                }
+            }
+            // Written by somebody in the same moment, but it is what we wanted to write.
+            if !is_dir && disk::read(dir, name).is_ok_and(|found| found.map(|(file, _)| file) == to.after) {
+                return Ok(Some(true));
+            }
+            match self.clear(way, part, &to.path)? {
+                Cleared::Yes => {}
+                Cleared::Stays => {
+                    self.hides = true;
+                    return Ok(Some(true));
+                }
+                Cleared::Edited => return Ok(Some(false)),
+            }
+            attempt += 1;
+        }
     }
 
     /// Gets something out of the way of `new` that isn't in any snapshot. What is ignored is kept

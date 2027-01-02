@@ -221,13 +221,32 @@ pub trait Origin {
     fn contents(&self, wanted: &[Hash]) -> Result<Blobs>;
 }
 
+/// Maximum bytes read in a single local `Source` batch.
+const ORIGIN_BATCH_BYTES: usize = 32 << 20;
+
 impl<S: Source> Origin for S {
     fn between(&self, from: Hash, to: Hash) -> Result<(Edits, Blobs)> {
         Ok((objects::diff_trees(self, from, to)?.into_iter().map(|d| (d.path, d.after)).collect(), Blobs::new()))
     }
 
     fn contents(&self, wanted: &[Hash]) -> Result<Blobs> {
-        Ok([(wanted[0], self.blob(wanted[0])?)].into())
+        let Some(&first) = wanted.first() else { return Ok(Blobs::new()) };
+        let data = self.blob(first)?;
+        let mut size = data.len();
+        let mut blobs = Blobs::with_capacity(wanted.len().min(put::FETCH_WINDOW));
+        blobs.insert(first, data);
+        for &hash in wanted[1..].iter().take(put::FETCH_WINDOW - 1) {
+            if size >= ORIGIN_BATCH_BYTES {
+                break;
+            }
+            if blobs.contains_key(&hash) {
+                continue;
+            }
+            let Ok(data) = self.blob(hash) else { break };
+            size += data.len();
+            blobs.insert(hash, data);
+        }
+        Ok(blobs)
     }
 }
 
@@ -550,12 +569,14 @@ impl Locked<'_> {
                 to.files.entry(path).or_insert(Some(FileRef { kind: Kind::Sealed, hash }));
             }
         }
-        let wanted: Vec<Hash> = to.files.values().chain(to.left_out.values()).filter(|file| is_sealed(file)).flatten().map(|file| file.hash).filter(|hash| !self.contents.contains_key(hash)).collect();
-        for (i, hash) in wanted.iter().enumerate() {
-            if !have.contains_key(hash) {
-                have.extend(content(&wanted[i..])?);
+        let mut wanted = Vec::new();
+        let mut seen = HashSet::new();
+        for file in to.files.values().chain(to.left_out.values()).flatten() {
+            if file.kind == Kind::Sealed && !self.contents.contains_key(&file.hash) && seen.insert(file.hash) {
+                wanted.push(file.hash);
             }
         }
+        fetch_all(&wanted, &mut have, content)?;
         let (mut forget, mut way, is_lost) = (Dir::default(), disk::Way::new(self.root.as_fd()), self.tree() == *objects::EMPTY_TREE);
         let stays: BTreeSet<String> = to.left_out.keys().cloned().chain(untold.iter().map(|path| path.to_string())).collect();
         for (path, file) in to.files.iter_mut().chain(&mut to.left_out) {
@@ -743,14 +764,9 @@ impl Locked<'_> {
         }
         // Nobody has looked yet at what is there instead.
         left_out.iter().for_each(|step| self.index.dirty.add(&step.path, true));
-        let opened = self.opened.clone();
+        let opened = std::mem::take(&mut self.opened);
         self.go(Place::new(to.tree, to.workspace), steps, &left_out, &mut |wanted| {
-            if !have.contains_key(&wanted[0]) && !opened.contains_key(&wanted[0]) {
-                // Nobody hears of what was opened, not even by its hash.
-                have = content(&wanted.iter().copied().filter(|hash| !opened.contains_key(hash)).collect::<Vec<_>>())?;
-            }
-            have.extend(opened.clone());
-            Ok(std::mem::take(&mut have))
+            provide_content(wanted, &mut have, &opened, content)
         })
     }
 
@@ -789,12 +805,17 @@ impl Locked<'_> {
             };
             target.extend(new);
             // Whoever has no key gets what everybody can read.
+            let mut sealed_missing = Vec::new();
+            let mut seen_sealed = HashSet::new();
+            for file in target.values().flatten() {
+                if file.kind == Kind::Sealed && !have.contains_key(&file.hash) && seen_sealed.insert(file.hash) {
+                    sealed_missing.push(file.hash);
+                }
+            }
+            fetch_all(&sealed_missing, &mut have, &mut |wanted| origin.contents(wanted))?;
             let mut open = Blobs::new();
             for file in target.values_mut() {
                 let Some(sealed) = file.filter(|file| file.kind == Kind::Sealed) else { continue };
-                if !have.contains_key(&sealed.hash) {
-                    have.extend(origin.contents(&[sealed.hash])?);
-                }
                 let text = have.get(&sealed.hash).ok_or_else(|| objects::missing("File content", sealed.hash))?;
                 *file = in_the_open(text).map(|text| {
                     let hash = Hash::of(&text);
@@ -805,11 +826,7 @@ impl Locked<'_> {
             target.retain(|path, file| self.index.files().get(path).now.map(|now| now.file) != *file);
             let steps = target.into_iter().map(|(path, after)| Step { path, after }).collect();
             let done = self.go(Place::new(tree, None), steps, &[], &mut |next| {
-                if !have.contains_key(&next[0]) && !open.contains_key(&next[0]) {
-                    have = origin.contents(&next.iter().copied().filter(|hash| !open.contains_key(hash)).collect::<Vec<_>>())?;
-                }
-                have.extend(open.clone());
-                Ok(std::mem::take(&mut have))
+                provide_content(next, &mut have, &open, &mut |wanted| origin.contents(wanted))
             });
             match done {
                 Err(e) if e.is("missing_object") && is_known => is_known = false,
@@ -862,6 +879,63 @@ impl Locked<'_> {
 
 /// A text that says of nothing whether it was in the open.
 const UNKNOWN: &[u8] = b"sealed:";
+
+/// Fetches every hash in `wanted` not yet in `have`, batching up to `FETCH_WINDOW` hashes per call.
+fn fetch_all(wanted: &[Hash], have: &mut Blobs, fetch: &mut dyn FnMut(&[Hash]) -> Result<Blobs>) -> Result<()> {
+    let mut idx = 0;
+    while idx < wanted.len() {
+        if have.contains_key(&wanted[idx]) {
+            idx += 1;
+            continue;
+        }
+        let expected = wanted[idx];
+        let window = &wanted[idx..wanted.len().min(idx + put::FETCH_WINDOW)];
+        let fetched = if have.is_empty() {
+            fetch(window)?
+        } else {
+            let missing: Vec<Hash> = window.iter().copied().filter(|hash| !have.contains_key(hash)).collect();
+            fetch(&missing)?
+        };
+        if !fetched.contains_key(&expected) {
+            return Err(objects::missing("File content", expected));
+        }
+        have.extend(fetched);
+        idx += 1;
+    }
+    Ok(())
+}
+
+/// Serves `wanted` from pre-loaded `have` and decrypted `opened` blobs without cloning `opened`,
+/// discarding `have`, filtering unbounded tails, or passing any `opened` hash to `fetch`.
+fn provide_content(wanted: &[Hash], have: &mut Blobs, opened: &Blobs, fetch: &mut dyn FnMut(&[Hash]) -> Result<Blobs>) -> Result<Blobs> {
+    let Some(&first) = wanted.first() else { return Ok(Blobs::new()) };
+    if opened.contains_key(&first) {
+        let mut out = std::mem::take(have);
+        for &hash in wanted.iter().take(put::FETCH_WINDOW) {
+            if let Some(data) = opened.get(&hash) {
+                out.entry(hash).or_insert_with(|| data.clone());
+            } else if !out.contains_key(&hash) {
+                break;
+            }
+        }
+        return Ok(out);
+    }
+    if have.contains_key(&first) {
+        return Ok(std::mem::take(have));
+    }
+    if opened.is_empty() && have.is_empty() {
+        return fetch(&wanted[..wanted.len().min(put::FETCH_WINDOW)]);
+    }
+    // Nobody hears of what was opened, not even by its hash.
+    let mut seen = HashSet::new();
+    let missing: Vec<Hash> = wanted.iter().take(put::FETCH_WINDOW).copied().filter(|hash| !opened.contains_key(hash) && !have.contains_key(hash) && seen.insert(*hash)).collect();
+    let fetched = fetch(&missing)?;
+    if have.is_empty() {
+        return Ok(fetched);
+    }
+    have.extend(fetched);
+    Ok(std::mem::take(have))
+}
 
 const ANOTHER: &str = "stays as it is on this computer, and the project has another version of it; to share this one, delete its line in .knujia/desk/private";
 
@@ -1203,6 +1277,139 @@ mod pipeline_tests {
             assert_eq!(locked.put(&to, &[], &mut |w| store.contents(w)).unwrap(), Put::Changed);
         }
         assert_eq!(fs::read(dir.path().join("edited_blocker")).unwrap(), b"precious");
+    }
+
+    #[test]
+    fn origin_for_source_batches_blobs_and_stops_on_later_error() {
+        let mut store = MemoryStore::default();
+        let mut entries = Vec::new();
+        for i in 0..10 {
+            entries.push((format!("f{i}.txt"), Kind::File, format!("payload-{i}").into_bytes()));
+        }
+        let tree = build_snapshot(&mut store, &entries);
+        let hashes: Vec<Hash> = objects::diff_trees(&store, *objects::EMPTY_TREE, tree)
+            .unwrap()
+            .into_iter()
+            .filter_map(|d| Some(d.after?.hash))
+            .collect();
+
+        // Empty slice never panics.
+        assert!(store.contents(&[]).unwrap().is_empty());
+
+        // Normal batch returns all unique blobs in a single call.
+        let batch = store.contents(&hashes).unwrap();
+        assert_eq!(batch.len(), 10);
+
+        // Missing hash at index 3 stops early without erroring, returning indices 0..3.
+        let unknown = Hash::of(b"missing-mid-blob");
+        let mut with_gap = hashes[..3].to_vec();
+        with_gap.push(unknown);
+        with_gap.extend_from_slice(&hashes[3..]);
+        let partial = store.contents(&with_gap).unwrap();
+        assert_eq!(partial.len(), 3);
+        assert!(!partial.contains_key(&unknown));
+
+        // Missing hash at index 0 propagates missing_object immediately.
+        let err = store.contents(&[unknown, hashes[0]]).unwrap_err();
+        assert!(err.is("missing_object"), "{err:?}");
+    }
+
+    #[test]
+    fn fill_fetches_multiple_sealed_files_in_batches() {
+        let keys = Keys::new(&[[11; 32]]);
+        let mut store = MemoryStore::default();
+        let mut entries = Vec::new();
+        for i in 0..25 {
+            let sealed = keys.seal(true, format!("VITE_ID={i}\nSECRET=hunter_batch_{i:02}_xyz\n").as_bytes(), b"").unwrap();
+            entries.push((format!("s{i:02}.env"), Kind::Sealed, sealed));
+        }
+        for i in 0..20 {
+            entries.push((format!("r{i:02}.txt"), Kind::File, format!("plain-{i}").into_bytes()));
+        }
+        let tree = build_snapshot(&mut store, &entries);
+
+        // Full local origin: 1 batched call for all 25 sealed files + 1 batched call for all 20 regular files.
+        let origin = CountingOrigin::new(&store);
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Folder::open(dir.path(), dir.path().join(".knujia")).unwrap();
+        folder.lock(Duration::ZERO).unwrap().fill(&origin, tree).unwrap();
+        assert_eq!(origin.calls.load(Ordering::Relaxed), 2);
+        assert_eq!(fs::read(dir.path().join("s00.env")).unwrap(), b"VITE_ID=0\n");
+        assert_eq!(fs::read(dir.path().join("s24.env")).unwrap(), b"VITE_ID=24\n");
+
+        // Partial-batch origin (cap 7 blobs per call): ceil(25/7) = 4 sealed calls + ceil(20/7) = 3 regular calls = 7.
+        struct PartialOrigin<'a> {
+            store: &'a MemoryStore,
+            cap: usize,
+            calls: AtomicUsize,
+        }
+        impl Origin for PartialOrigin<'_> {
+            fn between(&self, from: Hash, to: Hash) -> Result<(Edits, Blobs)> {
+                self.store.between(from, to)
+            }
+            fn contents(&self, wanted: &[Hash]) -> Result<Blobs> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                let mut out = Blobs::new();
+                for &h in wanted.iter().take(self.cap) {
+                    out.insert(h, self.store.blob(h)?);
+                }
+                Ok(out)
+            }
+        }
+        let partial = PartialOrigin { store: &store, cap: 7, calls: AtomicUsize::new(0) };
+        let dir2 = tempfile::tempdir().unwrap();
+        let folder2 = Folder::open(dir2.path(), dir2.path().join(".knujia")).unwrap();
+        folder2.lock(Duration::ZERO).unwrap().fill(&partial, tree).unwrap();
+        assert_eq!(partial.calls.load(Ordering::Relaxed), 7);
+        assert_eq!(fs::read(dir2.path().join("s12.env")).unwrap(), b"VITE_ID=12\n");
+        assert_eq!(fs::read(dir2.path().join("r19.txt")).unwrap(), b"plain-19");
+    }
+
+    #[test]
+    fn mover_write_preserves_preloaded_have_across_misses_and_keeps_duplicates() {
+        let mut store = MemoryStore::default();
+        let shared = b"reused-across-entire-checkout".to_vec();
+        let mut entries = Vec::new();
+        for i in 0..300 {
+            let data = if i == 0 || i == 150 || i == 299 { shared.clone() } else { format!("body-{i:04}").into_bytes() };
+            entries.push((format!("d{}/f{i:04}.txt", i % 5), Kind::File, data));
+        }
+        let tree = build_snapshot(&mut store, &entries);
+        let files: Edits = objects::diff_trees(&store, *objects::EMPTY_TREE, tree).unwrap().into_iter().map(|d| (d.path, d.after)).collect();
+        let ordered_hashes: Vec<Hash> = files.values().flatten().map(|f| f.hash).collect();
+        let missing_a = ordered_hashes[50];
+        let missing_b = ordered_hashes[220];
+
+        // First call hands over every blob except two scattered misses; subsequent misses must ask
+        // ONLY for those two hashes and never re-request any already-loaded blob.
+        let mut preloaded: Blobs = ordered_hashes
+            .iter()
+            .copied()
+            .filter(|&h| h != missing_a && h != missing_b)
+            .map(|h| (h, store.blob(h).unwrap()))
+            .collect();
+        let mut calls = 0usize;
+        let mut asked_after_preload = Vec::new();
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Folder::open(dir.path(), dir.path().join(".knujia")).unwrap();
+        let to = Move { workspace: Some(WorkspaceId(9)), tree, on: None, files, left_out: Edits::new() };
+        let res = folder.lock(Duration::ZERO).unwrap().put(&to, &[], &mut |wanted| {
+            calls += 1;
+            if calls == 1 {
+                return Ok(std::mem::take(&mut preloaded));
+            }
+            asked_after_preload.extend_from_slice(wanted);
+            Ok([(wanted[0], store.blob(wanted[0])?)].into())
+        }).unwrap();
+        assert_eq!(res, Put::Done { kept: None });
+        // Call 1 delivered preloaded blobs; call 2 asked for [missing_a, missing_b] and got missing_a;
+        // call 3 asked only for [missing_b].
+        assert_eq!(calls, 3);
+        assert_eq!(asked_after_preload, vec![missing_a, missing_b, missing_b]);
+        for (path, _, data) in &entries {
+            assert_eq!(fs::read(dir.path().join(path)).unwrap(), *data, "{path}");
+        }
     }
 
     #[test]
