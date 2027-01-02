@@ -463,4 +463,257 @@ mod tests {
             }
         }
     }
+
+    fn frame(head_json: &[u8], body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + head_json.len() + body.len());
+        out.extend_from_slice(&(head_json.len() as u32).to_be_bytes());
+        out.extend_from_slice(head_json);
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn pack_and_unpack_handle_edge_cases_and_serde_attributes() {
+        let d1: Arc<[u8]> = b"alpha".as_slice().into();
+        let d2: Arc<[u8]> = b"xyz".as_slice().into();
+        let h1 = Hash::of(&d1);
+        let h2 = Hash::of(&d2);
+
+        // Empty head `{}` with and without blobs.
+        let empty_plain = pack(&json!({}), &[]).unwrap();
+        assert_eq!(empty_plain, b"{}");
+        let (v, b) = unpack::<Value>(&empty_plain).unwrap();
+        assert_eq!(v, json!({}));
+        assert!(b.is_empty());
+
+        let empty_framed = pack(&json!({}), &[(h1, d1.clone()), (h2, d2.clone())]).unwrap();
+        let (v, b) = unpack::<Value>(&empty_framed).unwrap();
+        assert_eq!(v, json!({}));
+        assert_eq!(b.len(), 2);
+        assert_eq!(b[&h1], d1);
+        assert_eq!(b[&h2], d2);
+        let (req, b) = unpack::<Request>(&empty_framed).unwrap();
+        assert!(req.desk.is_none());
+        assert_eq!(b.len(), 2);
+        let (_, b) = unpack::<serde::de::IgnoredAny>(&empty_framed).unwrap();
+        assert_eq!(b.len(), 2);
+
+        // Non-object head rejected by pack.
+        assert!(pack(&json!([1, 2]), &[(h1, d1.clone())]).is_err());
+        assert!(pack(&json!(123), &[(h1, d1.clone())]).is_err());
+        assert!(pack(&json!([1, 2]), &[]).is_err());
+
+        // Non-object, empty, missing-blobs, bad-blobs, and trailing-garbage framed headers all fail with bad_input.
+        let bad_frames = [
+            frame(b"", b""),
+            frame(b"{}", b""),
+            frame(br#"{"a":1}"#, b""),
+            frame(b"[1,2]", b""),
+            frame(b"null", b""),
+            frame(b"123", b""),
+            frame(b"\"str\"", b""),
+            frame(b"true", b""),
+            frame(br#"{"blobs":null}"#, b""),
+            frame(br#"{"blobs":"nope"}"#, b""),
+            frame(br#"{"blobs":123}"#, b""),
+            frame(br#"{"blobs":[]} trailing"#, b""),
+            frame(format!(r#"{{"blobs":[["{}",3]]}}"#, h2.to_string().to_uppercase()).as_bytes(), &d2),
+        ];
+        for bad in &bad_frames {
+            assert!(unpack::<Request>(bad).unwrap_err().is("bad_input"), "Request should reject {bad:?}");
+            assert!(unpack::<Value>(bad).unwrap_err().is("bad_input"), "Value should reject {bad:?}");
+            assert!(unpack::<serde::de::IgnoredAny>(bad).unwrap_err().is("bad_input"), "IgnoredAny should reject {bad:?}");
+        }
+
+        // Duplicate `"blobs"` key: last one wins.
+        let dup_json = format!(r#"{{"args":{{"k":1}},"blobs":[["{h1}",5]],"blobs":[["{h2}",3]]}}"#);
+        let dup_msg = frame(dup_json.as_bytes(), &d2);
+        let (req, blobs) = unpack::<Request>(&dup_msg).unwrap();
+        assert_eq!(req.args, json!({ "k": 1 }));
+        assert_eq!(blobs.len(), 1);
+        assert_eq!(blobs[&h2], d2);
+        let (val, blobs) = unpack::<Value>(&dup_msg).unwrap();
+        assert_eq!(val, json!({ "args": { "k": 1 } }));
+        assert_eq!(blobs.len(), 1);
+        let (_, blobs) = unpack::<serde::de::IgnoredAny>(&dup_msg).unwrap();
+        assert_eq!(blobs.len(), 1);
+        assert_eq!(blobs[&h2], d2);
+
+        // Escaped `"blobs"` key (`"bl\u006fbs"`) is still stripped and parsed.
+        let esc_json = format!(r#"{{"args":{{"k":2}},"bl\u006fbs":[["{h2}",3]]}}"#);
+        let esc_msg = frame(esc_json.as_bytes(), &d2);
+        let (val, blobs) = unpack::<Value>(&esc_msg).unwrap();
+        assert_eq!(val, json!({ "args": { "k": 2 } }));
+        assert_eq!(blobs[&h2], d2);
+        let (_, blobs) = unpack::<serde::de::IgnoredAny>(&esc_msg).unwrap();
+        assert_eq!(blobs[&h2], d2);
+
+        // Nested `"blobs"` field inside `args` is preserved intact.
+        let nested_req = Request { args: json!({ "blobs": [1, 2, 3] }), ..Request::default() };
+        let nested_msg = pack(&nested_req, &[(h1, d1.clone())]).unwrap();
+        let (got, blobs) = unpack::<Request>(&nested_msg).unwrap();
+        assert_eq!(got.args, json!({ "blobs": [1, 2, 3] }));
+        assert_eq!(blobs[&h1], d1);
+
+        // IgnoredAny still detects corrupted blob payloads.
+        let mut damaged = nested_msg.clone();
+        *damaged.last_mut().unwrap() ^= 0xff;
+        assert!(unpack::<serde::de::IgnoredAny>(&damaged).unwrap_err().is("damaged"));
+
+        // Trailing bytes after blob body are accepted (matching blob_offsets).
+        let mut with_tail = empty_framed.clone();
+        with_tail.extend_from_slice(b"extra-tail");
+        let (_, blobs) = unpack::<Value>(&with_tail).unwrap();
+        assert_eq!(blobs.len(), 2);
+        let spans = blob_offsets(&mut &with_tail[..], with_tail.len() as u64).unwrap();
+        assert_eq!(spans.len(), 2);
+
+        // `#[serde(flatten)]`, `#[serde(tag = ...)]`, `#[serde(deny_unknown_fields)]`, `Option`, newtype, and externally-tagged enum.
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct Inner {
+            b: String,
+        }
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct Flattened {
+            a: i32,
+            #[serde(flatten)]
+            inner: Inner,
+        }
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        #[serde(tag = "kind")]
+        enum Tagged {
+            One { x: i32 },
+            Two { y: String },
+        }
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Strict {
+            a: i32,
+        }
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct Wrap(Strict);
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        enum External {
+            One { x: i32 },
+            Two(String),
+        }
+
+        let flat = Flattened { a: 7, inner: Inner { b: "hi".into() } };
+        let packed_flat = pack(&flat, &[(h2, d2.clone())]).unwrap();
+        let (got_flat, got_blobs) = unpack::<Flattened>(&packed_flat).unwrap();
+        assert_eq!(got_flat, flat);
+        assert_eq!(got_blobs[&h2], d2);
+
+        // `"blobs"` placed first in JSON object still works for flatten/tagged/strict/enum.
+        let blobs_first_flat = frame(format!(r#"{{"blobs":[["{h2}",3]],"a":7,"b":"hi"}}"#).as_bytes(), &d2);
+        assert_eq!(unpack::<Flattened>(&blobs_first_flat).unwrap().0, flat);
+
+        let tagged = Tagged::One { x: 99 };
+        let packed_tagged = pack(&tagged, &[(h2, d2.clone())]).unwrap();
+        let (got_tagged, got_blobs) = unpack::<Tagged>(&packed_tagged).unwrap();
+        assert_eq!(got_tagged, tagged);
+        assert_eq!(got_blobs[&h2], d2);
+        let blobs_first_tagged = frame(format!(r#"{{"blobs":[["{h2}",3]],"kind":"Two","y":"ok"}}"#).as_bytes(), &d2);
+        assert_eq!(unpack::<Tagged>(&blobs_first_tagged).unwrap().0, Tagged::Two { y: "ok".into() });
+
+        let strict = Strict { a: 5 };
+        let packed_strict = pack(&strict, &[(h2, d2.clone())]).unwrap();
+        assert_eq!(unpack::<Strict>(&packed_strict).unwrap().0, strict);
+        assert_eq!(unpack::<Option<Strict>>(&packed_strict).unwrap().0, Some(Strict { a: 5 }));
+        assert_eq!(unpack::<Wrap>(&packed_strict).unwrap().0, Wrap(Strict { a: 5 }));
+
+        let ext = External::One { x: 11 };
+        let packed_ext = pack(&ext, &[(h2, d2.clone())]).unwrap();
+        assert_eq!(unpack::<External>(&packed_ext).unwrap().0, ext);
+        let ext2 = External::Two("hello".into());
+        let packed_ext2 = pack(&ext2, &[(h2, d2.clone())]).unwrap();
+        assert_eq!(unpack::<External>(&packed_ext2).unwrap().0, ext2);
+        let blobs_first_ext = frame(format!(r#"{{"blobs":[["{h2}",3]],"Two":"hello"}}"#).as_bytes(), &d2);
+        assert_eq!(unpack::<External>(&blobs_first_ext).unwrap().0, ext2);
+
+        // `blob_offsets` parity with `unpack` on duplicate hash entries and large headers.
+        let dup_blobs = vec![(h1, d1.clone()), (h2, d2.clone()), (h1, d1.clone())];
+        let large_head = json!({ "pad": "p".repeat(6000) });
+        let packed_large = pack(&large_head, &dup_blobs).unwrap();
+        let spans = blob_offsets(&mut &packed_large[..], packed_large.len() as u64).unwrap();
+        let (_, expected) = unpack::<Value>(&packed_large).unwrap();
+        assert_eq!(spans.len(), 3);
+        let mut rebuilt = Blobs::new();
+        for (hash, offset, size) in spans {
+            let start = offset as usize;
+            rebuilt.insert(hash, packed_large[start..start + size].into());
+        }
+        assert_eq!(rebuilt, expected);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_wire_and_hash() {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+
+        fn median_of_5(mut f: impl FnMut()) -> Duration {
+            f(); // warmup
+            let mut times = [Duration::ZERO; 5];
+            for slot in &mut times {
+                let start = Instant::now();
+                f();
+                *slot = start.elapsed();
+            }
+            times.sort();
+            times[2]
+        }
+
+        const N_FILES: usize = 10_000;
+        let mut files = BTreeMap::new();
+        let mut blobs = Vec::with_capacity(N_FILES);
+        for i in 0..N_FILES {
+            let content = format!("// file {i}\npub fn f_{i}() -> usize {{ {i} }}\n");
+            let data: Arc<[u8]> = content.as_bytes().into();
+            let hash = Hash::of(&data);
+            files.insert(format!("crates/mod_{:02}/src/file_{i:04}.rs", i / 100), Some(FileRef { kind: Kind::File, hash }));
+            blobs.push((hash, data));
+        }
+        let mv = Move {
+            workspace: Some(WorkspaceId(7)),
+            tree: Hash::of(b"root-tree"),
+            on: Some((ChangeId(42), Hash::of(b"change-42"))),
+            files,
+            left_out: BTreeMap::new(),
+        };
+
+        let pack_dur = median_of_5(|| {
+            let out = pack(black_box(&mv), black_box(&blobs)).unwrap();
+            black_box(out);
+        });
+
+        let packed = pack(&mv, &blobs).unwrap();
+        let unpack_dur = median_of_5(|| {
+            let (got, got_blobs) = unpack::<Move>(black_box(&packed)).unwrap();
+            assert_eq!(got.files.len(), N_FILES);
+            assert_eq!(got_blobs.len(), N_FILES);
+            black_box((got, got_blobs));
+        });
+
+        const N_HASHES: usize = 100_000;
+        let hashes: Vec<Hash> = (0u32..N_HASHES as u32).map(|i| Hash::of(&i.to_le_bytes())).collect();
+        let hash_roundtrip_dur = median_of_5(|| {
+            let encoded = serde_json::to_vec(black_box(&hashes)).unwrap();
+            let decoded: Vec<Hash> = serde_json::from_slice(black_box(&encoded)).unwrap();
+            assert_eq!(decoded.len(), N_HASHES);
+            black_box(decoded);
+        });
+
+        let blob_256kb: Vec<u8> = (0usize..(256 << 10)).map(|i| (i.wrapping_mul(31) ^ (i >> 3)) as u8).collect();
+        let hex_dur = median_of_5(|| {
+            let encoded = crate::hash::hex(black_box(&blob_256kb));
+            assert_eq!(encoded.len(), 512 << 10);
+            black_box(encoded);
+        });
+
+        println!("pack_10k_files_header:     {:>8.3} ms ({} bytes)", pack_dur.as_secs_f64() * 1e3, packed.len());
+        println!("unpack_10k_files_header:   {:>8.3} ms", unpack_dur.as_secs_f64() * 1e3);
+        println!("hash_serde_roundtrip_100k: {:>8.3} ms", hash_roundtrip_dur.as_secs_f64() * 1e3);
+        println!("hex_256kb_blob:            {:>8.3} ms ({:.1} us)", hex_dur.as_secs_f64() * 1e3, hex_dur.as_secs_f64() * 1e6);
+    }
 }
