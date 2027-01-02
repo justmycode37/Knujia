@@ -1,15 +1,20 @@
 //! What concerns one person in a project, for the pages over all of theirs. Nothing here counts as a visit.
 
 use super::{Face, Faces, LOOKED_AT, Landed, Mood, Worker, change, first_line, short, taken_back, workers};
+use crate::mirror::ORIGIN;
 use crate::project::{Project, View};
 use crate::rows::{Change, Message, Submission, Workspace};
-use crate::{Hub, called, reviews, talk};
+use crate::{Hub, reviews, talk};
 use knujia_core::Result;
 use knujia_core::ids::*;
 use knujia_core::time::{Millis, now};
+use std::collections::HashMap;
 
 /// What nobody has gone on with for so long isn't missed by anybody.
 const WEEK: Millis = 7 * 24 * super::HOUR;
+
+/// `+id` keeps SQLite on the `changes_at` index instead of scanning all of `changes` in reverse PK order.
+const LATELY_SQL: &str = "SELECT id, at, agent, json_type(detail, '$.origin') IS NOT NULL, ifnull(added, 0), ifnull(removed, 0) FROM changes WHERE at >= ?1 AND kind <> 'start' ORDER BY +id DESC";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Why {
@@ -71,20 +76,37 @@ impl Project {
     pub fn mine(&self, me: &str, since: Millis, most: usize) -> Result<Mine> {
         self.read(|view| {
             let people = Faces::read(view)?;
+            // `Faces` already holds every non-person agent; one read of `person` rows covers the rest without N+1 lookups.
+            let persons: HashMap<String, (String, Millis)> = view
+                .rows::<(String, String, Millis)>("SELECT name, owner, seen FROM agents WHERE person", ())?
+                .into_iter()
+                .map(|(name, owner, seen)| (name, (owner, seen)))
+                .collect();
             let gone = taken_back(view)?;
-            let landed = view.all::<Change>("WHERE at >= ?1 AND kind <> 'start' ORDER BY id DESC", (since,))?;
-            let lately = landed.iter().filter(|c| !gone.contains(&c.id)).map(|c| {
-                let who = people.author(&c.agent, &c.detail, Mood::Landed);
-                Ok(Lately { at: c.at, person: called::maker(view, &c.agent, &c.detail)?.map(|a| if a.person { a.name } else { a.owner }).filter(|name| !name.is_empty()), who, lines: (c.added.unwrap_or(0), c.removed.unwrap_or(0)) })
-            });
-            let lately = lately.collect::<Result<_>>()?;
-            let newest = view.all::<Change>("WHERE kind <> 'start' ORDER BY id DESC LIMIT ?1", ((most + LOOKED_AT) as i64,))?;
+            let landed: Vec<(ChangeId, Millis, String, bool, i64, i64)> = view.rows(LATELY_SQL, (since,))?;
+            let lately = landed
+                .into_iter()
+                .filter(|(id, ..)| !gone.contains(id))
+                .map(|(_, at, agent, from_git, added, removed)| {
+                    let (n, person) = if from_git {
+                        (None, None)
+                    } else if let Some((n, a)) = people.all.get(&agent) {
+                        (Some(*n), (!a.owner.is_empty()).then(|| a.owner.clone()))
+                    } else {
+                        (None, (persons.contains_key(&agent) && !agent.is_empty()).then(|| agent.clone()))
+                    };
+                    Lately { at, person, who: Face { name: agent, n, mood: Mood::Landed }, lines: (added, removed) }
+                })
+                .collect();
+            let limit = i64::try_from(most.saturating_add(LOOKED_AT)).unwrap_or(i64::MAX);
+            let newest = view.all::<Change>("WHERE kind <> 'start' ORDER BY id DESC LIMIT ?1", (limit,))?;
             let mut waits: Vec<Wanted> = talk::waiting(view, me)?.iter().map(|m| word(&people, m)).collect();
-            waits.extend(lost(&people, me)?);
+            waits.extend(lost(&people, &persons, me)?);
             waits.extend(yes(&people, me)?);
             waits.sort_by_key(|wanted| wanted.at);
+            let seen = people.all.values().map(|(_, a)| a.seen).chain(persons.values().map(|(_, seen)| *seen)).max().unwrap_or(0);
             Ok(Mine {
-                seen: view.value("SELECT max(seen) FROM agents", ())?.flatten().unwrap_or(0),
+                seen,
                 at_work: workers(&people)?,
                 lately,
                 newest: newest.iter().filter(|c| !gone.contains(&c.id)).take(most).map(|c| change(&people, c)).collect(),
@@ -107,7 +129,7 @@ fn yes(people: &Faces, me: &str) -> Result<Vec<Wanted>> {
 }
 
 /// What didn't get onto trunk, belongs to somebody, and has nobody who goes on with it.
-fn lost(people: &Faces, me: &str) -> Result<Vec<Wanted>> {
+fn lost(people: &Faces, persons: &HashMap<String, (String, Millis)>, me: &str) -> Result<Vec<Wanted>> {
     let view = people.view;
     let all: Vec<Submission> = view.all(
         "WHERE state IN ('failed', 'collided', 'changes') AND updated > ?1
@@ -116,13 +138,23 @@ fn lost(people: &Faces, me: &str) -> Result<Vec<Wanted>> {
          ORDER BY id DESC",
         (now() - WEEK,),
     )?;
-    let at_work: Vec<Workspace> = if all.is_empty() { vec![] } else { view.all("JOIN agents ON agents.workspace = workspaces.id WHERE workspaces.state = 'active'", ())? };
+    if all.is_empty() {
+        return Ok(vec![]);
+    }
+    let at_work: Vec<Workspace> = view.all("JOIN agents ON agents.workspace = workspaces.id WHERE workspaces.state = 'active'", ())?;
     let owner = view.project.people()?.into_iter().next();
     let mut lost = vec![];
     for s in &all {
         let has_somebody = at_work.iter().any(|w| (w.id == s.workspace || w.task.is_some() && w.task == s.task) && view.project.is_here(&w.agent));
         // Whoever has the project looks after what nobody has made.
-        if !has_somebody && called::person_behind(view, &s.agent, &s.detail)?.or_else(|| owner.clone()).as_deref() == Some(me) {
+        let behind = if s.detail.contains_key(ORIGIN) {
+            None
+        } else if let Some((_, a)) = people.all.get(&s.agent) {
+            (!a.owner.is_empty()).then_some(a.owner.as_str())
+        } else {
+            persons.get(&s.agent).map(|(owner, _)| owner.as_str()).filter(|owner| !owner.is_empty())
+        };
+        if !has_somebody && behind.or(owner.as_deref()) == Some(me) {
             lost.push(handed_in(people, s, Why::Stuck));
         }
     }
@@ -195,6 +227,7 @@ fn word(people: &Faces, m: &Message) -> Wanted {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::called;
     use crate::project::Tx;
     use knujia_core::objects::EMPTY_TREE;
     use std::time::{Duration, Instant};
@@ -341,6 +374,56 @@ mod tests {
         // `newest` excludes taken-back (16, 15, 13, 12) and caps at `most = 5`.
         let newest_ids: Vec<ChangeId> = mine.newest.iter().map(|c| c.id).collect();
         assert_eq!(newest_ids, vec![ChangeId(14), ChangeId(11), ChangeId(10), ChangeId(9), ChangeId(8)]);
+    }
+
+    #[test]
+    fn mine_lately_uses_changes_at_index() {
+        assert_eq!(ORIGIN, "origin");
+        let (_dir, _hub, project) = setup();
+        let since: Millis = 1_000_000;
+        project
+            .write(|tx| {
+                for id in 2..=200 {
+                    add_change(tx, id, "land", "Basil", "{}", if id > 190 { since + id } else { id * 10 }, Some(1), Some(0));
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let check_plan = || {
+            let steps = plan(&project, LATELY_SQL, (since,));
+            assert!(steps.iter().any(|s| s.contains("USING INDEX changes_at")), "expected changes_at index, got: {steps:?}");
+            assert!(!steps.iter().any(|s| s == "SCAN changes"), "unexpected full table scan: {steps:?}");
+        };
+        check_plan();
+        // Plan stays on `changes_at` even after ANALYZE populates sqlite_stat1.
+        project.write(|tx| tx.run("ANALYZE", ()).map(drop)).unwrap();
+        check_plan();
+    }
+
+    #[test]
+    fn mine_seen_matches_sql_max_across_empty_agents_and_people() {
+        let (_dir, _hub, project) = setup();
+        // Empty agents table -> seen is 0.
+        assert_eq!(project.mine("pat", 0, 5).unwrap().seen, 0);
+
+        // Only a person (negative timestamp edge case).
+        project
+            .write(|tx| {
+                add_agent(tx, "pat", "pat", true, -50);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(project.mine("pat", 0, 5).unwrap().seen, -50);
+
+        // Non-person agent with newer `seen`.
+        project
+            .write(|tx| {
+                add_agent(tx, "Basil", "pat", false, 42_000);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(project.mine("pat", 0, 5).unwrap().seen, 42_000);
     }
 
     #[test]
