@@ -302,4 +302,255 @@ mod tests {
         later.set_aside(&name).unwrap();
         assert!(later.is_empty() && later.aside().len() == 1);
     }
+
+    #[test]
+    fn content_returns_direct_blob_and_falls_back_to_named_on_missing_corrupt_symlink_or_dir() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let later = Later::new(dir.path());
+        let empty = Hash::of(b"");
+        assert!(later.content(empty).unwrap_err().is("file_gone"));
+
+        // Direct `<hash>` hit returns exact bytes (including empty content).
+        let direct_bytes = b"direct-blob-payload";
+        let direct_hash = Hash::of(direct_bytes);
+        let hashes: HashSet<Hash> = [direct_hash, empty].into_iter().collect();
+        later.add(&id(1), &kept(), &hashes, |h| Ok(if h == direct_hash { direct_bytes.as_slice().into() } else { b"".as_slice().into() })).unwrap();
+        assert_eq!(&*later.content(direct_hash).unwrap(), direct_bytes);
+        assert_eq!(&*later.content(empty).unwrap(), b"");
+
+        let place = dir.path().join(PLACE);
+
+        // Missing `<hash>` falls back to `named-*-<hash>`.
+        let missing_bytes = b"only-in-named";
+        let missing_hash = Hash::of(missing_bytes);
+        later.add_file(&id(2), missing_hash, missing_bytes).unwrap();
+        assert_eq!(&*later.content(missing_hash).unwrap(), missing_bytes);
+
+        // Corrupted `<hash>` (hash mismatch) falls back to `named-*-<hash>`.
+        let corrupt_bytes = b"good-copy-in-named";
+        let corrupt_hash = Hash::of(corrupt_bytes);
+        fs::write(place.join(corrupt_hash.to_string()), b"corrupted-bytes").unwrap();
+        assert!(later.content(corrupt_hash).unwrap_err().is("file_gone"));
+        later.add_file(&id(3), corrupt_hash, corrupt_bytes).unwrap();
+        assert_eq!(&*later.content(corrupt_hash).unwrap(), corrupt_bytes);
+
+        // Symlinked `<hash>` never follows links and falls back to `named-*-<hash>`.
+        let link_bytes = b"symlink-target-payload";
+        let link_hash = Hash::of(link_bytes);
+        let target = dir.path().join("outside");
+        fs::write(&target, link_bytes).unwrap();
+        symlink(&target, place.join(link_hash.to_string())).unwrap();
+        assert!(later.content(link_hash).unwrap_err().is("file_gone"));
+        later.add_file(&id(4), link_hash, link_bytes).unwrap();
+        assert_eq!(&*later.content(link_hash).unwrap(), link_bytes);
+
+        // Directory `<hash>` falls back to `named-*-<hash>`.
+        let dir_bytes = b"dir-fallback-payload";
+        let dir_hash = Hash::of(dir_bytes);
+        fs::create_dir(place.join(dir_hash.to_string())).unwrap();
+        assert!(later.content(dir_hash).unwrap_err().is("file_gone"));
+        later.add_file(&id(5), dir_hash, dir_bytes).unwrap();
+        assert_eq!(&*later.content(dir_hash).unwrap(), dir_bytes);
+
+        // Unreadable `<hash>` without any fallback surfaces an I/O error rather than `file_gone`.
+        let locked_bytes = b"unreadable-direct-blob";
+        let locked_hash = Hash::of(locked_bytes);
+        let locked_path = place.join(locked_hash.to_string());
+        fs::write(&locked_path, locked_bytes).unwrap();
+        fs::set_permissions(&locked_path, fs::Permissions::from_mode(0o000)).unwrap();
+        let err = later.content(locked_hash).unwrap_err();
+        fs::set_permissions(&locked_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(!err.is("file_gone"), "expected I/O error, got {err:?}");
+    }
+
+    #[test]
+    fn drop_files_keeps_other_calls_and_queued_calls_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let later = Later::new(dir.path());
+        // Dropping before `later/` exists is a no-op.
+        later.drop_files(&id(1)).unwrap();
+
+        let a = Hash::of(b"att-a");
+        let b = Hash::of(b"att-b");
+        let c = Hash::of(b"att-c");
+        let plain = Hash::of(b"plain-blob");
+
+        later.add_file(&id(1), a, b"att-a").unwrap();
+        later.add_file(&id(1), b, b"att-b").unwrap();
+        later.add_file(&id(2), b, b"att-b").unwrap();
+        later.add_file(&id(2), c, b"att-c").unwrap();
+        later.add_file(&id(3), a, b"att-a").unwrap();
+        later.add(&id(2), &kept(), &HashSet::from([plain]), |_| Ok(b"plain-blob".as_slice().into())).unwrap();
+
+        // Call 4 has no attachments; dropping it leaves everything untouched.
+        later.drop_files(&id(4)).unwrap();
+        assert_eq!(later.all().unwrap().len(), 7);
+
+        // Call 1 is not queued: only its two `named-*` files are removed.
+        later.drop_files(&id(1)).unwrap();
+        let place = dir.path().join(PLACE);
+        assert!(!place.join(format!("{NAMED}{}-{a}", id(1))).exists());
+        assert!(!place.join(format!("{NAMED}{}-{b}", id(1))).exists());
+        assert!(place.join(format!("{NAMED}{}-{b}", id(2))).exists());
+        assert!(place.join(format!("{NAMED}{}-{c}", id(2))).exists());
+        assert!(place.join(format!("{NAMED}{}-{a}", id(3))).exists());
+        assert!(place.join(plain.to_string()).exists());
+
+        // Call 2 is still queued: its `named-*` files stay until the call is removed.
+        later.drop_files(&id(2)).unwrap();
+        assert!(place.join(format!("{NAMED}{}-{b}", id(2))).exists());
+        assert!(place.join(format!("{NAMED}{}-{c}", id(2))).exists());
+
+        let call2 = later.names().unwrap().remove(0);
+        later.remove(&call2);
+        later.drop_files(&id(2)).unwrap();
+        assert!(!place.join(format!("{NAMED}{}-{b}", id(2))).exists());
+        assert!(!place.join(format!("{NAMED}{}-{c}", id(2))).exists());
+        assert!(place.join(format!("{NAMED}{}-{a}", id(3))).exists());
+        assert!(place.join(plain.to_string()).exists());
+    }
+
+    #[test]
+    fn clear_keeps_aside_and_fresh_named_and_does_nothing_while_calls_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let later = Later::new(dir.path());
+        // Clearing before `later/` exists does nothing and does not create it.
+        later.clear();
+        assert!(!dir.path().join(PLACE).exists());
+
+        let plain = Hash::of(b"plain-content");
+        let fresh = Hash::of(b"fresh-named");
+        let future = Hash::of(b"future-named");
+        let expired = Hash::of(b"expired-named");
+
+        later.add(&id(1), &kept(), &HashSet::from([plain]), |_| Ok(b"plain-content".as_slice().into())).unwrap();
+        later.add(&id(9), &kept(), &HashSet::new(), |_| unreachable!()).unwrap();
+        let names = later.names().unwrap();
+        later.set_aside(&names[1]).unwrap();
+        let aside_name = format!("{ASIDE}{}", names[1]);
+
+        later.add_file(&id(2), fresh, b"fresh-named").unwrap();
+        later.add_file(&id(3), future, b"future-named").unwrap();
+        later.add_file(&id(4), expired, b"expired-named").unwrap();
+
+        let place = dir.path().join(PLACE);
+        let future_name = format!("{NAMED}{}-{future}", id(3));
+        let expired_name = format!("{NAMED}{}-{expired}", id(4));
+        fs::File::options().write(true).open(place.join(&future_name)).unwrap().set_modified(std::time::SystemTime::now() + Duration::from_secs(3600)).unwrap();
+        fs::File::options().write(true).open(place.join(&expired_name)).unwrap().set_modified(std::time::SystemTime::now() - DAY * 2).unwrap();
+
+        // While a queued call remains, `clear` removes nothing at all.
+        later.clear();
+        assert!(place.join(&names[0]).exists());
+        assert!(place.join(&aside_name).exists());
+        assert!(place.join(plain.to_string()).exists());
+        assert!(place.join(format!("{NAMED}{}-{fresh}", id(2))).exists());
+        assert!(place.join(&future_name).exists());
+        assert!(place.join(&expired_name).exists());
+
+        // Once the last queued call is gone, `clear` drops plain blobs and expired `named-*`,
+        // while preserving `unread-*` (`ASIDE`) and fresh/future `named-*`.
+        later.remove(&names[0]);
+        later.clear();
+        assert!(!place.join(plain.to_string()).exists());
+        assert!(!place.join(&expired_name).exists());
+        assert!(place.join(&aside_name).exists());
+        assert!(place.join(format!("{NAMED}{}-{fresh}", id(2))).exists());
+        assert!(place.join(&future_name).exists());
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_later_offline_replay() {
+        use std::time::Instant;
+        const BLOBS: usize = 2_000;
+        const CALLS: usize = 50;
+        const CALLS_WITH_NAMED: usize = 10;
+        const RUNS: usize = 5;
+
+        let blob_data: Vec<(Hash, Vec<u8>)> = (0..BLOBS)
+            .map(|i| {
+                let data = format!("blob-{i:04}-{}", "x".repeat(240)).into_bytes();
+                (Hash::of(&data), data)
+            })
+            .collect();
+        let kept_bytes = serde_json::to_vec(&kept()).unwrap();
+
+        let mut content_times = Vec::with_capacity(RUNS);
+        let mut drop_times = Vec::with_capacity(RUNS);
+        let mut clear_times = Vec::with_capacity(RUNS);
+
+        for run in 0..RUNS {
+            let dir = tempfile::tempdir().unwrap();
+            let place = dir.path().join(PLACE);
+            fs::create_dir_all(&place).unwrap();
+            for (hash, data) in &blob_data {
+                fs::write(place.join(hash.to_string()), data).unwrap();
+            }
+            let mut expected_named = 0usize;
+            for n in 1..=CALLS {
+                let call_id = id(n);
+                fs::write(place.join(format!("{n:020}-{call_id}")), &kept_bytes).unwrap();
+                if n <= CALLS_WITH_NAMED {
+                    for k in 0..2 {
+                        let att = format!("named-{n}-{k}-{}", "a".repeat(128)).into_bytes();
+                        let h = Hash::of(&att);
+                        fs::write(place.join(format!("{NAMED}{call_id}-{h}")), &att).unwrap();
+                        expected_named += 1;
+                    }
+                }
+            }
+            assert_eq!(expected_named, CALLS_WITH_NAMED * 2);
+
+            let later = Later::new(dir.path());
+
+            let t_content = Instant::now();
+            let mut total_bytes = 0usize;
+            for (hash, _) in &blob_data {
+                total_bytes += later.content(*hash).unwrap().len();
+            }
+            let content_ms = t_content.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(total_bytes, blob_data.iter().map(|(_, d)| d.len()).sum::<usize>());
+
+            let t_drop = Instant::now();
+            let names = later.names().unwrap();
+            assert_eq!(names.len(), CALLS);
+            for name in &names {
+                let call_id = parts(name).unwrap().1.to_string();
+                later.remove(name);
+                later.drop_files(&call_id).unwrap();
+            }
+            let drop_ms = t_drop.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(later.all().unwrap().len(), BLOBS);
+
+            let t_clear = Instant::now();
+            later.clear();
+            let clear_ms = t_clear.elapsed().as_secs_f64() * 1000.0;
+            assert!(later.all().unwrap().is_empty());
+
+            eprintln!(
+                "bench_later_offline_replay run {}: content_2000_blobs={:.2} ms, drop_files_50_calls={:.2} ms, clear_2000_blobs={:.2} ms",
+                run + 1,
+                content_ms,
+                drop_ms,
+                clear_ms
+            );
+            content_times.push(content_ms);
+            drop_times.push(drop_ms);
+            clear_times.push(clear_ms);
+        }
+
+        let median = |v: &mut Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        let c = median(&mut content_times);
+        let d = median(&mut drop_times);
+        let cl = median(&mut clear_times);
+        eprintln!(
+            "bench_later_offline_replay median: content_2000_blobs={c:.2} ms, drop_files_50_calls={d:.2} ms, clear_2000_blobs={cl:.2} ms, total={:.2} ms",
+            c + d + cl
+        );
+    }
 }
