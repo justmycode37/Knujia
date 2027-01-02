@@ -299,7 +299,7 @@ fn told(look: &Look, mut reply: Reply, task: Option<TaskId>, [why, ruled_out]: [
 }
 
 const SUBPATH_IDS_SQL: &str = "SELECT id FROM paths WHERE path > ?1 AND path < ?2 LIMIT ?3";
-const EXACT_PATH_ID_SQL: &str = "SELECT id FROM paths WHERE path = ?1";
+const SUBPATH_OVERFLOW_SQL: &str = "SELECT 1 FROM paths WHERE path > ?1 AND path < ?2 LIMIT 1 OFFSET ?3";
 const SINGLE_FILE_SQL: &str = "JOIN change_paths c ON c.change = changes.id
      JOIN paths p ON p.id = c.path
      WHERE p.path = ?1 AND c.change > ?2 AND c.change <= ?3
@@ -309,6 +309,15 @@ const DIR_EXISTS_SQL: &str = "WHERE EXISTS (
          SELECT 1 FROM change_paths c CROSS JOIN paths p ON p.id = c.path
          WHERE c.change = changes.id AND (p.path = ?1 OR (p.path > ?2 AND p.path < ?3))
      ) AND id > ?4 AND id <= ?5 ORDER BY id DESC LIMIT ?6";
+const LATEST_BY_SUBPATHS_SQL: &str = "SELECT p.id, (
+         SELECT c.change FROM change_paths c
+         WHERE c.path = p.id AND c.change > ?3 AND c.change <= ?4
+         ORDER BY c.change DESC LIMIT 1
+     ) FROM paths p WHERE p.path > ?1 AND p.path < ?2";
+const LATEST_BY_EXACT_SQL: &str = "SELECT c.change, p.id FROM paths p
+     JOIN change_paths c ON c.path = p.id
+     WHERE p.path = ?1 AND c.change > ?2 AND c.change <= ?3
+     ORDER BY c.change DESC LIMIT 1";
 const PER_PATH_CHANGES_SQL: &str =
     "SELECT change FROM change_paths WHERE path = ?1 AND change > ?2 AND change <= ?3 ORDER BY change DESC LIMIT ?4";
 
@@ -330,15 +339,12 @@ pub fn changes_in(view: &View, path: &str, after: ChangeId, upto: ChangeId, most
     let limit = i64::try_from(most).unwrap_or(i64::MAX);
     let (lo, hi) = (format!("{path}/"), format!("{path}0"));
     // One covering index scan on `paths(path)` separates single files, tiny folders, and larger directories.
-    let mut subpaths: Vec<i64> = view.column(SUBPATH_IDS_SQL, (&lo, &hi, (TINY_DIR + 1) as i64))?;
+    let subpaths: Vec<i64> = view.column(SUBPATH_IDS_SQL, (&lo, &hi, (TINY_DIR + 1) as i64))?;
     if subpaths.is_empty() {
         return view.all(SINGLE_FILE_SQL, (path, after, upto, limit));
     }
     if subpaths.len() <= TINY_DIR {
-        if let Some(exact) = view.value::<i64>(EXACT_PATH_ID_SQL, (path,))? {
-            subpaths.push(exact);
-        }
-        return changes_by_paths(view, &subpaths, after, upto, most);
+        return changes_by_subpaths(view, path, &lo, &hi, after, upto, most);
     }
 
     // Anchor to the real tip in `(after, upto]` so callers passing `ChangeId(i64::MAX)` still hit the recent window.
@@ -353,16 +359,13 @@ pub fn changes_in(view: &View, path: &str, after: ChangeId, upto: ChangeId, most
         return Ok(found);
     }
 
-    // Phase 2: dormant directories either do bounded per-path reverse-PK seeks (avoiding long history scans)
-    // or continue scanning backward when the directory has too many paths.
+    // Phase 2: dormant directories either do a single-query per-path latest probe + priority-ordered
+    // reverse-PK merge (avoiding long history scans), or continue scanning backward when too large.
     let remaining = most - found.len();
     let per_path_limit = (PER_PATH_BUDGET / remaining.max(1)).clamp(PER_PATH_MIN, PER_PATH_MAX);
-    let mut path_ids: Vec<i64> = view.column(SUBPATH_IDS_SQL, (&lo, &hi, (per_path_limit + 1) as i64))?;
-    if path_ids.len() <= per_path_limit {
-        if let Some(exact) = view.value::<i64>(EXACT_PATH_ID_SQL, (path,))? {
-            path_ids.push(exact);
-        }
-        found.extend(changes_by_paths(view, &path_ids, after, window_start, remaining)?);
+    let too_many = view.value::<i64>(SUBPATH_OVERFLOW_SQL, (&lo, &hi, per_path_limit as i64))?.is_some();
+    if !too_many {
+        found.extend(changes_by_subpaths(view, path, &lo, &hi, after, window_start, remaining)?);
     } else {
         let rest_limit = i64::try_from(remaining).unwrap_or(i64::MAX);
         found.extend(view.all::<Change>(DIR_EXISTS_SQL, (path, &lo, &hi, after, window_start, rest_limit))?);
@@ -370,24 +373,60 @@ pub fn changes_in(view: &View, path: &str, after: ChangeId, upto: ChangeId, most
     Ok(found)
 }
 
-/// Collects up to `most` newest distinct changes in `(after, upto]` across `path_ids` using reverse-PK
-/// seeks on `change_paths(path, change)` and raising `floor` once `most` candidates are found.
-fn changes_by_paths(view: &View, path_ids: &[i64], after: ChangeId, upto: ChangeId, most: usize) -> Result<Vec<Change>> {
+/// Collects up to `most` newest distinct changes in `(after, upto]` across `path` and its subpaths.
+/// Fetches every path's single newest change in one SQLite query, seeds `top` in memory to raise
+/// `floor` immediately, and only probes older touches of the few paths whose `latest > floor`.
+fn changes_by_subpaths(view: &View, path: &str, lo: &str, hi: &str, after: ChangeId, upto: ChangeId, most: usize) -> Result<Vec<Change>> {
+    let rows: Vec<(i64, Option<ChangeId>)> = view.rows(LATEST_BY_SUBPATHS_SQL, (lo, hi, after, upto))?;
+    let mut candidates: Vec<(ChangeId, i64)> = rows.into_iter().filter_map(|(pid, latest)| latest.map(|id| (id, pid))).collect();
+    if let Some(exact) = view.row::<(ChangeId, i64)>(LATEST_BY_EXACT_SQL, (path, after, upto))? {
+        candidates.push(exact);
+    }
+    if candidates.is_empty() {
+        return Ok(vec![]);
+    }
+    candidates.sort_unstable_by_key(|a| Reverse(a.0));
+    let max_latest = candidates[0].0;
+
     let mut top: BTreeSet<ChangeId> = BTreeSet::new();
-    let mut floor = after;
-    let limit = i64::try_from(most).unwrap_or(i64::MAX);
-    for &pid in path_ids {
-        for id in view.column::<ChangeId>(PER_PATH_CHANGES_SQL, (pid, floor, upto, limit))? {
-            if top.insert(id) && top.len() > most {
+    for &(latest, _) in &candidates {
+        if top.len() == most {
+            break;
+        }
+        top.insert(latest);
+    }
+    let mut floor = if top.len() == most { top.first().copied().unwrap_or(after) } else { after };
+
+    let rest = most - 1;
+    let rest_limit = i64::try_from(rest).unwrap_or(i64::MAX);
+    if rest > 0 && !(top.len() == most && (max_latest.0 as i128 - floor.0 as i128) < most as i128) {
+        for &(latest, pid) in &candidates {
+            // Sorted by `latest DESC`: once `latest <= floor`, no remaining path has any change > `floor`.
+            if top.len() == most && latest <= floor {
+                break;
+            }
+            if top.insert(latest) && top.len() > most {
                 top.pop_first();
             }
-        }
-        if top.len() == most
-            && let Some(&lowest) = top.first()
-        {
-            floor = lowest;
-            // Every integer in `[floor, upto]` is already in `top`, so no other path can improve it.
-            if (upto.0 as i128 - floor.0 as i128) < most as i128 {
+            if top.len() == most
+                && let Some(&lowest) = top.first()
+            {
+                floor = lowest;
+            }
+            if latest > ChangeId(floor.0.saturating_add(1)) {
+                let upper = ChangeId(latest.0 - 1);
+                for id in view.column::<ChangeId>(PER_PATH_CHANGES_SQL, (pid, floor, upper, rest_limit))? {
+                    if top.insert(id) && top.len() > most {
+                        top.pop_first();
+                    }
+                }
+                if top.len() == most
+                    && let Some(&lowest) = top.first()
+                {
+                    floor = lowest;
+                }
+            }
+            if top.len() == most && (max_latest.0 as i128 - floor.0 as i128) < most as i128 {
                 break;
             }
         }
@@ -575,6 +614,16 @@ mod tests {
                 touch(tx, 17, "café/résumé.rs");
                 touch(tx, 19, "/leading_slash.rs");
                 touch(tx, 21, "");
+                // Bulk commit tying every file's `latest`, with staggered older touches underneath.
+                for i in 1..=6 {
+                    touch(tx, 39, &format!("bulk/f{i}.rs"));
+                    touch(tx, 30 + i, &format!("bulk/f{i}.rs"));
+                }
+                // Single hot file inside a directory whose other files are much older.
+                touch(tx, 38, "skew/hot.rs");
+                touch(tx, 37, "skew/hot.rs");
+                touch(tx, 36, "skew/hot.rs");
+                touch(tx, 5, "skew/cold.rs");
                 // Path present in `paths` table with zero rows in `change_paths`.
                 let _ = tx.path_id("ghost.rs").unwrap();
                 let _ = tx.path_id("ghost_dir/never_touched.rs").unwrap();
@@ -602,6 +651,8 @@ mod tests {
                     "",
                     "ghost.rs",
                     "ghost_dir",
+                    "bulk",
+                    "skew",
                     "nonexistent",
                     "nonexistent/file.rs",
                 ];
@@ -818,11 +869,42 @@ mod tests {
                     );
                     assert!(probe.iter().all(|l| !l.contains("SCAN ") && !l.contains("TEMP B-TREE")), "{phase}: unexpected scan/sort: {probe:?}");
 
-                    // Exact path lookup uses covering unique index on paths(path).
-                    let exact = explain(view, EXACT_PATH_ID_SQL, ("src",));
+                    // Overflow probe uses covering unique index on paths(path).
+                    let overflow = explain(view, SUBPATH_OVERFLOW_SQL, ("src/", "src0", PER_PATH_MAX as i64));
                     assert!(
-                        exact.iter().any(|l| l.contains("SEARCH paths USING COVERING INDEX sqlite_autoindex_paths_1 (path=?)")),
-                        "{phase}: expected covering index lookup on paths: {exact:?}"
+                        overflow.iter().any(|l| l.contains("SEARCH paths USING COVERING INDEX sqlite_autoindex_paths_1")),
+                        "{phase}: expected covering index range seek on paths overflow probe: {overflow:?}"
+                    );
+                    assert!(overflow.iter().all(|l| !l.contains("SCAN ") && !l.contains("TEMP B-TREE")), "{phase}: unexpected scan/sort: {overflow:?}");
+
+                    // Single-query latest-by-subpaths probe uses covering paths index + PK reverse seek per path.
+                    let latest_sub = explain(view, LATEST_BY_SUBPATHS_SQL, ("src/", "src0", ChangeId(0), ChangeId(49_500)));
+                    assert!(
+                        latest_sub.iter().any(|l| l.contains("SEARCH p USING COVERING INDEX sqlite_autoindex_paths_1")),
+                        "{phase}: expected covering paths index in latest_by_subpaths: {latest_sub:?}"
+                    );
+                    assert!(
+                        latest_sub.iter().any(|l| l.contains("SEARCH c USING PRIMARY KEY (path=? AND change>? AND change<?)")),
+                        "{phase}: expected change_paths PK reverse seek in latest_by_subpaths: {latest_sub:?}"
+                    );
+                    assert!(
+                        latest_sub.iter().all(|l| !l.contains("LIST SUBQUERY") && !l.contains("TEMP B-TREE") && !l.contains("SCAN ")),
+                        "{phase}: unexpected list subquery/sort/scan in latest_by_subpaths: {latest_sub:?}"
+                    );
+
+                    // Exact path latest probe uses covering unique index on paths(path) + change_paths PK.
+                    let latest_exact = explain(view, LATEST_BY_EXACT_SQL, ("src", ChangeId(0), ChangeId(49_500)));
+                    assert!(
+                        latest_exact.iter().any(|l| l.contains("SEARCH p USING COVERING INDEX sqlite_autoindex_paths_1 (path=?)")),
+                        "{phase}: expected covering index lookup on paths: {latest_exact:?}"
+                    );
+                    assert!(
+                        latest_exact.iter().any(|l| l.contains("SEARCH c USING PRIMARY KEY (path=? AND change>? AND change<?)")),
+                        "{phase}: expected change_paths PK reverse seek in latest_exact: {latest_exact:?}"
+                    );
+                    assert!(
+                        latest_exact.iter().all(|l| !l.contains("LIST SUBQUERY") && !l.contains("TEMP B-TREE") && !l.contains("SCAN ")),
+                        "{phase}: unexpected list subquery/sort/scan in latest_exact: {latest_exact:?}"
                     );
 
                     // Top anchor uses changes INTEGER PRIMARY KEY reverse seek.
@@ -1057,6 +1139,10 @@ mod tests {
                 eprintln!(
                     "EQP dir_exists:   {:?}",
                     explain(view, &format!("SELECT {} FROM changes {DIR_EXISTS_SQL}", Change::COLUMNS), ("src", "src/", "src0", ChangeId(49_501), head, 3_i64))
+                );
+                eprintln!(
+                    "EQP latest_sub:   {:?}",
+                    explain(view, LATEST_BY_SUBPATHS_SQL, ("archive/", "archive0", ChangeId(0), ChangeId(49_501)))
                 );
                 eprintln!(
                     "EQP per_path:     {:?}",
