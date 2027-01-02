@@ -163,7 +163,7 @@ impl Folder {
 
     fn open_locked<'a>(&'a self, own: Arc<Own>, lock: Lock, index: MutexGuard<'a, Index>) -> Result<Locked<'a>> {
         let root = disk::open_root(&self.root).map_err(|e| no_directory(&self.root, e))?;
-        let mut locked = Locked { folder: self, waits: waits(&self.state, &own)?, taken: vec![], own: own.clone(), index, root, contents: BTreeMap::new(), read_cache: RefCell::default(), unfit: BTreeSet::new(), sent: BTreeMap::new(), unsealed: BTreeSet::new(), opened: Blobs::new(), shut: BTreeSet::new(), kept: None, _lock: lock };
+        let mut locked = Locked { folder: self, waits: waits(&self.state, &own)?, taken: vec![], own: own.clone(), index, root, contents: BTreeMap::new(), read_cache: RefCell::default(), pushes_cache: RefCell::default(), unfit: BTreeSet::new(), sent: BTreeMap::new(), unsealed: BTreeSet::new(), opened: Blobs::new(), shut: BTreeSet::new(), kept: None, _lock: lock };
         locked.index.refresh(own).map_err(|e| disk_error(&self.state, e))?;
         locked.repair()?;
         Ok(locked)
@@ -208,6 +208,7 @@ pub struct Locked<'a> {
     /// What the last scan has read.
     contents: BTreeMap<Hash, Arc<[u8]>>,
     read_cache: RefCell<ReadCache>,
+    pushes_cache: RefCell<waits::PushesCache>,
     /// What it has left out.
     unfit: BTreeSet<String>,
     /// The files that it has sealed, and what they are now.
@@ -359,10 +360,11 @@ impl Locked<'_> {
         self.unsealed.contains(path)
     }
 
-    fn invalidate_read_cache(&mut self) {
+    pub(crate) fn invalidate_read_cache(&mut self) {
         let cache = self.read_cache.get_mut();
         cache.by_hash = None;
         cache.way.forget();
+        self.pushes_cache.get_mut().clear();
     }
 
     /// For a hub that says it has heard something later from here.
@@ -374,6 +376,7 @@ impl Locked<'_> {
     /// Finds the edits since the snapshot. When `touched` is given, drains whatever events have
     /// already arrived and checks those paths instead of waiting on the event queue.
     pub fn scan(&mut self, touched: Option<&[String]>) -> Result<Scan> {
+        self.invalidate_read_cache();
         match self.folder.watch.get() {
             Some(Some(watch)) => {
                 let new = if touched.is_some() { watch.drain() } else { watch.take(&self.own) };
@@ -812,6 +815,7 @@ impl Locked<'_> {
                 // It would count as unchanged. Nobody needs it here, so it goes.
                 self.invalidate_read_cache();
                 left_out.iter().for_each(|(path, _)| force_away(&self.root, path));
+                self.invalidate_read_cache();
                 continue;
             }
             let mut target = Edits::new();
