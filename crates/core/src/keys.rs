@@ -148,4 +148,353 @@ mod tests {
             assert_eq!(found("a.js", &text), [], "{text}");
         }
     }
+
+    /// Original line-and-word implementation, kept in tests to prove exact equivalence.
+    fn reference_find<'a>(path: &str, text: &'a [u8]) -> Vec<Key<'a>> {
+        let mut found = vec![];
+        if !is_text(text) || says_fake(path.as_bytes()) {
+            return found;
+        }
+        let mut lines = text.split(|c| *c == b'\n').enumerate().peekable();
+        while let Some((at, line)) = lines.next() {
+            let before = found.len();
+            if line.trim_ascii_start().starts_with(b"-----BEGIN ") && line.trim_ascii_end().ends_with(b"PRIVATE KEY-----") {
+                found.extend(lines.peek().filter(|(_, next)| next.len() >= 40 && is_random(next)).map(|(_, next)| Key { line: at + 1, whose: "a server or a person", text: next }));
+            }
+            for word in line.split(|c| !c.is_ascii_alphanumeric() && !b"_-".contains(c)) {
+                if let Some((whose, begin, least)) = KEYS.iter().find(|(_, begin, _)| word.starts_with(begin.as_bytes()))
+                    && word.len() - begin.len() >= *least
+                    && is_random(&word[begin.len()..])
+                {
+                    found.push(Key { line: at + 1, whose, text: word });
+                }
+            }
+            if found.len() > before && says_fake(line) {
+                found.truncate(before);
+            }
+        }
+        found
+    }
+
+    fn key_with_seed(seed: u64, begin: &str, more: usize) -> String {
+        let mut state = seed;
+        let mut draw = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789"[(state >> 59) as usize] as char
+        };
+        begin.to_string() + &(0..more).map(|_| draw()).collect::<String>()
+    }
+
+    fn snapshot<'a>(keys: &[Key<'a>]) -> Vec<(usize, &'static str, &'a [u8])> {
+        keys.iter().map(|k| (k.line, k.whose, k.text)).collect()
+    }
+
+    fn assert_same(path: &str, text: &[u8], context: &str) {
+        let got = find(path, text);
+        let want = reference_find(path, text);
+        assert_eq!(snapshot(&got), snapshot(&want), "{context}");
+    }
+
+    #[test]
+    fn every_provider_boundary_and_shadowing_matches_reference() {
+        for (idx, (_, begin, least)) in KEYS.iter().enumerate() {
+            let tail_lens: &[usize] = if *least == usize::MAX { &[0, 16, 48, 90] } else { &[least - 1, *least, least + 1, least + 25] };
+            for &tail in tail_lens {
+                let candidate = key_with_seed(17 + idx as u64 + tail as u64, begin, tail);
+                for pad in 0..=22 {
+                    let prefix = " ".repeat(pad);
+                    let doc = format!("{prefix}{candidate}");
+                    assert_same("src/app.rs", doc.as_bytes(), &format!("{begin} tail={tail} pad={pad}"));
+                    let doc = format!("{prefix}x{candidate}");
+                    assert_same("src/app.rs", doc.as_bytes(), &format!("prefixed {begin} tail={tail} pad={pad}"));
+                    let doc = format!("line1\n{prefix}{candidate}\r\nline3");
+                    assert_same("src/app.rs", doc.as_bytes(), &format!("crlf {begin} tail={tail} pad={pad}"));
+                }
+            }
+        }
+        // `sk_test_` shadows `sk_` even when long enough for ElevenLabs, and `sk_live_` shadows `sk_` when short.
+        for candidate in [key("sk_test_", 48), key("sk_test_", 120), key("sk_live_", 20), key("sk_live_", 23), key("sk_live_", 55), key("sk_", 47), key("sk_", 48)] {
+            assert_same("config.toml", candidate.as_bytes(), &candidate);
+        }
+    }
+
+    #[test]
+    fn pem_and_edge_cases_match_reference() {
+        let b_hdr = "-----BEGIN ";
+        let e_hdr = "PRIVATE KEY-----";
+        let rand39 = key_with_seed(101, "M", 38);
+        let rand40 = key_with_seed(102, "M", 39);
+        let rand64 = key_with_seed(103, "MIIE", 60);
+        let fake_rand64 = format!("FAKE_{}", key_with_seed(104, "MIIE", 55));
+        let non_rand64 = "A".repeat(64);
+        let seq64 = format!("{}ABCDE{}", key_with_seed(105, "M", 25), key_with_seed(106, "Z", 35));
+        let k1 = key_with_seed(201, "AKIA", 16);
+        let k2 = key_with_seed(202, "ghp_", 36);
+        let k3 = key_with_seed(203, "xai-", 70);
+
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("a.pem", b"".to_vec()),
+            ("a.pem", format!("{b_hdr}{e_hdr}").into_bytes()),
+            ("a.pem", format!("{b_hdr}{e_hdr}\n").into_bytes()),
+            ("a.pem", format!("{b_hdr}{e_hdr}\n{rand39}").into_bytes()),
+            ("a.pem", format!("{b_hdr}{e_hdr}\n{rand39}\r\n").into_bytes()),
+            ("a.pem", format!("{b_hdr}{e_hdr}\n{rand40}").into_bytes()),
+            ("a.pem", format!("  \t {b_hdr}RSA {e_hdr}  \t\r\n{rand64}\r\n").into_bytes()),
+            ("a.pem", format!("\x0c{b_hdr}EC {e_hdr}\x0c\n{rand64}\n").into_bytes()),
+            ("a.pem", format!("\x0b{b_hdr}EC {e_hdr}\n{rand64}\n").into_bytes()),
+            ("a.pem", format!("{b_hdr}RSA {e_hdr}\n{non_rand64}\n").into_bytes()),
+            ("a.pem", format!("{b_hdr}RSA {e_hdr}\n{seq64}\n").into_bytes()),
+            // `fake` on header suppresses PEM; `fake` only on the body line does not.
+            ("a.pem", format!("{b_hdr}FAKE {e_hdr}\n{rand64}\n").into_bytes()),
+            ("a.pem", format!("{b_hdr}EXAMPLE {e_hdr}\n{rand64}\n").into_bytes()),
+            ("a.pem", format!("{b_hdr}example {e_hdr}\n{rand64}\n").into_bytes()),
+            ("a.pem", format!("{b_hdr}RSA {e_hdr}\n{fake_rand64}\n").into_bytes()),
+            // Double `PRIVATE KEY-----` on one line must emit at most one PEM key.
+            ("a.pem", format!("{b_hdr}RSA {e_hdr} middle {e_hdr}\n{rand64}\n").into_bytes()),
+            ("a.pem", format!("comment {e_hdr} {b_hdr}RSA {e_hdr}\n{rand64}\n").into_bytes()),
+            // PEM header line that also contains API keys (PEM comes first, then keys left-to-right).
+            ("a.pem", format!("{b_hdr}{k1} {k2} {e_hdr}\n{rand64}\n").into_bytes()),
+            ("a.pem", format!("{b_hdr}{k1} fake {k2} {e_hdr}\n{rand64}\n").into_bytes()),
+            // Next line is itself a valid API key or another valid PEM header.
+            ("a.pem", format!("{b_hdr}RSA {e_hdr}\n{k2}\n").into_bytes()),
+            ("a.pem", format!("{b_hdr}RSA {e_hdr}\n{b_hdr}{rand40} {e_hdr}\n{rand64}\n").into_bytes()),
+            // Multiple keys on one line, with and without fake/EXAMPLE, and adjacent lines.
+            ("a.rs", format!("{k1},{k2},{k3}\n{k3} {k1}\n{k2} FaKe {k1}\n{k1} EXAMPLE {k2}\n{k1} example {k2}").into_bytes()),
+            // Fake path names.
+            ("my_FaKe_file.rs", format!("{k1}\n{b_hdr}{e_hdr}\n{rand64}\n").into_bytes()),
+            ("MY_EXAMPLE.rs", format!("{k1}\n{b_hdr}{e_hdr}\n{rand64}\n").into_bytes()),
+            ("my_example.rs", format!("{k1}\n{b_hdr}{e_hdr}\n{rand64}\n").into_bytes()),
+            // Non-UTF-8 bytes around keys and PEM headers.
+            ("bin.txt", [b"\xff\xfe".as_slice(), k1.as_bytes(), b"\x80\x90\n", b_hdr.as_bytes(), e_hdr.as_bytes(), b"\n", rand64.as_bytes(), b"\xff"].concat()),
+            // NUL byte inside first 8000 bytes (rejected by `is_text`) vs after byte 8000 (accepted).
+            ("nul_early.txt", [b"abc\0".as_slice(), k1.as_bytes()].concat()),
+            ("nul_late.txt", [vec![b' '; 8100], vec![0u8, b'\n'], k1.as_bytes().to_vec(), b"\n".to_vec(), b_hdr.as_bytes().to_vec(), e_hdr.as_bytes().to_vec(), b"\n".to_vec(), rand64.as_bytes().to_vec()].concat()),
+            // Boundary around `MAX_TEXT`.
+            ("too_big.txt", [vec![b'a'; crate::diff::MAX_TEXT], k1.as_bytes().to_vec()].concat()),
+        ];
+
+        for (i, (path, data)) in cases.iter().enumerate() {
+            assert_same(path, data, &format!("edge case #{i} ({path})"));
+        }
+    }
+
+    #[test]
+    fn hostile_single_line_inputs_match_reference() {
+        let k1 = key_with_seed(301, "AKIA", 16);
+        let e_hdr = "PRIVATE KEY-----";
+        let b_hdr = "-----BEGIN ";
+        // Many keys on one line, both real and suppressed by trailing `fake`.
+        let many_keys = std::iter::repeat_n(k1.as_str(), 400).collect::<Vec<_>>().join(" ");
+        assert_same("a.txt", many_keys.as_bytes(), "many keys on one line");
+        let many_keys_fake = format!("{many_keys} fake");
+        assert_same("a.txt", many_keys_fake.as_bytes(), "many keys on one fake line");
+        // Many `PRIVATE KEY-----` tokens on one line and a wall of dashes.
+        let many_pem = format!("{b_hdr}{}", std::iter::repeat_n(e_hdr, 400).collect::<Vec<_>>().join(" "));
+        let many_pem_doc = format!("{many_pem}\n{}\n", key_with_seed(302, "MIIE", 50));
+        assert_same("a.pem", many_pem_doc.as_bytes(), "many PRIVATE KEY----- on one line");
+        let dashes = "-".repeat(65_536);
+        assert_same("a.md", dashes.as_bytes(), "wall of dashes");
+        let long_word = format!("AKIA{}", "X".repeat(65_536));
+        assert_same("a.txt", long_word.as_bytes(), "single huge word");
+    }
+
+    #[test]
+    fn two_thousand_random_inputs_match_reference() {
+        const SEED: u64 = 0x5EED_CAFE_BABE_1234;
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                self.0
+            }
+            fn pick(&mut self, n: usize) -> usize {
+                ((self.next() >> 33) as usize) % n
+            }
+        }
+        let mut rng = Rng(SEED);
+
+        let b_hdr = "-----BEGIN ";
+        let e_hdr = "PRIVATE KEY-----";
+        let delims: &[&[u8]] = &[b" ", b"\n", b"\r\n", b"\t", b":", b"\"", b"/", b",", b"=", b"\x0c", b"\x0b", b"\xff", b"\x80", b"---", b""];
+        let noise: &[&[u8]] = &[
+            b"const", b"fn", b"let", b"sk_live_short", b"sk_test_word", b"AKIA1234", b"fake", b"FaKe", b"EXAMPLE", b"example",
+            b"something_reasonably_long_identifier_here", b"-----BEGIN ", b"PRIVATE KEY-----", b"-----BEGIN RSA PRIVATE KEY-----",
+        ];
+
+        for case in 0..2000 {
+            let mut buf = Vec::with_capacity(512);
+            let parts = rng.pick(28);
+            for _ in 0..parts {
+                match rng.pick(10) {
+                    0..=2 => {
+                        let (_, begin, least) = KEYS[rng.pick(KEYS.len())];
+                        let tail = if least == usize::MAX {
+                            rng.pick(100)
+                        } else {
+                            let base = least.saturating_sub(2);
+                            base + rng.pick(10)
+                        };
+                        let k = if rng.pick(5) == 0 {
+                            format!("{begin}{}", "Q".repeat(tail))
+                        } else {
+                            key_with_seed(rng.next(), begin, tail)
+                        };
+                        buf.extend_from_slice(k.as_bytes());
+                    }
+                    3 => {
+                        if rng.pick(2) == 0 {
+                            buf.extend_from_slice(b"  \t");
+                        }
+                        buf.extend_from_slice(b_hdr.as_bytes());
+                        if rng.pick(3) == 0 {
+                            buf.extend_from_slice(b"RSA ");
+                        }
+                        if rng.pick(5) == 0 {
+                            let (_, begin, least) = KEYS[rng.pick(KEYS.len())];
+                            let tail = if least == usize::MAX { 50 } else { least };
+                            buf.extend_from_slice(key_with_seed(rng.next(), begin, tail).as_bytes());
+                            buf.push(b' ');
+                        }
+                        buf.extend_from_slice(e_hdr.as_bytes());
+                        if rng.pick(3) == 0 {
+                            buf.extend_from_slice(b" \r");
+                        }
+                        if rng.pick(4) != 0 {
+                            buf.push(b'\n');
+                            let next_len = 36 + rng.pick(16);
+                            if rng.pick(3) == 0 {
+                                buf.extend(std::iter::repeat_n(b'A', next_len));
+                            } else {
+                                buf.extend_from_slice(key_with_seed(rng.next(), "M", next_len).as_bytes());
+                            }
+                        }
+                    }
+                    4..=7 => buf.extend_from_slice(noise[rng.pick(noise.len())]),
+                    _ => {
+                        let n = rng.pick(24);
+                        for _ in 0..n {
+                            let byte = (rng.next() >> 56) as u8;
+                            if byte != 0 {
+                                buf.push(byte);
+                            }
+                        }
+                    }
+                }
+                buf.extend_from_slice(delims[rng.pick(delims.len())]);
+            }
+            let path = match rng.pick(12) {
+                0 => "src/fake_keys.rs",
+                1 => "docs/EXAMPLE.md",
+                2 => "docs/example.md",
+                _ => "src/lib.rs",
+            };
+            assert_same(path, &buf, &format!("random case {case} failed (seed={SEED:#x})"));
+        }
+    }
+
+    fn realistic_source_chunk(size: usize, seed: u64) -> Vec<u8> {
+        let snippets: &[&[u8]] = &[
+            b"pub fn process_request(state: &AppState, input: &[u8]) -> Result<Response, Error> {\n",
+            b"    let mut headers = HashMap::with_capacity(16);\n",
+            b"    if input.len() > MAX_PAYLOAD_BYTES || input.is_empty() {\n",
+            b"        return Err(Error::invalid(\"payload size out of allowed range\"));\n",
+            b"    }\n",
+            b"    for (index, segment) in input.split(|b| *b == b'/').enumerate() {\n",
+            b"        let normalized_identifier = segment.trim_ascii();\n",
+            b"        headers.insert(format!(\"x-segment-{index}\"), normalized_identifier.len());\n",
+            b"    }\n",
+            b"    // JSON payload fixture: {\"status\":\"ok\",\"count\":42,\"items\":[\"alpha\",\"beta\",\"gamma\"]}\n",
+            b"    export async function fetchWorkspaceSummary(projectId, branchName = \"main\") {\n",
+            b"        const response = await fetch(`/api/v1/projects/${projectId}/summary?ref=${branchName}`);\n",
+            b"        if (!response.ok) throw new Error(`HTTP ${response.status}: ${response.statusText}`);\n",
+            b"        return await response.json();\n",
+            b"    }\n",
+            b"}\n",
+        ];
+        let mut out = Vec::with_capacity(size + 128);
+        let mut rng = seed;
+        while out.len() < size {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            out.extend_from_slice(snippets[((rng >> 33) as usize) % snippets.len()]);
+        }
+        out.truncate(size);
+        out
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_find() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const RUNS: usize = 5;
+        let run_bench = |label: &str, files: &[Vec<u8>], expected_hits: usize| {
+            let total_bytes: usize = files.iter().map(Vec::len).sum();
+            for f in files {
+                assert!(is_text(f), "{label}: every benchmark chunk must pass is_text");
+            }
+            // Warmup
+            let warm_hits: usize = files.iter().map(|f| find("src/bench.rs", black_box(f.as_slice())).len()).sum();
+            assert_eq!(warm_hits, expected_hits, "{label}: unexpected hit count");
+
+            let mut times_ms = Vec::with_capacity(RUNS);
+            for _ in 0..RUNS {
+                let t0 = Instant::now();
+                let mut total_hits = 0usize;
+                for f in files {
+                    total_hits += black_box(find("src/bench.rs", black_box(f.as_slice()))).len();
+                }
+                let elapsed = t0.elapsed();
+                assert_eq!(total_hits, expected_hits);
+                times_ms.push(elapsed.as_secs_f64() * 1000.0);
+            }
+            times_ms.sort_by(f64::total_cmp);
+            let median_ms = times_ms[RUNS / 2];
+            let mb = total_bytes as f64 / (1024.0 * 1024.0);
+            let mb_per_s = mb / (median_ms / 1000.0);
+            eprintln!("{label}: median {median_ms:.3} ms ({mb_per_s:.1} MB/s) over {mb:.1} MB, hits={expected_hits} (runs={times_ms:.3?})");
+        };
+
+        // 1. 32 MB realistic Rust/JS/JSON source text with 0 keys (32 x 1 MiB files <= MAX_TEXT).
+        let clean_32mb: Vec<Vec<u8>> = (0..32).map(|i| realistic_source_chunk(1 << 20, 1000 + i as u64)).collect();
+        run_bench("32MB_clean_0_keys", &clean_32mb, 0);
+
+        // 2. 32 MB realistic source text with 50 real keys + 10 PEM private keys + 20 fake/example keys.
+        let mut mixed_32mb = clean_32mb.clone();
+        let active_keys: Vec<_> = KEYS.iter().filter(|k| k.2 < usize::MAX).collect();
+        let b_hdr = "-----BEGIN ";
+        let e_hdr = "PRIVATE KEY-----";
+        for i in 0..50 {
+            let (_, begin, least) = active_keys[i % active_keys.len()];
+            let line = format!("\nconst SECRET_{i} = \"{}\";\n", key_with_seed(5000 + i as u64, begin, *least + 4));
+            let file = &mut mixed_32mb[i % 32];
+            let at = (file.len() / 3) + i * 17;
+            file.splice(at..at, line.bytes());
+            file.truncate(1 << 20);
+        }
+        for i in 0..10 {
+            let pem = format!("\n{b_hdr}RSA {e_hdr}\n{}\n", key_with_seed(6000 + i as u64, "MIIE", 60));
+            let file = &mut mixed_32mb[(i * 3) % 32];
+            let at = file.len() / 2;
+            file.splice(at..at, pem.bytes());
+            file.truncate(1 << 20);
+        }
+        for i in 0..20 {
+            let (_, begin, least) = active_keys[i % active_keys.len()];
+            let tag = if i % 2 == 0 { "fake" } else { "EXAMPLE" };
+            let line = format!("\n// {tag}: {}\n", key_with_seed(7000 + i as u64, begin, *least + 4));
+            let file = &mut mixed_32mb[(i * 5) % 32];
+            let at = (file.len() * 2) / 3;
+            file.splice(at..at, line.bytes());
+            file.truncate(1 << 20);
+        }
+        // Verify exact match with reference_find on the mixed workload too.
+        let expected_mixed: usize = mixed_32mb.iter().map(|f| reference_find("src/bench.rs", f).len()).sum();
+        assert_eq!(expected_mixed, 60, "expected 50 real + 10 PEM keys");
+        run_bench("32MB_mixed_50keys_10pem_20fake", &mixed_32mb, 60);
+
+        // 3. 4 MB single file (max `land` file size) with 0 keys.
+        let single_4mb = vec![realistic_source_chunk(crate::diff::MAX_TEXT, 9999)];
+        run_bench("4MB_single_file_0_keys", &single_4mb, 0);
+    }
 }
