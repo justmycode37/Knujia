@@ -10,6 +10,7 @@ use crate::seals::List;
 use crate::Own;
 use knujia_core::objects::Kind;
 use knujia_core::paths::{self, MOST_DIRS, fold_name, is_reserved_name, path_problem};
+use rayon::prelude::*;
 use rustix::fd::{AsFd, BorrowedFd};
 use rustix::fs::OFlags;
 use rustix::io::Errno;
@@ -199,62 +200,245 @@ pub fn add(own: &Own, paths: &[String]) -> Result<()> {
     own.file(LIST, OFlags::WRONLY | OFlags::CREATE | OFlags::APPEND)?.write_all(lines.as_bytes())
 }
 
+/// Reads `.gitignore` from `dir`, ignoring symlinks and skipping SHA-256 hashing.
+fn read_rules(dir: BorrowedFd, name: &str) -> rustix::io::Result<Option<Vec<u8>>> {
+    Ok(disk::read_raw(dir, name)?.filter(|(kind, _)| *kind != Kind::Link).map(|(_, text)| text))
+}
+
+/// Whether any sorted key in `keys` is strictly deeper under `path` (`k.starts_with(path) && k != path`).
+fn has_deeper_coming(keys: &[&str], path: &str) -> bool {
+    let idx = keys.partition_point(|&k| k <= path);
+    keys.get(idx).is_some_and(|k| k.starts_with(path))
+}
+
+/// Whether any sorted key in `keys` starts with `prefix + name + "/"`, without allocating.
+fn has_child_coming(keys: &[&str], prefix: &str, name: &str) -> bool {
+    let idx = keys.partition_point(|&k| {
+        let Some(rest) = k.strip_prefix(prefix) else { return k < prefix };
+        rest.strip_prefix(name).map_or(rest < name, |after| after < "/")
+    });
+    keys.get(idx).is_some_and(|k| {
+        k.strip_prefix(prefix)
+            .and_then(|rest| rest.strip_prefix(name))
+            .is_some_and(|after| after.starts_with('/'))
+    })
+}
+
+/// Collects the unique direct child directory names under `path` referenced by `keys`, or `None`
+/// if any child name is non-ASCII (where macOS `stat` NFC-folding could differ from raw `list`).
+fn direct_coming_children<'a>(keys: &[&'a str], path: &str) -> Option<Vec<&'a str>> {
+    let start = keys.partition_point(|&k| k <= path);
+    let mut children = Vec::new();
+    let mut prev: Option<&str> = None;
+    for &key in &keys[start..] {
+        let Some(rest) = key.strip_prefix(path) else { break };
+        let Some(slash) = rest.find('/') else { continue };
+        let child = &rest[..slash];
+        if child.is_empty() || prev == Some(child) {
+            continue;
+        }
+        if !child.is_ascii() {
+            return None;
+        }
+        prev = Some(child);
+        children.push(child);
+    }
+    Some(children)
+}
+
 /// What the rules in `root` hide, and those that are about to come don't. `coming` says in which
 /// directories another `.gitignore` waits in `new`, and where it only goes.
 pub fn uncovered(root: BorrowedFd, new: BorrowedFd, coming: &HashMap<&str, bool>) -> rustix::io::Result<Vec<String>> {
-    let mut out = vec![];
-    if !coming.is_empty() {
-        Walk { new: Way::new(new), coming, out: &mut out }.dir(root, "", &Ignore::defaults(), &Ignore::defaults(), 0)?;
+    if coming.is_empty() {
+        return Ok(vec![]);
     }
+    let mut keys: Vec<&str> = coming.keys().copied().collect();
+    keys.sort_unstable();
+    // Pre-read incoming `.gitignore` files once so the parallel tree walk stays lock-free.
+    let mut way = Way::new(new);
+    let mut incoming: HashMap<&str, rustix::io::Result<Option<Vec<u8>>>> = HashMap::with_capacity(keys.len());
+    for &path in &keys {
+        if coming[path] {
+            let loaded = way.to(&format!("{path}.gitignore")).and_then(|found| match found {
+                Some((dir, name)) => read_rules(dir, name),
+                None => Ok(None),
+            });
+            incoming.insert(path, loaded);
+        }
+    }
+    let mut out = vec![];
+    let defaults = Ignore::defaults();
+    Walk { coming, keys, incoming }.dir(root, "", &defaults, &defaults, 0, &mut out)?;
+    out.sort_unstable();
     Ok(out)
 }
 
 struct Walk<'a> {
-    new: Way<'a>,
     coming: &'a HashMap<&'a str, bool>,
-    out: &'a mut Vec<String>,
+    keys: Vec<&'a str>,
+    incoming: HashMap<&'a str, rustix::io::Result<Option<Vec<u8>>>>,
 }
 
 impl Walk<'_> {
     /// `path` is "" or ends with a slash.
-    fn dir(&mut self, dir: BorrowedFd, path: &str, old: &Arc<Ignore>, new: &Arc<Ignore>, depth: usize) -> rustix::io::Result<()> {
-        if !self.coming.keys().any(|at| at.starts_with(path) || path.starts_with(at)) {
+    fn dir(&self, dir: BorrowedFd, path: &str, old: &Arc<Ignore>, new: &Arc<Ignore>, depth: usize, out: &mut Vec<String>) -> rustix::io::Result<()> {
+        let same_above = Arc::ptr_eq(old, new);
+        let deeper = has_deeper_coming(&self.keys, path);
+        let coming_at = self.coming.get(path).copied();
+        if same_above && coming_at.is_none() && !deeper {
             return Ok(());
         }
-        let rules = |dir: BorrowedFd, name: &str| Ok::<_, Errno>(disk::read(dir, name)?.filter(|(file, _)| file.kind != Kind::Link).map(|(_, text)| text));
-        let is = rules(dir, ".gitignore")?;
-        let comes = match self.coming.get(path) {
-            Some(true) => match self.new.to(&format!("{path}.gitignore"))? {
-                Some((dir, name)) => rules(dir, name)?,
+
+        // Only pre-list when rules already differ above and `path` isn't itself in `coming`, so
+        // localized or identical `.gitignore` updates skip listing untouched directories entirely.
+        let (list, is) = if same_above || coming_at.is_some() {
+            (None, read_rules(dir, ".gitignore")?)
+        } else {
+            let list = disk::list(dir)?;
+            let has_ignore = list.iter().any(|(name, what, _)| name == b".gitignore" && matches!(what, What::File(kind) if *kind != Kind::Link));
+            let is = if has_ignore { read_rules(dir, ".gitignore")? } else { None };
+            (Some(list), is)
+        };
+
+        let comes = match coming_at {
+            Some(true) => match self.incoming.get(path) {
+                Some(Ok(bytes)) => bytes.as_deref(),
+                Some(Err(e)) => return Err(*e),
                 None => None,
             },
             Some(false) => None,
-            None => is.clone(),
+            None => is.as_deref(),
         };
-        let with = |above: &Arc<Ignore>, text: Option<Vec<u8>>| text.map_or_else(|| above.clone(), |text| above.with(path, &text));
-        let (old, new) = (with(old, is), with(new, comes));
-        for (name, what, _) in disk::list(dir)? {
-            let Some(name) = String::from_utf8(name).ok().filter(|name| !is_reserved_name(name)) else { continue };
-            let (path, is_dir) = (format!("{path}{name}"), what == What::Dir);
-            if old.ignores(&path, is_dir) {
-                // A `.env` travels anyway.
-                if !new.ignores(&path, is_dir) && (is_dir || !paths::is_env(&path)) {
-                    self.out.push(path);
+
+        let (old, new) = if same_above && is.as_deref() == comes {
+            if !deeper {
+                return Ok(());
+            }
+            let next = match is.as_deref() {
+                Some(text) => old.with(path, text),
+                None => old.clone(),
+            };
+            (next.clone(), next)
+        } else {
+            let next_old = match is.as_deref() {
+                Some(text) => old.with(path, text),
+                None => old.clone(),
+            };
+            let next_new = match comes {
+                Some(text) => new.with(path, text),
+                None => new.clone(),
+            };
+            (next_old, next_new)
+        };
+
+        let same_here = Arc::ptr_eq(&old, &new);
+        let mut subdirs = Vec::new();
+        let mut buf = String::with_capacity(path.len() + 64);
+        buf.push_str(path);
+
+        if same_here {
+            // Nothing directly in `dir` can be uncovered; only descend toward deeper `coming` keys.
+            if depth < MOST_DIRS {
+                if let Some(children) = direct_coming_children(&self.keys, path) {
+                    for child in children {
+                        if matches!(child, "." | "..") || is_reserved_name(child) {
+                            continue;
+                        }
+                        buf.truncate(path.len());
+                        buf.push_str(child);
+                        if old.ignores(&buf, true) {
+                            continue;
+                        }
+                        match disk::stat(dir, child) {
+                            Ok(Some((What::Dir, _))) => subdirs.push(buf.clone()),
+                            Ok(_) | Err(Errno::NAMETOOLONG | Errno::INVAL) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                } else {
+                    let list = match list {
+                        Some(list) => list,
+                        None => disk::list(dir)?,
+                    };
+                    for (raw, what, _) in list {
+                        if what != What::Dir {
+                            continue;
+                        }
+                        let Ok(name) = std::str::from_utf8(&raw) else { continue };
+                        if !has_child_coming(&self.keys, path, name) || is_reserved_name(name) {
+                            continue;
+                        }
+                        buf.truncate(path.len());
+                        buf.push_str(name);
+                        if !old.ignores(&buf, true) {
+                            subdirs.push(buf.clone());
+                        }
+                    }
                 }
-            } else if is_dir && depth < MOST_DIRS {
-                let looked = match disk::open_dir(dir, &name) {
-                    Ok(Some(below)) => self.dir(below.as_fd(), &format!("{path}/"), &old, &new, depth + 1),
-                    other => other.map(drop),
-                };
-                match looked {
-                    Err(e @ (Errno::MFILE | Errno::NFILE | Errno::NOMEM)) => return Err(e),
-                    // It may open again, and by then nobody knows any more what was ignored in it.
-                    Err(_) => self.out.push(path),
-                    Ok(()) => {}
+            }
+        } else {
+            let list = match list {
+                Some(list) => list,
+                None => disk::list(dir)?,
+            };
+            for (raw, what, _) in list {
+                let Ok(name) = std::str::from_utf8(&raw) else { continue };
+                if is_reserved_name(name) {
+                    continue;
+                }
+                let is_dir = what == What::Dir;
+                buf.truncate(path.len());
+                buf.push_str(name);
+                if old.ignores(&buf, is_dir) {
+                    // A `.env` travels anyway.
+                    if !new.ignores(&buf, is_dir) && (is_dir || !paths::is_env(&buf)) {
+                        out.push(buf.clone());
+                    }
+                } else if is_dir && depth < MOST_DIRS {
+                    subdirs.push(buf.clone());
                 }
             }
         }
+
+        if subdirs.len() <= 1 {
+            for entry_path in subdirs {
+                self.enter(dir, path.len(), entry_path, &old, &new, depth, out)?;
+            }
+        } else {
+            let results: rustix::io::Result<Vec<Vec<String>>> = subdirs
+                .into_par_iter()
+                .map(|entry_path| {
+                    let mut sub_out = Vec::new();
+                    self.enter(dir, path.len(), entry_path, &old, &new, depth, &mut sub_out)?;
+                    Ok(sub_out)
+                })
+                .collect();
+            for sub in results? {
+                out.extend(sub);
+            }
+        }
         Ok(())
+    }
+
+    fn enter(&self, dir: BorrowedFd, parent_len: usize, mut entry_path: String, old: &Arc<Ignore>, new: &Arc<Ignore>, depth: usize, out: &mut Vec<String>) -> rustix::io::Result<()> {
+        let looked = match disk::open_dir(dir, &entry_path[parent_len..]) {
+            Ok(Some(below)) => {
+                entry_path.push('/');
+                let res = self.dir(below.as_fd(), &entry_path, old, new, depth + 1, out);
+                entry_path.pop();
+                res
+            }
+            other => other.map(drop),
+        };
+        match looked {
+            Err(e @ (Errno::MFILE | Errno::NFILE | Errno::NOMEM)) => Err(e),
+            // It may open again, and by then nobody knows any more what was ignored in it.
+            Err(_) => {
+                out.push(entry_path);
+                Ok(())
+            }
+            Ok(()) => Ok(()),
+        }
     }
 }
 
@@ -530,7 +714,38 @@ mod tests {
             assert_eq!(got, want);
             assert!(got.contains(&"locked_dir".to_string()));
             assert!(got.contains(&"locked_rules".to_string()));
+
+            // Nested coming targeting inside the unreadable dir must also mark it private.
+            let coming_nested_locked = HashMap::from([("locked_dir/inner/", true)]);
+            let got_locked = sorted(uncovered(root_fd.as_fd(), new_fd.as_fd(), &coming_nested_locked).unwrap());
+            assert_eq!(got_locked, vec!["locked_dir".to_string()]);
         }
+
+        // Case D2: non-ASCII dir, prefix-adjacent sibling dirs, ignored dir, file-as-dir, missing dir.
+        for p in ["ä/sub/hide.tmp", "a-b/x.tmp", "a/c/y.tmp", "a0/z.tmp", "ignored_dir/sub/w.tmp"] {
+            let full = r.join(p);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, "data").unwrap();
+        }
+        fs::write(r.join(".gitignore"), "*.log\nignored_dir/\n").unwrap();
+        for d in ["ä/sub", "a-b", "a/c", "a0", "ignored_dir/sub"] {
+            fs::write(r.join(d).join(".gitignore"), "*.tmp\n").unwrap();
+            fs::create_dir_all(n.join(d)).unwrap();
+            fs::write(n.join(d).join(".gitignore"), "").unwrap();
+        }
+        let coming_d2 = HashMap::from([
+            ("ä/sub/", true),
+            ("a-b/", true),
+            ("a/c/", true),
+            ("a0/", true),
+            ("ignored_dir/sub/", true),
+            ("a.log/sub/", true),
+            ("missing/sub/", true),
+        ]);
+        assert_eq!(
+            sorted(uncovered(root_fd.as_fd(), new_fd.as_fd(), &coming_d2).unwrap()),
+            sorted(ref_uncovered(root_fd.as_fd(), new_fd.as_fd(), &coming_d2).unwrap()),
+        );
 
         // Case E: randomized differential test with deterministic seed.
         let seed: u64 = 0x51a7_9e3b_c4d2_10f8;

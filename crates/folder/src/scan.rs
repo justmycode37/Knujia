@@ -81,30 +81,87 @@ fn is_cache(dir: BorrowedFd) -> bool {
     disk::read_prefix(dir, "CACHEDIR.TAG", TAG.len()).is_ok_and(|tag| tag.is_some_and(|(_, text)| text.starts_with(TAG)))
 }
 
+fn is_clean_rel_path(path: &str) -> bool {
+    !path.is_empty() && !path.starts_with('/') && !path.ends_with('/') && !path.contains("//") && !path.split('/').any(|part| matches!(part, "." | ".."))
+}
+
 /// Whether a scan would pass over a new file.
 pub fn is_ignored(root: BorrowedFd, path: &str, private: &HashMap<String, String>, seals: bool) -> bool {
+    if is_clean_rel_path(path) {
+        return is_ignored_clean(root, path, private, seals);
+    }
     let mut way = Way::new(root);
     let mut ignore = Ignore::defaults();
-    let ends = path.match_indices('/').map(|(i, _)| i).chain([path.len()]);
     let mut start = 0;
-    for end in ends {
-        if let Ok(Some((dir, _))) = way.to(&path[..end])
-            && let Ok(Some((_, rules))) = disk::read(dir, ".gitignore")
+    for end in path.match_indices('/').map(|(i, _)| i).chain([path.len()]) {
+        let loc = way.to(&path[..end]).ok().flatten();
+        if start > 0 && loc.is_some_and(|(dir, _)| is_cache(dir)) {
+            return true;
+        }
+        if let Some((dir, _)) = loc
+            && let Ok(Some((_, rules))) = disk::read_raw(dir, ".gitignore")
         {
             ignore = ignore.with(&path[..start], &rules);
-        }
-        if start > 0 && way.to(&path[..end]).is_ok_and(|to| to.is_some_and(|(dir, _)| is_cache(dir))) {
-            return true;
         }
         let is_file = end == path.len();
         if private::is_listed(private, &path[..end]) || !(seals && is_file && is_env(path)) && ignore.ignores(&path[..end], !is_file) {
             return true;
         }
         if !(seals && is_file && !is_mine(path))
-            && let Ok(Some((dir, name))) = way.to(&path[..end])
+            && let Some((dir, name)) = loc
             && private::is_secret(dir, name)
         {
             return true;
+        }
+        start = end + 1;
+    }
+    false
+}
+
+/// Single-pass walk for clean relative paths, reusing each opened directory descriptor and
+/// avoiding redundant `stat` calls on intermediate directory segments.
+fn is_ignored_clean(root: BorrowedFd, path: &str, private: &HashMap<String, String>, seals: bool) -> bool {
+    let mut ignore = Ignore::defaults();
+    let mut open = None;
+    let mut present = true;
+    let mut start = 0;
+    for end in path.match_indices('/').map(|(i, _)| i).chain([path.len()]) {
+        let dir = present.then(|| open.as_ref().map_or(root, AsFd::as_fd));
+        if let Some(dir) = dir {
+            if start > 0 && is_cache(dir) {
+                return true;
+            }
+            if let Ok(Some((_, rules))) = disk::read_raw(dir, ".gitignore") {
+                ignore = ignore.with(&path[..start], &rules);
+            }
+        }
+        let is_file = end == path.len();
+        if private::is_listed(private, &path[..end]) || !(seals && is_file && is_env(path)) && ignore.ignores(&path[..end], !is_file) {
+            return true;
+        }
+        if let Some(dir) = dir {
+            let name = &path[start..end];
+            if is_file {
+                if !(seals && !is_mine(path)) && private::is_secret(dir, name) {
+                    return true;
+                }
+            } else {
+                if is_secret(name) {
+                    return true;
+                }
+                let next = match disk::stat(dir, name) {
+                    Ok(Some((What::Dir, _))) => disk::open_dir(dir, name).ok().flatten(),
+                    Ok(Some((What::File(_), _))) => {
+                        if private::is_secret(dir, name) {
+                            return true;
+                        }
+                        None
+                    }
+                    _ => None,
+                };
+                present = next.is_some();
+                open = next;
+            }
         }
         start = end + 1;
     }

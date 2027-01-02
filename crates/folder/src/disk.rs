@@ -299,7 +299,12 @@ pub fn read_prefix(at: BorrowedFd, name: &str, max: usize) -> Io<Option<(Kind, V
                 let want = (max - data.len()).min(buf.len());
                 match file.read(&mut buf[..want]) {
                     Ok(0) => break,
-                    Ok(n) => data.extend_from_slice(&buf[..n]),
+                    Ok(n) => {
+                        if data.len() as u64 + n as u64 > MAX_FILE {
+                            return Err(Errno::FBIG);
+                        }
+                        data.extend_from_slice(&buf[..n]);
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(e) => return Err(Errno::from_io_error(&e).unwrap_or(Errno::IO)),
                 }
