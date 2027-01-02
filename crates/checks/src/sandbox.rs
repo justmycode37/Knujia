@@ -235,9 +235,13 @@ fn live_in(command: &mut Command, whose: &Path) -> Result<()> {
     Ok(())
 }
 
+fn temporary_name(real: &Path) -> String {
+    format!("kn-{}", &Hash::of(real.as_os_str().as_encoded_bytes()).to_string()[..8])
+}
+
 /// Lead Apple's libraries to the TMPDIR of whoever works for this directory, and to their caches.
 pub(crate) fn temporary_links(whose: &Path) -> Vec<PathBuf> {
-    let name = format!("kn-{}", &Hash::of(real_path(whose).as_os_str().as_encoded_bytes()).to_string()[..8]);
+    let name = temporary_name(&real_path(whose));
     system::temporary().iter().map(|place| place.join(&name)).collect()
 }
 
@@ -274,9 +278,10 @@ mod system {
     /// Services that nobody offers. Our walls allow the first, and one with a mark behind it. The
     /// others are refused, like whatever they don't name.
     const WALLS: &str = "knujia.walls";
-    const REFUSED: &str = "knujia.refused";
+    const WALLS_C: &CStr = c"knujia.walls";
+    const REFUSED: &CStr = c"knujia.refused";
     /// The walls of older hubs refuse the one above and allow all others. This tells them from ours.
-    const NOBODY: &str = "knujia.nobody";
+    const NOBODY: &CStr = c"knujia.nobody";
 
     /// What the system does for whoever asks happens outside of the walls. So these are the only ones.
     const SERVICES: [&str; 11] = [
@@ -307,7 +312,7 @@ mod system {
     }
 
     pub fn walled(pid: c_int) -> bool {
-        marked(pid, WALLS, REFUSED)
+        is_sandboxed(pid) && marked_cstr(pid, WALLS_C, REFUSED)
     }
 
     pub fn confine(command: &mut Command, walls: &Walls) -> Result<()> {
@@ -438,19 +443,73 @@ mod system {
     /// Whatever was started behind walls can't leave them, so that is how it is found, even when it has
     /// left its process group and its parent is gone. Files would say less: others may be allowed to
     /// write exactly there, and what vanishes between two questions is refused to everybody.
+    #[cfg(test)]
     pub fn belongs(pid: i32, whose: &Path) -> bool {
-        marked(pid, &mark(whose), NOBODY)
+        is_sandboxed(pid) && marked_cstr(pid, &CString::new(mark(whose)).unwrap_or_default(), NOBODY)
     }
 
-    fn marked(pid: c_int, mark: &str, refused: &str) -> bool {
-        let is_refused = |service: &str| {
-            let service = CString::new(service).unwrap_or_default();
-            // SAFETY: a name is what this kind of question takes, and both texts live until it is answered.
-            unsafe { sandbox_check(pid, c"mach-lookup".as_ptr(), SERVICE, service.as_ptr()) }
-        };
+    pub struct Marks(Vec<CString>);
+
+    impl Marks {
+        pub fn of(paths: &[PathBuf]) -> Marks {
+            Marks(paths.iter().map(|path| CString::new(mark(path)).unwrap_or_default()).collect())
+        }
+
+        fn matches(&self, pid: c_int) -> bool {
+            // Fast-reject lax or older sandboxes once before checking multiple marks.
+            if self.0.len() > 1 && is_refused(pid, NOBODY) != 1 {
+                return false;
+            }
+            self.0.iter().any(|mark| marked_cstr(pid, mark, NOBODY))
+        }
+    }
+
+    fn is_sandboxed(pid: c_int) -> bool {
+        // SAFETY: asks about `pid`, with no operation and so without further arguments.
+        unsafe { sandbox_check(pid, std::ptr::null(), 0) == 1 }
+    }
+
+    fn is_refused(pid: c_int, service: &CStr) -> c_int {
+        // SAFETY: a name is what this kind of question takes, and both texts live until it is answered.
+        unsafe { sandbox_check(pid, c"mach-lookup".as_ptr(), SERVICE, service.as_ptr()) }
+    }
+
+    fn marked_cstr(pid: c_int, mark: &CStr, refused: &CStr) -> bool {
         // Other sandboxes refuse both or none. Whoever has ended is refused everything, so the last
         // answer shows that it was still there.
-        [mark, refused, mark].map(is_refused) == [0, 1, 0]
+        is_refused(pid, mark) == 0 && is_refused(pid, refused) == 1 && is_refused(pid, mark) == 0
+    }
+
+    pub fn sweep_once(marks: &Marks) -> bool {
+        let mut found = false;
+        let gate = match marks.0.as_slice() {
+            [single] => single.as_c_str(),
+            _ => WALLS_C,
+        };
+        for pid in own_processes().into_iter().filter(|pid| *pid > 1) {
+            if !is_sandboxed(pid) || is_refused(pid, gate) != 0 {
+                continue;
+            }
+            // Held before the question: if it ends now, the signal reaches nobody, whoever gets its number.
+            let Some(process) = Process::of(pid) else { continue };
+            if marks.matches(pid) {
+                found = true;
+                process.kill();
+            }
+        }
+        found
+    }
+
+    fn own_processes() -> Vec<i32> {
+        // PROC_UID_ONLY, which `libc` doesn't expose.
+        const PROC_UID_ONLY: u32 = 4;
+        let mut pids = vec![0i32; 16 << 10];
+        // SAFETY: the kernel writes no more than the size it is given.
+        let bytes = unsafe {
+            libc::proc_listpids(PROC_UID_ONLY, rustix::process::geteuid().as_raw(), pids.as_mut_ptr().cast(), size_of_val(&*pids) as c_int)
+        };
+        pids.truncate(bytes.max(0) as usize / size_of::<i32>());
+        pids
     }
 
     pub fn processes() -> Vec<i32> {
@@ -502,8 +561,9 @@ mod system {
     use knujia_core::err;
     use rustix::fd::{AsRawFd, FromRawFd, OwnedFd};
     use rustix::fs::{Mode, OFlags};
-    use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
+    use rustix::process::{Pid, PidfdFlags, Signal, geteuid, pidfd_open, pidfd_send_signal};
     use std::io::Error;
+    use std::os::unix::fs::MetadataExt;
     use std::os::unix::process::CommandExt;
 
     const READ: u64 = 0b1101;
@@ -686,14 +746,49 @@ mod system {
         u64::from_le_bytes(std::array::from_fn(|i| hash[i])) >> 2
     }
 
-    pub fn belongs(pid: i32, whose: &Path) -> bool {
-        let limits = std::fs::read_to_string(format!("/proc/{pid}/limits")).unwrap_or_default();
-        let mark = mark(whose).to_string();
-        limits.lines().find_map(|line| line.strip_prefix("Max file locks")).is_some_and(|line| line.split_whitespace().nth(1) == Some(&mark))
+    pub struct Marks(Vec<u64>);
+
+    impl Marks {
+        pub fn of(paths: &[PathBuf]) -> Marks {
+            let mut marks: Vec<u64> = paths.iter().map(PathBuf::as_path).map(mark).collect();
+            marks.sort_unstable();
+            marks.dedup();
+            Marks(marks)
+        }
+
+        fn matches(&self, pid: i32) -> bool {
+            let Ok(limits) = std::fs::read_to_string(format!("/proc/{pid}/limits")) else { return false };
+            let Some(hard) = limits.lines().find_map(|line| line.strip_prefix("Max file locks")).and_then(|line| line.split_whitespace().nth(1)) else {
+                return false;
+            };
+            hard.parse::<u64>().is_ok_and(|limit| self.0.binary_search(&limit).is_ok())
+        }
     }
 
-    pub fn processes() -> Vec<i32> {
-        std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect()
+    fn is_zombie(pid: i32) -> bool {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { return false };
+        stat.rsplit_once(')').is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
+    }
+
+    pub fn sweep_once(marks: &Marks) -> bool {
+        let mut found = false;
+        let euid = geteuid().as_raw();
+        for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+            let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<i32>().ok()).filter(|pid| *pid > 1) else {
+                continue;
+            };
+            // Skip processes owned by other users before opening a pidfd or reading /proc/{pid}/limits.
+            if !entry.metadata().is_ok_and(|meta| meta.uid() == euid) {
+                continue;
+            }
+            // Held before reading limits: if it ends now, the signal reaches nobody, whoever gets its number.
+            let Some(process) = Process::of(pid) else { continue };
+            if marks.matches(pid) && !is_zombie(pid) {
+                found = true;
+                process.kill();
+            }
+        }
+        found
     }
 
     /// Threads count too: "0.20 0.18 0.12 1/80 11206".
@@ -718,33 +813,40 @@ mod system {
 
 pub use system::inside;
 pub(crate) use system::give_up_rights;
-use system::{belongs, processes};
 
 /// Ends everything that runs for a directory ([`Walls::whose`]), also what has left its process group.
 pub fn sweep(whose: &Path) {
-    let whose = &real_path(whose);
+    sweep_paths(std::iter::once(whose));
+}
+
+/// Ends everything that runs for any of these directories, in one pass over the process table.
+pub fn sweep_many(dirs: &[PathBuf]) {
+    sweep_paths(dirs.iter().map(PathBuf::as_path));
+}
+
+fn sweep_paths<'a>(dirs: impl IntoIterator<Item = &'a Path>) {
+    let mut paths: Vec<PathBuf> = dirs.into_iter().map(real_path).collect();
+    if paths.is_empty() {
+        return;
+    }
+    if paths.len() > 1 {
+        paths.sort_unstable();
+        paths.dedup();
+    }
+    let marks = system::Marks::of(&paths);
     // Until nobody is found: a signal takes a moment, and one of them may just have started another.
     for _ in 0..1000 {
-        let mut found = false;
-        for pid in processes().into_iter().filter(|pid| *pid > 1) {
-            // Held before the question: if it ends now, the signal reaches nobody, whoever gets its number.
-            if let Some(process) = system::Process::of(pid).filter(|_| belongs(pid, whose)) {
-                found = true;
-                process.kill();
-            }
-        }
-        if !found {
+        if !system::sweep_once(&marks) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    temporary_links(whose).iter().for_each(|link| _ = fs::remove_file(link));
-}
-
-/// Ends everything that runs for any of these directories.
-pub fn sweep_many(dirs: &[PathBuf]) {
-    for dir in dirs {
-        sweep(dir);
+    let temporary = system::temporary();
+    if !temporary.is_empty() {
+        for whose in &paths {
+            let name = temporary_name(whose);
+            temporary.iter().for_each(|place| _ = fs::remove_file(place.join(&name)));
+        }
     }
 }
 
@@ -792,7 +894,7 @@ mod tests {
 
         #[cfg(target_os = "macos")]
         fn belongs(&self, whose: &Path) -> bool {
-            belongs(self.0.id() as i32, &real_path(whose))
+            system::belongs(self.0.id() as i32, &real_path(whose))
         }
 
         /// What [`inside`] says in there.
@@ -875,11 +977,11 @@ mod tests {
         let free = Sleeper::new(Command::new("/usr/bin/env"));
         assert!(!free.is_inside() && !free.belongs(&ann));
         // Everybody on this computer, with the real App Sandbox among them, and whoever has ended.
-        let found: Vec<i32> = processes().into_iter().filter(|pid| belongs(*pid, &real_path(&ann))).collect();
+        let found: Vec<i32> = system::processes().into_iter().filter(|pid| system::belongs(*pid, &real_path(&ann))).collect();
         assert_eq!(found, [anns.0.id() as i32]);
         let number = anns.0.id() as i32;
         drop(anns);
-        assert!(!belongs(number, &real_path(&ann)));
+        assert!(!system::belongs(number, &real_path(&ann)));
         temporary_links(&ann).iter().for_each(|link| _ = fs::remove_file(link));
     }
 
@@ -892,6 +994,7 @@ mod tests {
         unsafe extern "C" {
             fn sandbox_check(pid: libc::c_int, operation: *const libc::c_char, kind: libc::c_int, ...) -> libc::c_int;
         }
+        // SAFETY: asks about `pid`, with no operation and so without further arguments.
         let query = |pid: i32| unsafe { sandbox_check(pid, std::ptr::null(), 0) };
         let dir = tempfile::tempdir().unwrap();
         let ann = dir.path().join("ann");
