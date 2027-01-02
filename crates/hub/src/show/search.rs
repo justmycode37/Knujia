@@ -13,6 +13,7 @@ use memchr::memmem;
 struct Wanted {
     words: Vec<Word>,
     exact: Option<String>,
+    exact_finder: Option<memmem::Finder<'static>>,
 }
 
 struct Word {
@@ -20,6 +21,22 @@ struct Word {
     key: String,
     /// The rarer a word is, the more it says.
     weight: f64,
+    /// Prebuilt matcher for `key.trim_end_matches('*')`.
+    finder: memmem::Finder<'static>,
+}
+
+impl Word {
+    fn new(key: String, weight: f64) -> Word {
+        let finder = memmem::Finder::new(key.trim_end_matches('*')).into_owned();
+        Word { key, weight, finder }
+    }
+}
+
+impl Wanted {
+    fn new(words: Vec<Word>, exact: Option<String>) -> Wanted {
+        let exact_finder = exact.as_deref().map(|s| memmem::Finder::new(s).into_owned());
+        Wanted { words, exact, exact_finder }
+    }
 }
 
 struct Hit {
@@ -51,13 +68,14 @@ pub fn search(look: &Look, what: &str) -> Result<Reply> {
     if keys.is_empty() && look.within.is_empty() {
         return Err(err!("not_found", "There is no word in \"{}\" to look for.", short(what, 80)).status(404).next("Add a word that stands near it, or say where with --path."));
     }
-    let mut wanted = Wanted { words: vec![], exact };
+    let mut words = vec![];
     for key in keys.into_iter().take(12) {
         let count: usize = [Rows::File, Rows::Change, Rows::Task, Rows::Message].iter().map(|kind| look.index.find(*kind, std::slice::from_ref(&key), 2000).map(|f| f.len())).sum::<Result<usize>>()?;
-        wanted.words.push(Word { weight: (8000.0 / (count as f64 + 1.0)).ln().max(0.2), key });
+        words.push(Word::new(key, (8000.0 / (count as f64 + 1.0)).ln().max(0.2)));
     }
     // The rarest first: those are given up last.
-    wanted.words.sort_by(|a, b| b.weight.total_cmp(&a.weight));
+    words.sort_by(|a, b| b.weight.total_cmp(&a.weight));
+    let wanted = Wanted::new(words, exact);
     let (mut hits, more) = in_code(look, &wanted)?;
     if look.within.is_empty() {
         hits.extend(in_texts(look, &wanted)?);
@@ -77,19 +95,40 @@ pub fn search(look: &Look, what: &str) -> Result<Reply> {
 /// Asks for all of the words, then for all but one, then for each alone, until there is enough.
 fn candidates(look: &Look, kind: Rows, wanted: &Wanted, mark: fn(&str) -> String) -> Result<Vec<i64>> {
     let all: Vec<String> = wanted.words.iter().map(|w| mark(&w.key)).collect();
-    let mut sets = vec![all.clone()];
-    // With text in quotes, all of it has to be there.
-    if wanted.exact.is_none() {
-        sets.extend((0..all.len()).rev().map(|i| [&all[..i], &all[i + 1..]].concat()));
-        sets.extend(all.into_iter().map(|key| vec![key]));
-    }
+    let place = if kind == Rows::File { look.place() } else { vec![] };
     let mut found: Vec<i64> = vec![];
-    for keys in sets {
-        let place = if kind == Rows::File { look.place() } else { vec![] };
-        let ids = look.index.find(kind, &[keys, place].concat(), MOST)?;
-        found.extend(ids.into_iter().filter(|id| !found.contains(id)).collect::<Vec<_>>());
-        if found.len() >= MOST / 2 {
-            break;
+    let mut seen: HashSet<i64> = HashSet::new();
+    let mut query: Vec<String> = Vec::with_capacity(all.len() + place.len());
+    let mut ask = |keys: &[String]| -> Result<bool> {
+        query.clear();
+        query.extend_from_slice(keys);
+        query.extend_from_slice(&place);
+        for id in look.index.find(kind, &query, MOST)? {
+            if seen.insert(id) {
+                found.push(id);
+            }
+        }
+        Ok(found.len() >= MOST / 2)
+    };
+    // With text in quotes, all of it has to be there.
+    if !ask(&all)? && wanted.exact.is_none() {
+        let mut subset: Vec<String> = Vec::with_capacity(all.len());
+        let mut done = false;
+        for i in (0..all.len()).rev() {
+            subset.clear();
+            subset.extend_from_slice(&all[..i]);
+            subset.extend_from_slice(&all[i + 1..]);
+            if ask(&subset)? {
+                done = true;
+                break;
+            }
+        }
+        if !done {
+            for key in &all {
+                if ask(std::slice::from_ref(key))? {
+                    break;
+                }
+            }
         }
     }
     found.truncate(MOST);
@@ -102,8 +141,14 @@ fn in_code(look: &Look, wanted: &Wanted) -> Result<(Vec<Hit>, bool)> {
     // Files in which something is called like that.
     let naming = if wanted.exact.is_none() { candidates(look, Rows::File, wanted, words::in_name)? } else { vec![] };
     let is_cut = having.len() == MOST;
-    let named = look.paths(naming.clone())?;
-    let (files, left_out) = look.files(look.paths([naming, having].concat())?)?;
+    let mut paths = look.paths(naming)?;
+    let named: HashSet<String> = paths.iter().cloned().collect();
+    for path in look.paths(having)? {
+        if !named.contains(&path) {
+            paths.push(path);
+        }
+    }
+    let (files, left_out) = look.files(paths)?;
     let mut found: Vec<(f64, File, Vec<usize>)> = files.into_par_iter().filter(|f| is_text(&f.text)).filter_map(|f| in_file(&f, wanted).map(|(score, lines)| (score, f, lines))).collect();
     found.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.path.cmp(&b.1.path)));
     // Finding out what is in a file takes a hundred times longer than looking for words in it, so
@@ -116,28 +161,107 @@ fn in_code(look: &Look, wanted: &Wanted) -> Result<(Vec<Hit>, bool)> {
     Ok((best.into_par_iter().flat_map_iter(|(score, f, lines)| in_best(versions, &f, wanted, score, &lines)).collect(), is_cut || left_out))
 }
 
+/// Returns `text` borrowed if it has no ASCII uppercase bytes, else lowercases into `buf`.
+#[inline]
+fn ascii_lower<'a>(text: &'a str, buf: &'a mut String) -> &'a str {
+    if !text.as_bytes().iter().any(u8::is_ascii_uppercase) {
+        return text;
+    }
+    buf.clear();
+    buf.push_str(text);
+    buf.make_ascii_lowercase();
+    buf.as_str()
+}
+
+/// Borrows `text` when it contains no ASCII uppercase bytes; otherwise allocates a lowercased copy.
+#[inline]
+fn ascii_lower_cow(text: &str) -> Cow<'_, str> {
+    if !text.as_bytes().iter().any(u8::is_ascii_uppercase) { Cow::Borrowed(text) } else { Cow::Owned(text.to_ascii_lowercase()) }
+}
+
+/// The 1-based `one_based`-th line of `text`, matching `str::lines().nth(one_based - 1)`.
+fn nth_line(text: &str, one_based: usize) -> &str {
+    let bytes = text.as_bytes();
+    let start = if one_based <= 1 {
+        0
+    } else {
+        match memchr::memchr_iter(b'\n', bytes).nth(one_based - 2) {
+            Some(nl) => nl + 1,
+            None => return "",
+        }
+    };
+    if start >= bytes.len() {
+        return "";
+    }
+    match memchr::memchr(b'\n', &bytes[start..]) {
+        Some(off) => {
+            let line = &text[start..start + off];
+            line.strip_suffix('\r').unwrap_or(line)
+        }
+        None => &text[start..],
+    }
+}
+
 /// The best line of a file, and what is called like that or said to be that, which says more.
 fn in_best(versions: &Versions, f: &File, wanted: &Wanted, score: f64, lines: &[usize]) -> Vec<Hit> {
     let file = f.read(versions);
     let symbols = &file.outline;
     // Neither tests nor imports are where something is done.
     let aside = |is: bool| if is { 0.6 } else { 1.0 };
-    let in_path = weight(&f.path, wanted) * 0.4;
-    let thing = |s: &Symbol| {
-        let name = s.name.rsplit("::").next().unwrap_or_default();
-        let (named, said) = (weight(name, wanted), weight(&format!("{name} {}", s.about), wanted));
-        let line = format!("{}:{}: `{}` {}", leading(&f.path), s.lines.start(), one_line(&s.signature, 100), one_line(&s.about, 60));
-        (said > 0.0).then(|| Hit { score: (said * 1.4 + named * 0.3 + in_path) * aside(is_test(&f.path, &s.name)), place: format!("{} {}", f.path, call(s)), line: line.trim_end().into() })
-    };
-    let mut hits: Vec<Hit> = if wanted.exact.is_none() { symbols.iter().filter_map(thing).collect() } else { vec![] };
-    hits.sort_by(|a, b| b.score.total_cmp(&a.score));
-    hits.truncate(3);
+    let lead = leading(&f.path);
+    let mut hits: Vec<Hit> = Vec::with_capacity(4);
+    if wanted.exact.is_none() && !symbols.is_empty() && !wanted.words.is_empty() {
+        let in_path = weight(&f.path, wanted) * 0.4;
+        // Keep only the top 3 `(score, symbol_index)` with stable tie-breaking so we never format discarded symbols.
+        let mut top: [(f64, usize); 3] = [(0.0, 0); 3];
+        let mut top_len = 0usize;
+        let mut name_buf = String::new();
+        let mut about_buf = String::new();
+        for (idx, s) in symbols.iter().enumerate() {
+            let name = s.name.rsplit("::").next().unwrap_or_default();
+            let name_small = ascii_lower(name, &mut name_buf);
+            let about_small = if s.about.is_empty() { "" } else { ascii_lower(&s.about, &mut about_buf) };
+            let (mut named, mut said) = (0.0, 0.0);
+            for w in &wanted.words {
+                if has_word(name, name_small, &w.finder) {
+                    named += w.weight;
+                    said += w.weight;
+                } else if !s.about.is_empty() && has_word(&s.about, about_small, &w.finder) {
+                    said += w.weight;
+                }
+            }
+            if said <= 0.0 {
+                continue;
+            }
+            let raw = said * 1.4 + named * 0.3 + in_path;
+            if top_len == 3 && raw >= 0.0 && !raw.total_cmp(&top[2].0).is_gt() {
+                continue;
+            }
+            let sym_score = raw * aside(is_test(&f.path, &s.name));
+            if top_len == 3 && !sym_score.total_cmp(&top[2].0).is_gt() {
+                continue;
+            }
+            let pos = (0..top_len).find(|&p| sym_score.total_cmp(&top[p].0).is_gt()).unwrap_or(top_len);
+            if top_len < 3 {
+                top_len += 1;
+            }
+            for p in (pos + 1..top_len).rev() {
+                top[p] = top[p - 1];
+            }
+            top[pos] = (sym_score, idx);
+        }
+        for &(sym_score, idx) in &top[..top_len] {
+            let s = &symbols[idx];
+            let line = format!("{lead}:{}: `{}` {}", s.lines.start(), one_line(&s.signature, 100), one_line(&s.about, 60));
+            hits.push(Hit { score: sym_score, place: format!("{} {}", f.path, call(s)), line: line.trim_end().into() });
+        }
+    }
     let name = knujia_code::at(symbols, lines[0]).map_or(String::new(), |s| format!(" {}", call(s)));
     let text = f.str();
-    let line = text.lines().nth(lines[0] - 1).unwrap_or_default();
+    let line = nth_line(&text, lines[0]);
     let others = if lines.len() > 1 { format!(" (also {})", some(&lines[1..], 6)) } else { String::new() };
     let place = format!("{}{name}", f.path);
-    hits.push(Hit { score: score * aside(is_test(&f.path, name.trim()) || is_import(line)), place, line: format!("{}:{}{name}: `{}`{others}", leading(&f.path), lines[0], excerpt(line, wanted, 100)) });
+    hits.push(Hit { score: score * aside(is_test(&f.path, name.trim()) || is_import(line)), place, line: format!("{lead}:{}{name}: `{}`{others}", lines[0], excerpt(line, wanted, 100)) });
     hits
 }
 
@@ -147,48 +271,187 @@ const NEAR: usize = 5;
 /// How well a file fits, and the lines for it, the best first.
 fn in_file(f: &File, wanted: &Wanted) -> Option<(f64, Vec<usize>)> {
     let text = f.str();
-    let starts: Vec<usize> = std::iter::once(0).chain(memchr::memchr_iter(b'\n', text.as_bytes()).map(|at| at + 1)).collect();
-    let line = |at: usize| starts.partition_point(|start| *start <= at);
-    if let Some(exact) = &wanted.exact {
-        let mut lines: Vec<usize> = memmem::find_iter(text.as_bytes(), exact).take(500).map(line).collect();
-        lines.dedup();
+    let bytes = text.as_bytes();
+    if let Some(finder) = &wanted.exact_finder {
+        let (mut pos, mut cur_line) = (0usize, 1usize);
+        let mut lines: Vec<usize> = vec![];
+        for at in finder.find_iter(bytes).take(500) {
+            if at > pos {
+                cur_line += memchr::memchr_iter(b'\n', &bytes[pos..at]).count();
+                pos = at;
+            }
+            if lines.last() != Some(&cur_line) {
+                lines.push(cur_line);
+            }
+        }
         return (!lines.is_empty()).then(|| (10.0 + lines.len().min(20) as f64 / 20.0, lines));
     }
-    // The same places in small letters. Only ASCII, so that they stay where they are.
-    let small = text.to_ascii_lowercase();
-    // Which of the words each line has, as bits.
-    let mut has: BTreeMap<usize, u32> = BTreeMap::new();
-    for (i, w) in wanted.words.iter().enumerate() {
-        occurrences(&text, &small, &w.key).take(500).for_each(|at| *has.entry(line(at)).or_default() |= 1 << i);
+    if wanted.words.is_empty() {
+        return None;
     }
-    let sum = |bits: u32| wanted.words.iter().enumerate().filter(|(i, _)| bits >> i & 1 == 1).map(|(_, w)| w.weight).sum::<f64>();
+    // The same places in small letters. Only ASCII, so that they stay where they are.
+    let small = ascii_lower_cow(&text);
     let in_path = weight(&f.path, wanted);
-    let score = |(line, bits): (&usize, &u32)| (sum(has.range(line.saturating_sub(NEAR)..=line + NEAR).fold(0, |all, (_, bits)| all | bits)) + sum(*bits) * 0.3 + in_path * 0.5, *line);
+    // Single-word queries score every hit line identically, so the earliest occurrence always wins.
+    if let [only] = wanted.words.as_slice() {
+        if let Some(at) = occurrences(&text, &small, &only.finder).next() {
+            let line = 1 + memchr::memchr_iter(b'\n', &bytes[..at]).count();
+            return Some((only.weight + only.weight * 0.3 + in_path * 0.5, vec![line]));
+        }
+        return (in_path > 0.0).then(|| (in_path * 0.8, vec![1]));
+    }
+    let mut hits: Vec<(usize, u32)> = vec![];
+    for (i, w) in wanted.words.iter().enumerate() {
+        let bit = 1u32 << i;
+        hits.extend(occurrences(&text, &small, &w.finder).take(500).map(|at| (at, bit)));
+    }
+    if hits.is_empty() {
+        return (in_path > 0.0).then(|| (in_path * 0.8, vec![1]));
+    }
+    // Sort by byte offset so a single monotonic `memchr('\n')` pass converts all offsets to lines in place.
+    hits.sort_by_key(|&(at, _)| at);
+    let (mut pos, mut cur_line, mut out_len) = (0usize, 1usize, 0usize);
+    for idx in 0..hits.len() {
+        let (at, bit) = hits[idx];
+        if at > pos {
+            cur_line += memchr::memchr_iter(b'\n', &bytes[pos..at]).count();
+            pos = at;
+        }
+        if out_len > 0 && hits[out_len - 1].0 == cur_line {
+            hits[out_len - 1].1 |= bit;
+        } else {
+            hits[out_len] = (cur_line, bit);
+            out_len += 1;
+        }
+    }
+    hits.truncate(out_len);
+    let sum = |mut bits: u32| -> f64 {
+        let mut total = 0.0;
+        while bits != 0 {
+            let i = bits.trailing_zeros() as usize;
+            total += wanted.words[i].weight;
+            bits &= bits - 1;
+        }
+        total
+    };
+    let path_bonus = in_path * 0.5;
+    let mut counts = [0u32; 32];
+    let mut window_bits = 0u32;
+    let (mut lo, mut hi) = (0usize, 0usize);
+    let mut best: Option<(f64, usize)> = None;
     // Of lines that are as good, the first.
-    let best = has.iter().map(score).reduce(|best, next| if next.0 > best.0 + 1e-9 { next } else { best });
+    for &(line, bits) in &hits {
+        let max_line = line.saturating_add(NEAR);
+        while hi < hits.len() && hits[hi].0 <= max_line {
+            let mut b = hits[hi].1;
+            while b != 0 {
+                let k = b.trailing_zeros() as usize;
+                if counts[k] == 0 {
+                    window_bits |= 1u32 << k;
+                }
+                counts[k] += 1;
+                b &= b - 1;
+            }
+            hi += 1;
+        }
+        let min_line = line.saturating_sub(NEAR);
+        while hits[lo].0 < min_line {
+            let mut b = hits[lo].1;
+            while b != 0 {
+                let k = b.trailing_zeros() as usize;
+                counts[k] -= 1;
+                if counts[k] == 0 {
+                    window_bits &= !(1u32 << k);
+                }
+                b &= b - 1;
+            }
+            lo += 1;
+        }
+        let score = sum(window_bits) + sum(bits) * 0.3 + path_bonus;
+        match best {
+            None => best = Some((score, line)),
+            Some((best_score, _)) if score > best_score + 1e-9 => best = Some((score, line)),
+            _ => {}
+        }
+    }
     let (score, line) = best.or_else(|| (in_path > 0.0).then_some((in_path * 0.8, 1)))?;
     Some((score, vec![line]))
 }
 
+/// Whether byte offset `at` starts a word (or camelCase / post-digit subword) in `text`.
+#[inline]
+fn is_word_start(text: &str, at: usize) -> bool {
+    if at == 0 {
+        return true;
+    }
+    let bytes = text.as_bytes();
+    let prev = bytes[at - 1];
+    if prev < 0x80 {
+        if !prev.is_ascii_alphanumeric() || prev.is_ascii_digit() {
+            return true;
+        }
+        if !prev.is_ascii_lowercase() {
+            return false;
+        }
+        match bytes.get(at).copied() {
+            Some(b) if b < 0x80 => b.is_ascii_uppercase(),
+            Some(_) => text[at..].starts_with(char::is_uppercase),
+            None => false,
+        }
+    } else {
+        let before = text[..at].chars().next_back().unwrap_or(' ');
+        !before.is_alphanumeric() || before.is_numeric() || (before.is_lowercase() && text[at..].starts_with(char::is_uppercase))
+    }
+}
+
 /// Where a word begins in a text, also as a part of a name. `small` is the text in small letters.
-fn occurrences<'t>(text: &'t str, small: &'t str, key: &'t str) -> impl Iterator<Item = usize> + 't {
-    let key = key.trim_end_matches('*');
-    memmem::find_iter(small.as_bytes(), key).filter(move |at| {
-        let before = text[..*at].chars().next_back().unwrap_or(' ');
-        !before.is_alphanumeric() || text[*at..].starts_with(char::is_uppercase) && before.is_lowercase() || before.is_numeric()
-    })
+fn occurrences<'t, 'f: 't>(text: &'t str, small: &'t str, finder: &'f memmem::Finder<'static>) -> impl Iterator<Item = usize> + 't {
+    finder.find_iter(small.as_bytes()).filter(move |&at| is_word_start(text, at))
+}
+
+#[inline]
+fn has_word(text: &str, small: &str, finder: &memmem::Finder<'static>) -> bool {
+    occurrences(text, small, finder).next().is_some()
 }
 
 /// How much of what is wanted is in a text.
 fn weight(text: &str, wanted: &Wanted) -> f64 {
-    let small = text.to_ascii_lowercase();
-    wanted.words.iter().filter(|w| occurrences(text, &small, &w.key).next().is_some()).map(|w| w.weight).sum()
+    let small = ascii_lower_cow(text);
+    wanted.words.iter().filter(|w| has_word(text, &small, &w.finder)).map(|w| w.weight).sum()
+}
+
+/// Weights for `a`, `b`, and `"{a} {b}"` in one pass without concatenating them.
+fn weight_parts(a: &str, b: &str, wanted: &Wanted) -> (f64, f64, f64) {
+    let a_small = ascii_lower_cow(a);
+    let b_small = ascii_lower_cow(b);
+    let (mut wa, mut wb, mut wboth) = (0.0, 0.0, 0.0);
+    for w in &wanted.words {
+        let in_a = has_word(a, &a_small, &w.finder);
+        let in_b = has_word(b, &b_small, &w.finder);
+        if in_a {
+            wa += w.weight;
+        }
+        if in_b {
+            wb += w.weight;
+        }
+        if in_a || in_b {
+            wboth += w.weight;
+        }
+    }
+    (wa, wb, wboth)
 }
 
 /// The part of a text that has the words.
 fn excerpt(text: &str, wanted: &Wanted, most: usize) -> String {
-    let small = text.to_ascii_lowercase();
-    let first = wanted.exact.as_ref().and_then(|exact| text.find(exact.as_str())).or_else(|| wanted.words.iter().find_map(|w| occurrences(text, &small, &w.key).next())).unwrap_or(0);
+    let first = wanted
+        .exact_finder
+        .as_ref()
+        .and_then(|finder| finder.find(text.as_bytes()))
+        .or_else(|| {
+            let small = ascii_lower_cow(text);
+            wanted.words.iter().find_map(|w| occurrences(text, &small, &w.finder).next())
+        })
+        .unwrap_or(0);
     // As much before it as after it, if there is that much.
     let start = if text.len() <= most { 0 } else { text.floor_char_boundary(first.saturating_sub(most / 3)) };
     let start = if start == 0 { 0 } else { start + text[start..].find(' ').filter(|gap| start + gap < first).map_or(0, |gap| gap + 1) };
@@ -198,11 +461,17 @@ fn excerpt(text: &str, wanted: &Wanted, most: usize) -> String {
 fn in_texts(look: &Look, wanted: &Wanted) -> Result<Vec<Hit>> {
     let mut hits = vec![];
     let mut add = |scale: f64, head: String, title: &str, text: String| {
-        let has_exact = |text: &str| wanted.exact.as_ref().is_none_or(|exact| text.contains(exact.as_str()));
-        if has_exact(title) || has_exact(&text) {
-            let score = if wanted.exact.is_none() { weight(&format!("{title} {text}"), wanted) * scale } else { 10.0 };
+        let has_exact = |text: &str| wanted.exact_finder.as_ref().is_none_or(|finder| finder.find(text.as_bytes()).is_some());
+        let title_exact = has_exact(title);
+        if title_exact || has_exact(&text) {
+            let (score, use_title_only) = if wanted.exact.is_none() {
+                let (w_title, w_text, w_both) = weight_parts(title, &text, wanted);
+                (w_both * scale, w_title >= w_text)
+            } else {
+                (10.0, title_exact && weight(title, wanted) >= weight(&text, wanted))
+            };
             // What it is about, and if that isn't what was asked for, the part that is.
-            let part = if weight(title, wanted) >= weight(&text, wanted) && has_exact(title) { String::new() } else { format!(" `{}`", excerpt(&text, wanted, 100)) };
+            let part = if use_title_only { String::new() } else { format!(" `{}`", excerpt(&text, wanted, 100)) };
             hits.push(Hit { score, place: head.clone(), line: format!("{head}{}{part}", one_line(title, 90)) });
         }
     };
@@ -713,15 +982,24 @@ mod tests {
     // --- Shared test helpers ---
 
     fn make_wanted(words: &[(&str, f64)], exact: Option<&str>) -> (Wanted, RefWanted) {
-        let prod = Wanted {
-            words: words.iter().map(|(k, w)| Word { key: (*k).into(), weight: *w }).collect(),
-            exact: exact.map(String::from),
-        };
+        let prod = Wanted::new(
+            words.iter().map(|(k, w)| Word::new((*k).into(), *w)).collect(),
+            exact.map(String::from),
+        );
         let reference = RefWanted {
             words: words.iter().map(|(k, w)| RefWord { key: (*k).into(), weight: *w }).collect(),
             exact: exact.map(String::from),
         };
         (prod, reference)
+    }
+
+    #[test]
+    fn nth_line_matches_str_lines_across_line_endings() {
+        for text in ["", "\n", "\r", "\r\n", "a", "a\n", "a\r", "a\r\n", "a\nb\nc", "a\r\nb\r\nc\r", "a\rb\n\nc\r\n"] {
+            for n in 1..=6 {
+                assert_eq!(nth_line(text, n), text.lines().nth(n - 1).unwrap_or_default(), "text={text:?} n={n}");
+            }
+        }
     }
 
     fn make_file(path: &str, content: &str) -> File {
