@@ -204,7 +204,8 @@ impl Server {
         let pid = Pid::take(dir.join("hub.pid"))?;
         // Before anybody can ask us: what is left of a check may be waiting at our port.
         let below = |dir: PathBuf| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path());
-        below(dir.join("slots")).flat_map(below).for_each(|dir| knujia_checks::sweep(&dir));
+        let dirs: Vec<_> = below(dir.join("slots")).flat_map(below).collect();
+        knujia_checks::Slots::sweep_many(&dirs);
         let hub = Arc::new(Hub::open(home)?);
         Ok(Server {
             access: Access::new(hub.people.clone()),

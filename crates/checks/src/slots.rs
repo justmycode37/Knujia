@@ -98,22 +98,29 @@ impl Slots {
         // Whatever an earlier hub had no time to remove has other names.
         let thrown = AtomicU64::new(now() as u64);
         let slots = Slots(Arc::new(Inner { dir, count: count.max(1), person, closed, state: Mutex::default(), freed: Condvar::new(), clones: AtomicBool::new(clones), keep_free, renew: AtomicU64::new(u64::MAX), thrown }));
+        let entries: Vec<_> = fs::read_dir(&slots.0.dir)?.flatten().collect();
+        let paths: Vec<_> = entries.iter().map(|entry| entry.path()).collect();
+        sandbox::sweep_many(&paths);
         let mut idle = vec![];
-        for entry in fs::read_dir(&slots.0.dir)?.flatten() {
-            sandbox::sweep(&entry.path());
+        for (entry, path) in entries.into_iter().zip(paths) {
             let name = entry.file_name().into_string().unwrap_or_default();
             let (number, what) = name.split_once('.').map_or((&*name, None), |(number, what)| (number, Some(what)));
             match number.parse() {
                 // Nobody knows who has worked in `1/`.
                 Ok(number) if (1..=count).contains(&number) && what.is_some() => idle.push(number),
                 _ if name == "trash" => {}
-                _ => _ = slots.throw(&entry.path()),
+                _ => _ = slots.throw(&path),
             }
         }
         idle.sort_unstable();
         idle.dedup();
         slots.0.state.lock().idle = idle;
         Ok(slots)
+    }
+
+    /// Ends everything that still runs behind the walls of any of these slot directories, in one pass.
+    pub fn sweep_many(dirs: &[PathBuf]) {
+        sandbox::sweep_many(dirs);
     }
 
     /// How many bytes always have to stay free, if it isn't [`spare`].
