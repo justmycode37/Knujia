@@ -15,6 +15,8 @@ use knujia_core::paths::{fold_name, is_env, is_reserved_name, is_secret, leading
 use knujia_core::wire::{Blobs, Move};
 use knujia_core::{Hash, Result, err};
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
+#[cfg(not(target_os = "macos"))]
+use rustix::fs::{Dir as RawDir, FileType, SeekFrom};
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::Entry as MapEntry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -192,21 +194,19 @@ impl PushesCache {
             return None;
         }
         let fd = self.open_node(root, node)?;
-        let entries = disk::list(fd).ok()?;
         let mut subdirs = HashSet::new();
         #[cfg(target_os = "macos")]
         let mut has_non_ascii_dirs = false;
-        for (raw_name, what, _) in entries {
-            if matches!(what, What::Dir)
-                && let Ok(name) = String::from_utf8(raw_name)
-            {
+        visit_dir_entries(fd, |name, kind| {
+            if kind == EntryKind::Dir {
                 #[cfg(target_os = "macos")]
                 if !name.is_ascii() {
                     has_non_ascii_dirs = true;
                 }
-                subdirs.insert(name.into_boxed_str());
+                subdirs.insert(Box::from(name));
             }
-        }
+            true
+        })?;
         if self.cached_subdirs + subdirs.len() > MAX_CACHED_SUBDIRS {
             return None;
         }
@@ -218,6 +218,62 @@ impl PushesCache {
         });
         Some(())
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryKind {
+    Dir,
+    Link,
+    Other,
+}
+
+/// Visits UTF-8 entries of `fd` without redundant per-file `statat` calls on Linux, while using
+/// direct `getattrlistbulk` via [`disk::list`] on macOS. Stops early if `visit` returns `false`.
+/// Returns `None` if reading the directory fails.
+#[cfg(target_os = "macos")]
+fn visit_dir_entries(fd: BorrowedFd<'_>, mut visit: impl FnMut(&str, EntryKind) -> bool) -> Option<()> {
+    let entries = disk::list(fd).ok()?;
+    for (raw, what, _) in entries {
+        let Ok(name) = std::str::from_utf8(&raw) else { continue };
+        let kind = match what {
+            What::Dir => EntryKind::Dir,
+            What::File(Kind::Link) => EntryKind::Link,
+            _ => EntryKind::Other,
+        };
+        if !visit(name, kind) {
+            break;
+        }
+    }
+    Some(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn visit_dir_entries(fd: BorrowedFd<'_>, mut visit: impl FnMut(&str, EntryKind) -> bool) -> Option<()> {
+    rustix::fs::seek(fd, SeekFrom::Start(0)).ok()?;
+    let entries = RawDir::read_from(fd).ok()?;
+    for entry in entries {
+        let entry = entry.ok()?;
+        let raw = entry.file_name().to_bytes();
+        if matches!(raw, b"." | b"..") {
+            continue;
+        }
+        let Ok(name) = std::str::from_utf8(raw) else { continue };
+        let kind = match entry.file_type() {
+            FileType::Directory => EntryKind::Dir,
+            FileType::Symlink => EntryKind::Link,
+            FileType::Unknown => match disk::stat(fd, name) {
+                Ok(Some((What::Dir, _))) => EntryKind::Dir,
+                Ok(Some((What::File(Kind::Link), _))) => EntryKind::Link,
+                Ok(Some(_)) => EntryKind::Other,
+                _ => continue,
+            },
+            _ => EntryKind::Other,
+        };
+        if !visit(name, kind) {
+            break;
+        }
+    }
+    Some(())
 }
 
 struct ScanFrame<'a> {
@@ -557,31 +613,34 @@ impl Locked<'_> {
         loop {
             let dir_len = path_buf.len();
             let mut subdirs = Vec::new();
-            for (raw_name, what, _) in disk::list(cur_fd.as_fd()).unwrap_or_default() {
-                if matches!(what, What::Dir) {
-                    if let Ok(name) = String::from_utf8(raw_name)
-                        && !matches!(name.as_str(), "." | "..")
-                    {
-                        subdirs.push(name);
+            let mut found = false;
+            let _ = visit_dir_entries(cur_fd.as_fd(), |name, kind| {
+                if kind == EntryKind::Dir {
+                    if !matches!(name, "." | "..") {
+                        subdirs.push(name.to_string());
                     }
-                    continue;
+                    return true;
                 }
-                let Ok(name) = std::str::from_utf8(&raw_name) else { continue };
                 let in_index = cur_known.is_some_and(|dir| dir.files.get(name).is_some_and(|entry| *entry != Entry::default()));
                 if in_index {
-                    continue;
+                    return true;
                 }
                 path_buf.push('/');
                 path_buf.push_str(name);
                 if has_waits && self.waits.contains_key(path_buf.as_str()) {
                     path_buf.truncate(dir_len);
-                    continue;
+                    return true;
                 }
                 left -= 1;
                 if left == 0 || runs_as_a_link(&path_buf) {
-                    return Some(path_buf);
+                    found = true;
+                    return false;
                 }
                 path_buf.truncate(dir_len);
+                true
+            });
+            if found {
+                return Some(path_buf);
             }
             if !subdirs.is_empty() {
                 stack.push(ScanFrame { fd: cur_fd, dir_len, known: cur_known, subdirs });
