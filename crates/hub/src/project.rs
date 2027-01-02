@@ -176,6 +176,22 @@ const STEPS: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS changes_tree ON changes (tree, id DESC);",
     // Who has read a message, in the order they did, and unread receipts of one message when it is closed or replaced.
     "CREATE INDEX IF NOT EXISTS receipts_message ON receipts (message, read, agent);",
+    // Indexes for checkpoint fallback, unforgotten failed runs with work, closed workspaces per agent,
+    // taken tasks, and chat sender / broadcast lookups. Recreate narrower workspace indexes afterward so
+    // SQLite's unanalyzed tie-breaker keeps preferring them over `workspaces_all_agent`.
+    "CREATE INDEX IF NOT EXISTS checkpoints_tree ON checkpoints (tree, id DESC);
+     CREATE INDEX IF NOT EXISTS check_runs_failed_work ON check_runs (work, id) WHERE NOT forgotten AND (worse OR NOT passed) AND work <> '[]';
+     CREATE INDEX IF NOT EXISTS workspaces_all_agent ON workspaces (agent, id DESC);
+     DROP INDEX IF EXISTS workspaces_task;
+     CREATE INDEX workspaces_task ON workspaces (task, id);
+     DROP INDEX IF EXISTS workspaces_agent;
+     CREATE INDEX workspaces_agent ON workspaces (agent, id) WHERE state IN ('active', 'lost');
+     DROP INDEX IF EXISTS workspaces_active;
+     CREATE INDEX workspaces_active ON workspaces (agent, id) WHERE state = 'active';
+     CREATE INDEX IF NOT EXISTS tasks_taken ON tasks (id) WHERE state = 'taken';
+     CREATE INDEX IF NOT EXISTS messages_sender ON messages (sender, id) WHERE sender <> '';
+     CREATE INDEX IF NOT EXISTS messages_all ON messages (at, id) WHERE target = 'all' AND state <> 'replaced';
+     CREATE INDEX IF NOT EXISTS messages_hub_all ON messages (id DESC) WHERE sender = '' AND target = 'all';",
 ];
 
 pub struct Project {
@@ -657,6 +673,98 @@ mod tests {
                 assert_eq!(all[2], ("Faster", "In src/a.rs.", TaskState::Done));
                 assert_eq!(all[3].2, TaskState::Cancelled);
                 assert_eq!(crate::tasks::unmet(view, TaskId(1))?.len(), 1);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn an_older_project_upgrades_cleanly_with_all_bundled_indexes() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("upgrade.db");
+        let prev_len = STEPS.len() - 1;
+        let old = Db::open(&path, &STEPS[..prev_len]).unwrap();
+        let t = now();
+        let ckpt_tree = Hash::of(b"old-checkpoint-tree");
+        old.write(|db| {
+            db.execute(
+                "INSERT INTO changes (id, hash, tree, kind, agent, model, summary, why, ruled_out, people, detail, at)
+                 VALUES (1, ?1, ?2, 'start', '', '', 'begin', '', '', '', '{}', ?3)",
+                (*EMPTY_TREE, *EMPTY_TREE, t),
+            )?;
+            db.execute(
+                "INSERT INTO agents (name, person, model, session, at, seen, heard, owner)
+                 VALUES ('pat', 1, '', 'sp', ?1, ?1, ?1, 'pat'), ('ann', 0, '', 'sa', ?1, ?1, ?1, 'pat'), ('bob', 0, '', 'sb', ?1, ?1, ?1, 'pat')",
+                (t,),
+            )?;
+            db.execute(
+                "INSERT INTO tasks (title, spec, priority, state, agent, made_by, result, at, updated)
+                 VALUES ('Done', '', 1, 'done', 'bob', 'pat', 'ok', ?1, ?1), ('Active', 'src/a.rs', 1, 'taken', 'bob', 'pat', '', ?1, ?1)",
+                (t,),
+            )?;
+            db.execute(
+                "INSERT INTO workspaces (agent, task, state, base, base_tree, tree, note, conflicts, at, updated)
+                 VALUES ('pat', 1, 'closed', 1, ?1, ?2, '', '[]', ?3, ?3)",
+                (*EMPTY_TREE, ckpt_tree, t),
+            )?;
+            db.execute(
+                "INSERT INTO checkpoints (workspace, base, base_tree, tree, conflicts, note, by_hand, at)
+                 VALUES (1, 1, ?1, ?2, '[]', '', 0, ?3)",
+                (*EMPTY_TREE, ckpt_tree, t),
+            )?;
+            db.execute(
+                "INSERT INTO check_runs (tree, name, run, passed, output, ms, forgotten, at, work, worse)
+                 VALUES (?1, 'test', 'cargo test', 0, 'fail', 10, 0, ?2, '[1]', 0)",
+                (*EMPTY_TREE, t),
+            )?;
+            db.execute(
+                "INSERT INTO messages (sender, target, text, state, at)
+                 VALUES ('', 'all', 'Hub notice', 'said', ?1), ('pat', 'all', 'Team note', 'said', ?1), ('bob', '', '@ann Ready?', 'open', ?1)",
+                (t,),
+            )?;
+            db.execute("INSERT INTO receipts (agent, message, rank, at, read) VALUES ('ann', 3, 1, ?1, ?1)", (t,))?;
+            Ok(())
+        })
+        .unwrap();
+        drop(old);
+
+        let project = Project::open("upgrade", &path).unwrap();
+        project
+            .read(|view| {
+                assert_eq!(view.value::<i64>("PRAGMA user_version", ())?, Some(STEPS.len() as i64));
+                for idx in [
+                    "checkpoints_tree",
+                    "check_runs_failed_work",
+                    "workspaces_all_agent",
+                    "tasks_taken",
+                    "messages_sender",
+                    "messages_all",
+                    "messages_hub_all",
+                ] {
+                    assert!(
+                        view.value::<i64>("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1", (idx,))?.is_some(),
+                        "missing upgraded index {idx}"
+                    );
+                }
+                assert_eq!(crate::talk::told_all(view)?.as_deref(), Some("Hub notice"));
+                assert_eq!(crate::talk::workers_for_test(view, "src/a.rs")?, vec!["bob".to_string()]);
+                assert_eq!(
+                    view.value::<ChangeId>(
+                        "SELECT base FROM checkpoints WHERE tree = ?1 AND workspace IN (SELECT id FROM workspaces WHERE agent = 'pat') ORDER BY id DESC LIMIT 1",
+                        (ckpt_tree,),
+                    )?,
+                    Some(ChangeId(1))
+                );
+                assert_eq!(view.value::<i64>("SELECT count(*) FROM check_runs WHERE NOT forgotten AND (worse OR NOT passed) AND work <> '[]'", ())?, Some(1));
+                // Verify narrower workspace indexes still beat `workspaces_all_agent` on unanalyzed tie-breaks.
+                let plan = |sql: &str| -> Result<String> {
+                    let rows: Vec<(i64, i64, i64, String)> = view.rows(&format!("EXPLAIN QUERY PLAN {sql}"), ())?;
+                    Ok(rows.into_iter().map(|(_, _, _, d)| d).collect::<Vec<_>>().join(" | "))
+                };
+                assert!(plan("SELECT id FROM workspaces WHERE agent = 'ann' AND state = 'active' ORDER BY id DESC")?.contains("workspaces_active"));
+                assert!(plan("SELECT id FROM workspaces WHERE agent = 'ann' AND state IN ('active', 'lost')")?.contains("workspaces_agent"));
+                assert!(plan("SELECT id FROM workspaces WHERE task = 1 AND agent = 'ann' AND state = 'closed'")?.contains("workspaces_task"));
+                assert!(plan("SELECT id FROM workspaces WHERE agent = 'ann' AND review IS NOT NULL ORDER BY id DESC LIMIT 1")?.contains("workspaces_all_agent"));
                 Ok(())
             })
             .unwrap();
