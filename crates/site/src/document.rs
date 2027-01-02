@@ -335,35 +335,17 @@ fn push_escaped_tags(out: &mut String, text: &str) {
             break;
         }
         match bytes[i] {
-            b'&' => {
+            b'&' | b'<' | b'>' | b'"' => {
                 if start < i {
                     out.push_str(&text[start..i]);
                 }
-                out.push_str("&amp;");
-                i += 1;
-                start = i;
-            }
-            b'<' => {
-                if start < i {
-                    out.push_str(&text[start..i]);
-                }
-                out.push_str("&lt;");
-                i += 1;
-                start = i;
-            }
-            b'>' => {
-                if start < i {
-                    out.push_str(&text[start..i]);
-                }
-                out.push_str("&gt;");
-                i += 1;
-                start = i;
-            }
-            b'"' => {
-                if start < i {
-                    out.push_str(&text[start..i]);
-                }
-                out.push_str("&quot;");
+                let esc = match bytes[i] {
+                    b'&' => "&amp;",
+                    b'<' => "&lt;",
+                    b'>' => "&gt;",
+                    _ => "&quot;",
+                };
+                out.push_str(esc);
                 i += 1;
                 start = i;
             }
@@ -952,23 +934,12 @@ impl<'a> Drawing<'a, '_> {
         }
     }
 
+    #[inline]
     fn begin(&mut self, open: &str, close: &'static str) {
-        let at = self.out.len();
-        let is_deep = self.open.len() >= DEEP;
-        if !is_deep {
-            self.out.push_str(open);
-        }
-        let (close, kind) = if is_deep {
-            ("", OpenKind::Other)
-        } else {
-            (close, open_kind(close))
-        };
-        if kind == OpenKind::Link {
-            self.in_link += 1;
-        }
-        self.open.push(Open { at, inside: self.out.len(), close, kind });
+        self.begin_with(close, |out| out.push_str(open));
     }
 
+    #[inline]
     fn begin_with(&mut self, close: &'static str, write_open: impl FnOnce(&mut String)) {
         let at = self.out.len();
         let is_deep = self.open.len() >= DEEP;
@@ -1178,19 +1149,11 @@ impl<'a> Drawing<'a, '_> {
                     from = i + written.len();
                     i = from;
                     prev_ok = ends_ok;
-                } else {
-                    from = i;
-                    if b < 0x80 {
-                        i += 1;
-                        prev_ok = !ASCII_BLOCKING[b as usize];
-                    } else if let Some(c) = text[i..].chars().next() {
-                        i += c.len_utf8();
-                        prev_ok = !c.is_alphanumeric();
-                    } else {
-                        break;
-                    }
+                    continue;
                 }
-            } else if b < 0x80 {
+                from = i;
+            }
+            if b < 0x80 {
                 i += 1;
                 prev_ok = !ASCII_BLOCKING[b as usize];
             } else if let Some(c) = text[i..].chars().next() {
@@ -1569,6 +1532,25 @@ impl<'a> Tagged<'a> {
         let mut alt_or_media = None;
         let mut width = None;
         let mut height = None;
+        let mut record_attr = |raw_word: &str, value: Cow<'a, str>| {
+            if is_img {
+                if raw_word.eq_ignore_ascii_case("src") && src_or_srcset.is_none() {
+                    src_or_srcset = Some(value);
+                } else if raw_word.eq_ignore_ascii_case("alt") && alt_or_media.is_none() {
+                    alt_or_media = Some(value);
+                } else if raw_word.eq_ignore_ascii_case("width") && width.is_none() {
+                    width = Some(value);
+                } else if raw_word.eq_ignore_ascii_case("height") && height.is_none() {
+                    height = Some(value);
+                }
+            } else if is_source {
+                if raw_word.eq_ignore_ascii_case("srcset") && src_or_srcset.is_none() {
+                    src_or_srcset = Some(value);
+                } else if raw_word.eq_ignore_ascii_case("media") && alt_or_media.is_none() {
+                    alt_or_media = Some(value);
+                }
+            }
+        };
         loop {
             text = skip_ws_or_slash(text);
             if let Some(rest) = text.strip_prefix('>') {
@@ -1578,23 +1560,7 @@ impl<'a> Tagged<'a> {
             let raw_word = &text[..end];
             text = skip_ws(&text[end..]);
             let Some(value) = text.strip_prefix('=') else {
-                if is_img {
-                    if raw_word.eq_ignore_ascii_case("src") && src_or_srcset.is_none() {
-                        src_or_srcset = Some(Cow::Borrowed(""));
-                    } else if raw_word.eq_ignore_ascii_case("alt") && alt_or_media.is_none() {
-                        alt_or_media = Some(Cow::Borrowed(""));
-                    } else if raw_word.eq_ignore_ascii_case("width") && width.is_none() {
-                        width = Some(Cow::Borrowed(""));
-                    } else if raw_word.eq_ignore_ascii_case("height") && height.is_none() {
-                        height = Some(Cow::Borrowed(""));
-                    }
-                } else if is_source {
-                    if raw_word.eq_ignore_ascii_case("srcset") && src_or_srcset.is_none() {
-                        src_or_srcset = Some(Cow::Borrowed(""));
-                    } else if raw_word.eq_ignore_ascii_case("media") && alt_or_media.is_none() {
-                        alt_or_media = Some(Cow::Borrowed(""));
-                    }
-                }
+                record_attr(raw_word, Cow::Borrowed(""));
                 continue;
             };
             let value = skip_ws(value);
@@ -1603,25 +1569,9 @@ impl<'a> Tagged<'a> {
                 b'\'' => value[1..].split_once('\'')?,
                 _ => value.split_at(find_unquoted_end(value)?),
             };
-            let decode = |v: &'a str| -> Cow<'a, str> {
-                if v.contains("&amp;") { Cow::Owned(v.replace("&amp;", "&")) } else { Cow::Borrowed(v) }
-            };
-            if is_img {
-                if raw_word.eq_ignore_ascii_case("src") && src_or_srcset.is_none() {
-                    src_or_srcset = Some(decode(value));
-                } else if raw_word.eq_ignore_ascii_case("alt") && alt_or_media.is_none() {
-                    alt_or_media = Some(decode(value));
-                } else if raw_word.eq_ignore_ascii_case("width") && width.is_none() {
-                    width = Some(decode(value));
-                } else if raw_word.eq_ignore_ascii_case("height") && height.is_none() {
-                    height = Some(decode(value));
-                }
-            } else if is_source {
-                if raw_word.eq_ignore_ascii_case("srcset") && src_or_srcset.is_none() {
-                    src_or_srcset = Some(decode(value));
-                } else if raw_word.eq_ignore_ascii_case("media") && alt_or_media.is_none() {
-                    alt_or_media = Some(decode(value));
-                }
+            if is_img || is_source {
+                let decoded = if value.contains("&amp;") { Cow::Owned(value.replace("&amp;", "&")) } else { Cow::Borrowed(value) };
+                record_attr(raw_word, decoded);
             }
             text = rest;
         }
