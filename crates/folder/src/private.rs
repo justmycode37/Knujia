@@ -117,3 +117,331 @@ impl Walk<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use knujia_core::objects::MAX_FILE;
+    use std::fs::{self, File};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::net::UnixListener;
+    use std::path::PathBuf;
+
+    /// Verbatim reference copy of original `private::is_secret`.
+    fn ref_is_secret(dir: BorrowedFd, name: &str) -> bool {
+        paths::is_secret(name) || matches!(disk::read(dir, name), Ok(Some((_, data))) if paths::is_private_key(name, &data))
+    }
+
+    /// Verbatim reference copy of original `private::uncovered`.
+    fn ref_uncovered(root: BorrowedFd, new: BorrowedFd, coming: &HashMap<&str, bool>) -> rustix::io::Result<Vec<String>> {
+        let mut out = vec![];
+        if !coming.is_empty() {
+            RefWalk { new: Way::new(new), coming, out: &mut out }.dir(root, "", &Ignore::defaults(), &Ignore::defaults(), 0)?;
+        }
+        Ok(out)
+    }
+
+    struct RefWalk<'a> {
+        new: Way<'a>,
+        coming: &'a HashMap<&'a str, bool>,
+        out: &'a mut Vec<String>,
+    }
+
+    impl RefWalk<'_> {
+        fn dir(&mut self, dir: BorrowedFd, path: &str, old: &Arc<Ignore>, new: &Arc<Ignore>, depth: usize) -> rustix::io::Result<()> {
+            if !self.coming.keys().any(|at| at.starts_with(path) || path.starts_with(at)) {
+                return Ok(());
+            }
+            let rules = |dir: BorrowedFd, name: &str| Ok::<_, Errno>(disk::read(dir, name)?.filter(|(file, _)| file.kind != Kind::Link).map(|(_, text)| text));
+            let is = rules(dir, ".gitignore")?;
+            let comes = match self.coming.get(path) {
+                Some(true) => match self.new.to(&format!("{path}.gitignore"))? {
+                    Some((dir, name)) => rules(dir, name)?,
+                    None => None,
+                },
+                Some(false) => None,
+                None => is.clone(),
+            };
+            let with = |above: &Arc<Ignore>, text: Option<Vec<u8>>| text.map_or_else(|| above.clone(), |text| above.with(path, &text));
+            let (old, new) = (with(old, is), with(new, comes));
+            for (name, what, _) in disk::list(dir)? {
+                let Some(name) = String::from_utf8(name).ok().filter(|name| !is_reserved_name(name)) else { continue };
+                let (path, is_dir) = (format!("{path}{name}"), what == What::Dir);
+                if old.ignores(&path, is_dir) {
+                    if !new.ignores(&path, is_dir) && (is_dir || !paths::is_env(&path)) {
+                        self.out.push(path);
+                    }
+                } else if is_dir && depth < MOST_DIRS {
+                    let looked = match disk::open_dir(dir, &name) {
+                        Ok(Some(below)) => self.dir(below.as_fd(), &format!("{path}/"), &old, &new, depth + 1),
+                        other => other.map(drop),
+                    };
+                    match looked {
+                        Err(e @ (Errno::MFILE | Errno::NFILE | Errno::NOMEM)) => return Err(e),
+                        Err(_) => self.out.push(path),
+                        Ok(()) => {}
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    struct RestoreMode(PathBuf, u32);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+        }
+    }
+
+    fn sorted(mut v: Vec<String>) -> Vec<String> {
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn is_secret_matches_reference_across_all_file_types_and_key_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // Non-key files and PEM first-line edge cases.
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("empty.txt", vec![]),
+            ("plain.txt", b"hello world\nnot a key\n".to_vec()),
+            ("binary.bin", vec![0u8, 1, 2, 0xff, b'-', b'\n']),
+            ("cert.txt", b"-----BEGIN CERTIFICATE-----\nMIIBIjAN\n".to_vec()),
+            ("second_line.txt", b"comment\n-----BEGIN PRIVATE KEY-----\nbody\n".to_vec()),
+            ("exact_key.txt", b"-----BEGIN PRIVATE KEY-----".to_vec()),
+            ("rsa_key.txt", b"-----BEGIN RSA PRIVATE KEY-----\nMIIE\n".to_vec()),
+            ("crlf_key.txt", b"-----BEGIN EC PRIVATE KEY----- \t\x0c\r\nMIIE\n".to_vec()),
+            ("leading_ws_key.txt", [vec![b' '; 2048], vec![b'\n'; 1500], vec![b'\t'; 1000], b"\r\x0c-----BEGIN OPENSSH PRIVATE KEY-----\n".to_vec()].concat()),
+            ("leading_vtab.txt", b"\x0b-----BEGIN PRIVATE KEY-----\n".to_vec()),
+            ("inner_vtab.txt", b"-----BEGIN \x0bPRIVATE KEY-----\n".to_vec()),
+            ("trailing_ws_long_ok.txt", [b"-----BEGIN PRIVATE KEY-----".as_slice(), &vec![b' '; 10_000], b"\nbody".as_slice()].concat()),
+            ("trailing_ws_long_bad.txt", [b"-----BEGIN PRIVATE KEY-----".as_slice(), &vec![b' '; 10_000], b"x\n".as_slice()].concat()),
+            ("long_first_line_ok.txt", [b"-----BEGIN ".as_slice(), &vec![b'A'; 10_000], b" PRIVATE KEY-----\r\n".as_slice()].concat()),
+            ("long_first_line_bad.txt", [b"-----BEGIN ".as_slice(), &vec![b'A'; 10_000], b" PUBLIC KEY-----\r\n".as_slice()].concat()),
+            ("tab_in_end.txt", b"-----BEGIN PRIVATE\tKEY-----\n".to_vec()),
+            ("short_end.txt", b"-----BEGIN PRIVATE KEY----\n".to_vec()),
+            ("begin_only.txt", b"-----BEGIN \n".to_vec()),
+            ("begin_ws_eof.txt", b"-----BEGIN    \t\r".to_vec()),
+            ("double_space.txt", b"-----BEGIN  PRIVATE KEY-----".to_vec()),
+            ("only_ws.txt", vec![b' '; 10_000]),
+            // Large 8 MiB non-key and large 8 MiB key file.
+            ("large_8mb_plain.bin", b"0123456789abcdef".repeat(512 * 1024)),
+            ("large_8mb_key.txt", [b"  \n-----BEGIN RSA PRIVATE KEY-----\n".as_slice(), &vec![b'A'; 8 * 1024 * 1024]].concat()),
+            // Secret by name.
+            (".env", b"FOO=bar\n".to_vec()),
+            (".env.local", b"FOO=bar\n".to_vec()),
+            ("id_rsa", b"not pem content\n".to_vec()),
+            ("bundle.p12", b"binary".to_vec()),
+            // Case-sensitivity test target.
+            ("README", b"-----BEGIN PRIVATE KEY-----\n".to_vec()),
+            // `.pem`, `.key`, `.p8` (including uppercase extensions).
+            ("empty.pem", vec![]),
+            ("no_key.pem", b"-----BEGIN CERTIFICATE-----\n".repeat(4096)),
+            ("mid_key.pem", [b"-----BEGIN CERTIFICATE-----\n".repeat(100), b"-----BEGIN PRIVATE KEY-----\n".to_vec(), b"tail\n".to_vec()].concat()),
+            ("dashes.key", [vec![b'-'; 70_000], b"PRIVATE KEY-----".to_vec()].concat()),
+            ("almost.p8", [vec![b'-'; 40_000], b"PRIVATE KEY----".to_vec()].concat()),
+            ("upper.PEM", b"header\n-----BEGIN EC PRIVATE KEY-----\n".to_vec()),
+            ("mixed.Key", b"no secret here\n".to_vec()),
+            ("upper.P8", b"prefix PRIVATE KEY----- suffix".to_vec()),
+        ];
+
+        // Boundary-straddling `.pem` files around 4 KiB, 16 KiB, 32 KiB, and 64 KiB chunk sizes.
+        let mut boundary_names = Vec::new();
+        for base in [4096usize, 16384, 32768, 65536] {
+            for delta in 1usize..=16 {
+                let offset = base - delta;
+                let name = format!("boundary_{base}_{delta}.pem");
+                let mut data = vec![b'X'; offset];
+                data.extend_from_slice(b"PRIVATE KEY-----");
+                data.extend_from_slice(b"tail");
+                fs::write(root.join(&name), &data).unwrap();
+                boundary_names.push(name);
+            }
+        }
+
+        for (name, data) in &cases {
+            fs::write(root.join(name), data).unwrap();
+        }
+
+        // Files > MAX_FILE (sparse, fast on APFS/ext4/tmpfs).
+        for name in ["over_max_plain.txt", "over_max_key.pem"] {
+            let mut f = File::create(root.join(name)).unwrap();
+            f.write_all(b"-----BEGIN PRIVATE KEY-----\n").unwrap();
+            f.set_len(MAX_FILE + 1).unwrap();
+        }
+
+        // Symlinks: to a secret file (normal target string), target string containing key, dangling.
+        symlink("rsa_key.txt", root.join("link_to_key.txt")).unwrap();
+        symlink("-----BEGIN PRIVATE KEY-----", root.join("link_with_key_target.txt")).unwrap();
+        symlink("foo/PRIVATE KEY-----", root.join("link_with_key_target.pem")).unwrap();
+        symlink("does_not_exist", root.join("dangling.pem")).unwrap();
+
+        // Directory and Unix domain socket (`What::Other`).
+        fs::create_dir(root.join("subdir.pem")).unwrap();
+        let _sock = UnixListener::bind(root.join("sock.pem")).unwrap();
+
+        let fd = disk::open_root(root).unwrap();
+        let mut names: Vec<String> = vec![
+            "empty.txt", "plain.txt", "binary.bin", "cert.txt", "second_line.txt", "exact_key.txt", "rsa_key.txt",
+            "crlf_key.txt", "leading_ws_key.txt", "leading_vtab.txt", "inner_vtab.txt", "trailing_ws_long_ok.txt",
+            "trailing_ws_long_bad.txt", "long_first_line_ok.txt", "long_first_line_bad.txt", "tab_in_end.txt",
+            "short_end.txt", "begin_only.txt", "begin_ws_eof.txt", "double_space.txt", "only_ws.txt",
+            "large_8mb_plain.bin", "large_8mb_key.txt", ".env", ".env.local", "id_rsa", "bundle.p12",
+            "README", "readme", "empty.pem", "no_key.pem", "mid_key.pem", "dashes.key", "almost.p8",
+            "upper.PEM", "mixed.Key", "upper.P8", "over_max_plain.txt", "over_max_key.pem",
+            "link_to_key.txt", "link_with_key_target.txt", "link_with_key_target.pem", "dangling.pem",
+            "subdir.pem", "sock.pem", "missing.txt", "missing.pem",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        names.extend(boundary_names);
+
+        for name in &names {
+            let actual = is_secret(fd.as_fd(), name);
+            let expected = ref_is_secret(fd.as_fd(), name);
+            assert_eq!(actual, expected, "mismatch for {name}");
+        }
+        // Explicit spot checks for critical invariants.
+        assert!(is_secret(fd.as_fd(), "README"));
+        assert!(!is_secret(fd.as_fd(), "readme"));
+        assert!(!is_secret(fd.as_fd(), "over_max_plain.txt"));
+        assert!(!is_secret(fd.as_fd(), "over_max_key.pem"));
+        assert!(!is_secret(fd.as_fd(), "link_to_key.txt"));
+        assert!(is_secret(fd.as_fd(), "link_with_key_target.txt"));
+        assert!(is_secret(fd.as_fd(), "link_with_key_target.pem"));
+        assert!(!is_secret(fd.as_fd(), "sock.pem"));
+    }
+
+    #[test]
+    fn uncovered_matches_reference_across_nested_identical_env_unreadable_and_random_trees() {
+        // 1. Nested changes, .env exception, symlink .gitignore, reserved dirs, identical no-op.
+        let root_dir = tempfile::tempdir().unwrap();
+        let new_dir = tempfile::tempdir().unwrap();
+        let r = root_dir.path();
+        let n = new_dir.path();
+
+        for p in [
+            "a.log", ".env", ".env.local", "sub/b.log", "sub/c.tmp", "sub/deep/d.log",
+            "other/x.log", "keep/y.log", ".git/z.log", ".knujia/k.log",
+        ] {
+            let full = r.join(p);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, "data").unwrap();
+        }
+        fs::create_dir_all(r.join("env_dir/.env")).unwrap();
+        fs::write(r.join(".gitignore"), "*.log\n.env\n.env.local\nenv_dir/.env/\n").unwrap();
+        fs::write(r.join("sub/.gitignore"), "*.tmp\n").unwrap();
+        symlink("target_rules", r.join("other/.gitignore")).unwrap();
+
+        let root_fd = disk::open_root(r).unwrap();
+        let new_fd = disk::open_root(n).unwrap();
+
+        // Case A: root .gitignore loosened, sub/.gitignore re-ignores *.log.
+        fs::write(n.join(".gitignore"), "").unwrap();
+        fs::create_dir_all(n.join("sub")).unwrap();
+        fs::write(n.join("sub/.gitignore"), "*.log\n").unwrap();
+        let coming_a = HashMap::from([("", true), ("sub/", true)]);
+        assert_eq!(
+            sorted(uncovered(root_fd.as_fd(), new_fd.as_fd(), &coming_a).unwrap()),
+            sorted(ref_uncovered(root_fd.as_fd(), new_fd.as_fd(), &coming_a).unwrap()),
+        );
+
+        // Case B: nested .gitignore deleted (`Some(false)`).
+        let coming_b = HashMap::from([("sub/", false)]);
+        assert_eq!(
+            sorted(uncovered(root_fd.as_fd(), new_fd.as_fd(), &coming_b).unwrap()),
+            sorted(ref_uncovered(root_fd.as_fd(), new_fd.as_fd(), &coming_b).unwrap()),
+        );
+
+        // Case C: identical root .gitignore no-op.
+        fs::write(n.join(".gitignore"), "*.log\n.env\n.env.local\nenv_dir/.env/\n").unwrap();
+        let coming_c = HashMap::from([("", true)]);
+        assert_eq!(
+            sorted(uncovered(root_fd.as_fd(), new_fd.as_fd(), &coming_c).unwrap()),
+            sorted(ref_uncovered(root_fd.as_fd(), new_fd.as_fd(), &coming_c).unwrap()),
+        );
+        assert!(uncovered(root_fd.as_fd(), new_fd.as_fd(), &coming_c).unwrap().is_empty());
+
+        // Case D: unreadable directory and unreadable .gitignore when rules change.
+        fs::create_dir_all(r.join("locked_dir")).unwrap();
+        fs::write(r.join("locked_dir/secret.log"), "x").unwrap();
+        fs::create_dir_all(r.join("locked_rules")).unwrap();
+        fs::write(r.join("locked_rules/.gitignore"), "mine\n").unwrap();
+        fs::write(r.join("locked_rules/mine"), "x").unwrap();
+        fs::write(n.join(".gitignore"), "").unwrap();
+        {
+            let _g1 = RestoreMode(r.join("locked_dir"), 0o700);
+            let _g2 = RestoreMode(r.join("locked_rules/.gitignore"), 0o600);
+            fs::set_permissions(r.join("locked_dir"), fs::Permissions::from_mode(0o000)).unwrap();
+            fs::set_permissions(r.join("locked_rules/.gitignore"), fs::Permissions::from_mode(0o000)).unwrap();
+            let coming_d = HashMap::from([("", true)]);
+            let got = sorted(uncovered(root_fd.as_fd(), new_fd.as_fd(), &coming_d).unwrap());
+            let want = sorted(ref_uncovered(root_fd.as_fd(), new_fd.as_fd(), &coming_d).unwrap());
+            assert_eq!(got, want);
+            assert!(got.contains(&"locked_dir".to_string()));
+            assert!(got.contains(&"locked_rules".to_string()));
+        }
+
+        // Case E: randomized differential test with deterministic seed.
+        let seed: u64 = 0x51a7_9e3b_c4d2_10f8;
+        let mut rng = seed;
+        let mut next = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let rule_pool = ["", "*.log\n", "*.tmp\n", "gen/\n", "*.log\n!keep.log\n", ".env\n.env.local\n", "*\n!*.rs\n"];
+        let file_pool = ["a.log", "keep.log", "b.tmp", "main.rs", ".env", ".env.local"];
+
+        for trial in 0..20 {
+            let td_r = tempfile::tempdir().unwrap();
+            let td_n = tempfile::tempdir().unwrap();
+            let mut dirs = vec![String::new()];
+            for i in 0..12 {
+                let parent = dirs[(next() as usize) % dirs.len()].clone();
+                let name = if i % 4 == 0 { "gen".to_string() } else { format!("d{i}") };
+                let rel = format!("{parent}{name}/");
+                if !dirs.contains(&rel) {
+                    fs::create_dir_all(td_r.path().join(&rel)).unwrap();
+                    dirs.push(rel);
+                }
+            }
+            for d in &dirs {
+                for &f in &file_pool {
+                    if next().is_multiple_of(2) {
+                        fs::write(td_r.path().join(d).join(f), "x").unwrap();
+                    }
+                }
+                if next() % 3 == 0 {
+                    let rule = rule_pool[(next() as usize) % rule_pool.len()];
+                    fs::write(td_r.path().join(d).join(".gitignore"), rule).unwrap();
+                }
+            }
+            let mut coming_owned: Vec<(String, bool)> = Vec::new();
+            for d in &dirs {
+                match next() % 4 {
+                    0 => {
+                        let new_path = td_n.path().join(d).join(".gitignore");
+                        fs::create_dir_all(new_path.parent().unwrap()).unwrap();
+                        let rule = rule_pool[(next() as usize) % rule_pool.len()];
+                        fs::write(new_path, rule).unwrap();
+                        coming_owned.push((d.clone(), true));
+                    }
+                    1 => coming_owned.push((d.clone(), false)),
+                    _ => {}
+                }
+            }
+            let coming: HashMap<&str, bool> = coming_owned.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+            let rfd = disk::open_root(td_r.path()).unwrap();
+            let nfd = disk::open_root(td_n.path()).unwrap();
+            let got = sorted(uncovered(rfd.as_fd(), nfd.as_fd(), &coming).unwrap());
+            let want = sorted(ref_uncovered(rfd.as_fd(), nfd.as_fd(), &coming).unwrap());
+            assert_eq!(got, want, "seed={seed:#x} trial={trial} coming={coming:?}");
+        }
+    }
+}
