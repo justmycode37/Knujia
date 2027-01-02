@@ -93,6 +93,15 @@ impl Db {
         Ok(self.writer.lock().execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?)
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_sync(&self, pragmas: &str) -> Result<()> {
+        self.writer.lock().execute_batch(pragmas)?;
+        for reader in self.readers.lock().iter() {
+            reader.execute_batch(pragmas)?;
+        }
+        Ok(())
+    }
+
     /// Writes the file once more, without what was deleted: that stays in there otherwise, until something else
     /// needs the room. Nobody else can write meanwhile.
     pub fn rewrite(&self) -> Result<()> {

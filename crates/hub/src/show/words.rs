@@ -133,4 +133,73 @@ mod tests {
         }
         assert_eq!(["status", "this", "class", "is", "über"].map(stem), ["status", "this", "class", "is", "über"]);
     }
+
+    #[test]
+    fn stem_handles_suffix_priority_double_consonants_and_boundaries() {
+        let cases = [
+            ("", ""),
+            ("a", "a"),
+            ("ab", "ab"),
+            ("abc", "abc"),
+            ("abcd", "abcd"),
+            ("aies", "aie"),
+            ("abies", "abi"),
+            ("abcies", "abc"),
+            ("dings", "ding"),
+            ("abings", "abing"),
+            ("abcings", "abc"),
+            ("aied", "aied"),
+            ("abced", "abc"),
+            ("abing", "abing"),
+            ("abbing", "ab"),
+            ("stopped", "stop"),
+            ("stopping", "stop"),
+            ("running", "run"),
+            ("pinned", "pin"),
+            ("planned", "plan"),
+            ("called", "call"),
+            ("calling", "call"),
+            ("passed", "pass"),
+            ("passing", "pass"),
+            ("buzzing", "buzz"),
+            ("buzzed", "buzz"),
+            ("classes", "class"),
+            ("boxes", "box"),
+            ("make", "mak"),
+            ("city", "cit"),
+            ("status", "status"),
+            ("this", "this"),
+            ("class", "class"),
+            ("is", "is"),
+            ("über", "über"),
+            ("straße", "straße"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(stem(input), expected, "stem({input:?})");
+        }
+    }
+
+    #[test]
+    fn parts_and_of_handle_acronyms_digits_underscores_and_unicode() {
+        assert_eq!(parts(""), Vec::<&str>::new());
+        assert_eq!(parts("___"), Vec::<&str>::new());
+        assert_eq!(parts("_a_"), ["a"]);
+        assert_eq!(parts("a__b"), ["a", "b"]);
+        assert_eq!(parts("aBCd"), ["a", "B", "Cd"]);
+        assert_eq!(parts("ABCd"), ["AB", "Cd"]);
+        assert_eq!(parts("1A2B"), ["1", "A2", "B"]);
+        assert_eq!(parts("XMLHttpRequest"), ["XML", "Http", "Request"]);
+        assert_eq!(parts("getURLForID"), ["get", "URL", "For", "ID"]);
+        assert_eq!(parts("überStraße"), ["über", "Straße"]);
+        assert_eq!(parts("ÄÖÜä"), ["ÄÖ", "Üä"]);
+        assert_eq!(parts("²Foo"), ["²", "Foo"]);
+
+        // Greek final sigma and Turkish dotted capital I.
+        assert_eq!(of("ΟΣ"), ["ος"]);
+        assert_eq!(of("İ"), ["i\u{307}"]);
+        assert_eq!(of("_foo foo_"), ["_foo", "foo", "foo_", "foo"]);
+        assert_eq!(of("___"), Vec::<String>::new());
+        assert_eq!(path_part("İ"), format!("{PATH}i_"));
+        assert_eq!(path("src/a-b.rs"), format!("{PATH}_src_a_b_rs"));
+    }
 }
