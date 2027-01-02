@@ -414,8 +414,16 @@ pub fn check_path(path: &str) -> Result<()> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pattern {
     text: String,
-    /// The pattern without braces, each split into its parts.
-    options: Vec<Vec<Part>>,
+    /// The pattern without braces, each either a plain prefix or split into parts.
+    options: Vec<OptionPattern>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OptionPattern {
+    /// A plain path with no wildcards: matches at a `/` boundary or exact end.
+    Plain(String),
+    /// A path with `**`, `*`, or `?`, split into parts.
+    Parts(Vec<Part>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -424,8 +432,10 @@ enum Part {
     Any,
     /// A plain name.
     Name(String),
+    /// `*suffix` with no other wildcards (e.g. `*.rs` or `*`).
+    Suffix(String),
     /// A name with `*` or `?`.
-    Glob(Vec<char>),
+    Glob(String),
 }
 
 impl Pattern {
@@ -443,12 +453,29 @@ impl Pattern {
             return Err(crate::err!("bad_input", "\"{}\" is not a usable path pattern.", crate::reply::short(text, 80))
                 .next("Use paths from the project's root, such as src/auth or src/**/*.ts."));
         }
-        let part = |part: &str| match part {
-            "**" => Part::Any,
-            _ if part.contains(['*', '?']) => Part::Glob(part.chars().collect()),
-            _ => Part::Name(part.into()),
+        let part = |part: &str| {
+            if part == "**" {
+                Part::Any
+            } else if let Some(suffix) = part.strip_prefix('*')
+                && !suffix.contains(['*', '?'])
+            {
+                Part::Suffix(suffix.into())
+            } else if part.contains(['*', '?']) {
+                Part::Glob(part.into())
+            } else {
+                Part::Name(part.into())
+            }
         };
-        let options = expand_braces(clean).iter().map(|option| option.split('/').map(part).collect()).collect();
+        let options = expand_braces(clean)
+            .into_iter()
+            .map(|option| {
+                if option.contains(['*', '?']) {
+                    OptionPattern::Parts(option.split('/').map(part).collect())
+                } else {
+                    OptionPattern::Plain(option)
+                }
+            })
+            .collect();
         Ok(Pattern { text: clean.into(), options })
     }
 
@@ -458,20 +485,10 @@ impl Pattern {
 
     /// Whether the pattern covers a path.
     pub fn covers(&self, path: &str) -> bool {
-        let all: Vec<&str> = path.split('/').collect();
-        self.options.iter().any(|parts| {
-            if let Some(names) = plain(parts) {
-                // Most patterns are plain paths, and this runs a lot.
-                let mut rest = path;
-                return names.enumerate().all(|(i, name)| {
-                    let Some(after) = (if i == 0 { Some(rest) } else { rest.strip_prefix('/') }).and_then(|r| r.strip_prefix(name)) else {
-                        return false;
-                    };
-                    rest = after;
-                    rest.is_empty() || rest.starts_with('/')
-                });
-            }
-            matches(parts, &all)
+        self.options.iter().any(|option| match option {
+            // Most patterns are plain paths, and this runs a lot.
+            OptionPattern::Plain(prefix) => path.strip_prefix(prefix.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')),
+            OptionPattern::Parts(parts) => matches(parts, path),
         })
     }
 }
@@ -480,10 +497,6 @@ impl std::fmt::Display for Pattern {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str(&self.text)
     }
-}
-
-fn plain(parts: &[Part]) -> Option<impl Iterator<Item = &str>> {
-    parts.iter().all(|p| matches!(p, Part::Name(_))).then(|| parts.iter().map(|p| if let Part::Name(name) = p { name.as_str() } else { "" }))
 }
 
 /// Expands `{a,b}` groups. Stops at 64 results so a pattern can't blow up.
@@ -513,55 +526,147 @@ fn expand_braces(pattern: &str) -> Vec<String> {
     }
 }
 
-/// Whether a name fits a pattern with `*` and `?`.
-fn name_fits(pattern: &[char], name: &str) -> bool {
-    // Most names are out with their first letter.
-    if pattern.first().is_some_and(|first| !"*?".contains(*first) && !name.starts_with(*first)) {
+/// Byte length of a valid UTF-8 character from its leading byte.
+#[inline(always)]
+fn utf8_len(first: u8) -> usize {
+    if first < 0x80 {
+        1
+    } else if first < 0xE0 {
+        2
+    } else if first < 0xF0 {
+        3
+    } else {
+        4
+    }
+}
+
+/// Whether a name fits a pattern with `*` and `?`, matching directly on UTF-8 bytes without allocating.
+fn name_fits(pattern: &str, name: &str) -> bool {
+    let (pat, name) = (pattern.as_bytes(), name.as_bytes());
+    // Most names are out with their first byte.
+    if let Some(&first) = pat.first()
+        && !matches!(first, b'*' | b'?')
+        && name.first() != Some(&first)
+    {
         return false;
     }
-    let name: Vec<char> = name.chars().collect();
     let (mut p, mut n) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
     while n < name.len() {
-        if p < pattern.len() && pattern[p] == '*' {
-            star = Some((p, n));
-            p += 1;
-        } else if p < pattern.len() && (pattern[p] == '?' || pattern[p] == name[n]) {
-            p += 1;
-            n += 1;
-        } else if let Some((at, from)) = star {
+        if let Some(&b) = pat.get(p) {
+            if b == b'*' {
+                star = Some((p, n));
+                p += 1;
+                continue;
+            }
+            if b == b'?' {
+                p += 1;
+                n += utf8_len(name[n]);
+                continue;
+            }
+            if b == name[n] {
+                if b < 0x80 {
+                    p += 1;
+                    n += 1;
+                    continue;
+                }
+                let len = utf8_len(b);
+                if pat.get(p..p + len) == name.get(n..n + len) {
+                    p += len;
+                    n += len;
+                    continue;
+                }
+            }
+        }
+        if let Some((at, from)) = star {
             // Let the last star take one more character and try again.
-            star = Some((at, from + 1));
+            let next = from + utf8_len(name[from]);
+            star = Some((at, next));
             p = at + 1;
-            n = from + 1;
+            n = next;
         } else {
             return false;
         }
     }
-    pattern[p..].iter().all(|c| *c == '*')
+    pat[p..].iter().all(|&b| b == b'*')
+}
+
+/// Whether any non-final segment of `rest` ends with `suffix` (which contains no `/`).
+/// Jumps by `suffix.len() + 1` after a non-matching `/` so worst-case work is strictly linear.
+fn has_dir_suffix(rest: &[u8], suffix: &[u8]) -> bool {
+    let len = suffix.len();
+    let mut i = len;
+    while i < rest.len() {
+        if rest[i] == b'/' {
+            if rest[i - len..i] == *suffix {
+                return true;
+            }
+            i += len + 1;
+        } else {
+            i += 1;
+        }
+    }
+    false
 }
 
 /// Whether a pattern covers a path: it may end early, because it covers everything below.
-fn matches(parts: &[Part], path: &[&str]) -> bool {
-    let (mut p, mut n) = (0, 0);
-    let mut any: Option<(usize, usize)> = None;
+fn matches(parts: &[Part], path: &str) -> bool {
+    let mut p = 0;
+    let mut tail = Some(path);
+    let mut any: Option<(usize, Option<&str>)> = None;
     while let Some(part) = parts.get(p) {
-        let fits = path.get(n).is_some_and(|name| match part {
-            Part::Any => false,
-            Part::Name(own) => own == name,
-            Part::Glob(glob) => name_fits(glob, name),
-        });
+        if let [Part::Any, Part::Suffix(suffix)] = &parts[p..] {
+            return tail.is_some_and(|rest| {
+                rest.ends_with(suffix.as_str()) || (rest.len() > suffix.len() && has_dir_suffix(rest.as_bytes(), suffix.as_bytes()))
+            });
+        }
         if *part == Part::Any {
-            any = Some((p, n));
+            any = Some((p, tail));
             p += 1;
-        } else if fits {
-            p += 1;
-            n += 1;
-        } else if let Some((at, from)) = any.filter(|(_, from)| *from < path.len()) {
+            continue;
+        }
+        let mut after = None;
+        if let Some(rest) = tail {
+            if let Part::Name(own) = part {
+                if let Some(more) = rest.strip_prefix(own.as_str()) {
+                    if more.is_empty() {
+                        p += 1;
+                        tail = None;
+                        continue;
+                    }
+                    if let Some(next) = more.strip_prefix('/') {
+                        p += 1;
+                        tail = Some(next);
+                        continue;
+                    }
+                }
+                if any.is_some_and(|(at, _)| p == at + 1) {
+                    after = rest.split_once('/').map(|(_, more)| more);
+                }
+            } else {
+                let (name, next) = match rest.split_once('/') {
+                    Some((head, more)) => (head, Some(more)),
+                    None => (rest, None),
+                };
+                let fits = match part {
+                    Part::Suffix(suffix) => name.ends_with(suffix.as_str()),
+                    Part::Glob(glob) => name_fits(glob, name),
+                    Part::Any | Part::Name(_) => false,
+                };
+                if fits {
+                    p += 1;
+                    tail = next;
+                    continue;
+                }
+                after = next;
+            }
+        }
+        if let Some((at, Some(from))) = any {
             // Let the last `**` take one more directory and try again.
-            any = Some((at, from + 1));
+            let next = if p == at + 1 { after } else { from.split_once('/').map(|(_, more)| more) };
+            any = Some((at, next));
             p = at + 1;
-            n = from + 1;
+            tail = next;
         } else {
             return false;
         }
@@ -600,6 +705,9 @@ mod tests {
         assert!(Pattern::new(&"{a,b}".repeat(60)).is_ok());
         let any = "**/a/".repeat(100) + "b";
         assert!(!covers(&any, &"a/".repeat(1000)));
+        let suffix = format!("**/*{}b", "a".repeat(249));
+        let hostile_slashes = format!("{}{}", "a".repeat(250), "/".repeat(5_000));
+        assert!(!covers(&suffix, &hostile_slashes));
     }
 
     #[test]
@@ -900,10 +1008,20 @@ mod tests {
         ];
         for (pat, name) in glob_cases {
             let p_chars: Vec<char> = pat.chars().collect();
-            assert_eq!(name_fits(&p_chars, name), ref_name_fits(&p_chars, name), "name_fits({pat:?}, {name:?})");
+            assert_eq!(name_fits(pat, name), ref_name_fits(&p_chars, name), "name_fits({pat:?}, {name:?})");
             let got = Pattern::new(pat).unwrap().covers(name);
             let want = RefPattern::new(pat).covers(name);
             assert_eq!(got, want, "Pattern::covers({pat:?}, {name:?})");
+        }
+
+        for (pat, path) in [
+            ("{a,}", ""), ("{a,}", "/x"), ("{a,}", "a"), ("{a,}", "b"), ("a//b", "a//b"), ("a//b", "a//b/c"), ("a//b", "a/b"),
+            ("**/*.é", "a/b.é"), ("**/*.é", "a/b.è"), ("**/a?é", "x/a🚀é/y"), ("**/*", ""), ("**/*", "a/b"),
+            ("src/**/*.rs", "src/a/b.rs"), ("src/**/*.rs", "srcs/a/b.rs"), ("**/a/b", "a/c/a/b/d"), ("**/a/b", "a/c/a"),
+        ] {
+            let got = Pattern::new(pat).unwrap().covers(path);
+            let want = RefPattern::new(pat).covers(path);
+            assert_eq!(got, want, "Pattern::covers({pat:?}, {path:?})");
         }
 
         let seed: u64 = 0x9e37_79b9_7f4a_7c15;
