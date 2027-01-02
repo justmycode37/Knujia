@@ -1,7 +1,7 @@
 //! What is in a file, and what changed in it.
 
 use crate::languages::{Public, Role};
-use crate::tree::{MAX_DEPTH, Parsed, parse};
+use crate::tree::{MAX_DEPTH, Parsed, flat_bytes, lossy_capped, parse};
 use crate::{Change, Kind, Symbol, SymbolChange, last};
 use knujia_core::reply::short;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -39,7 +39,7 @@ pub(crate) fn read_parsed(parsed: &Parsed) -> (Vec<Symbol>, HashMap<String, Vec<
     let mut out = walk(parsed);
     let mut uses = HashMap::new();
     hash_all(parsed, &mut out, Some(&mut uses));
-    let symbols = out.into_iter().map(|item| Symbol { signature: short(&item.symbol.signature, MAX_SIGNATURE), ..item.symbol }).collect();
+    let symbols = out.into_iter().map(|item| item.symbol).collect();
     (symbols, uses)
 }
 
@@ -147,17 +147,25 @@ impl<'t> Walk<'t, '_> {
             format!("{}{name}", place.prefix)
         };
         let comment = head;
-        // In `type ( A int; B int )` what goes around is not about one of them.
-        let head = if p.text[head..node.start_byte()].contains(&b'(') && !p.text[head..node.start_byte()].starts_with(b"@") { node.start_byte() } else { head };
-        let signature = signature(p, node, body, head..end, kind);
         if node.kind() == "impl_item" && node.child_by_field_name("trait").is_none() {
             // A plain `impl Queue` says nothing that its functions don't say.
             let next_prefix = around(&full, place);
             return self.members(node, body, Place { prefix: &next_prefix, ..place });
         }
+        // In `type ( A int; B int )` what goes around is not about one of them.
+        let head = if p.text[head..node.start_byte()].contains(&b'(') && !p.text[head..node.start_byte()].starts_with(b"@") { node.start_byte() } else { head };
+        let cap = (!extends).then_some(MAX_SIGNATURE + 1);
+        let signature = signature(p, node, body, head..end, kind, cap);
         let shown = if extends { signature.clone() } else { full.clone() };
         let about = about(&p.str(start..comment.max(start))).or_else(|| docstring(p, body)).unwrap_or_default();
-        let public = self.public(node, &signature, &name, place);
+        let bare_name = last(&name);
+        let public = if cap.is_some() && signature.chars().nth(MAX_SIGNATURE).is_some() && !signature.contains(bare_name) {
+            let before = find_subslice(&p.text[head..end], bare_name.as_bytes()).map_or(end, |off| head + off);
+            self.public(node, &flat_bytes(&p.text[head..before], None), &name, place)
+        } else {
+            self.public(node, &signature, &name, place)
+        };
+        let signature = truncate_short(signature, MAX_SIGNATURE);
         self.out.push(Item {
             symbol: Symbol { name: shown, public, kind, lines: p.line(start)..=p.line(end), signature, about, usage: NOTHING, inside: NOTHING },
             node,
@@ -194,19 +202,135 @@ impl<'t> Walk<'t, '_> {
     }
 }
 
-fn signature(p: &Parsed, node: Node, body: Option<Node>, whole: Range<usize>, kind: Kind) -> String {
+fn is_ws_ascii(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\x0B' | b'\x0C' | b'\r')
+}
+
+fn trim_ws_start(mut bytes: &[u8]) -> &[u8] {
+    loop {
+        while let Some((&first, rest)) = bytes.split_first() {
+            if is_ws_ascii(first) {
+                bytes = rest;
+            } else {
+                break;
+            }
+        }
+        let end = bytes.len().min(4);
+        let trimmed = (1..=end).find_map(|len| {
+            let c = std::str::from_utf8(&bytes[..len]).ok()?.chars().next()?;
+            (c.len_utf8() == len && c.is_whitespace()).then_some(&bytes[len..])
+        });
+        match trimmed {
+            Some(rest) => bytes = rest,
+            None => return bytes,
+        }
+    }
+}
+
+fn trim_ws_end(mut bytes: &[u8]) -> &[u8] {
+    loop {
+        while let Some((&last, rest)) = bytes.split_last() {
+            if is_ws_ascii(last) {
+                bytes = rest;
+            } else {
+                break;
+            }
+        }
+        let start = bytes.len().saturating_sub(4);
+        let trimmed = (start..bytes.len()).find_map(|i| {
+            let c = std::str::from_utf8(&bytes[i..]).ok()?.chars().next()?;
+            (c.len_utf8() == bytes.len() - i && c.is_whitespace()).then_some(&bytes[..i])
+        });
+        match trimmed {
+            Some(rest) => bytes = rest,
+            None => return bytes,
+        }
+    }
+}
+
+/// Strips trailing delimiters from `bytes` in O(N) without copying. When `flat` is true, any run
+/// of whitespace before `end` counts as the single space in `" end"`.
+fn strip_signature_suffixes(bytes: &[u8], flat: bool) -> &[u8] {
+    let mut bytes = trim_ws_end(trim_ws_start(bytes));
+    loop {
+        if let Some(rest) = [b"=>".as_slice(), b"{", b"=", b":", b";", b",", b"->"].iter().find_map(|end| bytes.strip_suffix(*end)) {
+            bytes = trim_ws_end(rest);
+            continue;
+        }
+        if let Some(before_end) = bytes.strip_suffix(b"end") {
+            if flat {
+                let trimmed = trim_ws_end(before_end);
+                if trimmed.len() < before_end.len() && !trimmed.is_empty() {
+                    bytes = trimmed;
+                    continue;
+                }
+            } else if let Some(rest) = before_end.strip_suffix(b" ") {
+                let trimmed = trim_ws_end(rest);
+                if !trimmed.is_empty() {
+                    bytes = trimmed;
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    bytes
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let (&first, _) = needle.split_first()?;
+    let mut i = 0;
+    while i + needle.len() <= haystack.len() {
+        let off = haystack[i..].iter().position(|&b| b == first)?;
+        let at = i + off;
+        if haystack[at..].starts_with(needle) {
+            return Some(at);
+        }
+        i = at + 1;
+    }
+    None
+}
+
+/// Same result as [`short`], truncating in place to avoid cloning short signatures.
+fn truncate_short(mut text: String, max: usize) -> String {
+    if let Some((at, _)) = text.char_indices().nth(max) {
+        let keep = text.char_indices().nth(max.saturating_sub(1)).map_or(at, |(i, _)| i);
+        text.truncate(keep);
+        text.push('…');
+    }
+    text
+}
+
+fn signature(p: &Parsed, node: Node, body: Option<Node>, whole: Range<usize>, kind: Kind, cap: Option<usize>) -> String {
     let start = whole.start;
     let mut text = match body {
-        _ if node.kind() == "table_array_element" => p.name(node).unwrap_or_default(),
+        _ if node.kind() == "table_array_element" => {
+            let mut text = p.name(node).unwrap_or_default();
+            let mut trimmed = text.as_str();
+            while let Some(rest) = ["=>", "{", "=", ":", ";", ",", "->", " end"].iter().find_map(|end| trimmed.strip_suffix(end)) {
+                trimmed = rest.trim_end();
+            }
+            let len = trimmed.len();
+            text.truncate(len);
+            text
+        }
         // `type Run interface {`: the word belongs to what comes before.
-        Some(body) => p.flat(start..body.child(0).filter(|c| !c.is_named() && p.text[c.start_byte()].is_ascii_alphabetic()).map_or(body.start_byte(), |c| c.end_byte()).max(start)),
-        None if kind == Kind::Section => p.str(whole).lines().next().unwrap_or_default().trim().to_string(),
-        None if kind == Kind::Function => p.str(whole).split('{').next().unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" "),
-        None => p.flat(whole),
+        Some(body) => {
+            let end = body.child(0).filter(|c| !c.is_named() && p.text[c.start_byte()].is_ascii_alphabetic()).map_or(body.start_byte(), |c| c.end_byte()).max(start);
+            flat_bytes(strip_signature_suffixes(&p.text[start..end], true), cap)
+        }
+        None if kind == Kind::Section => {
+            let bytes = &p.text[whole];
+            let end = bytes.iter().position(|&b| b == b'\n').unwrap_or(bytes.len());
+            lossy_capped(strip_signature_suffixes(&bytes[..end], false), cap)
+        }
+        None if kind == Kind::Function => {
+            let bytes = &p.text[whole];
+            let end = bytes.iter().position(|&b| b == b'{').unwrap_or(bytes.len());
+            flat_bytes(strip_signature_suffixes(&bytes[..end], true), cap)
+        }
+        None => flat_bytes(strip_signature_suffixes(&p.text[whole], true), cap),
     };
-    while let Some(rest) = ["=>", "{", "=", ":", ";", ",", "->", " end"].iter().find_map(|end| text.strip_suffix(end)) {
-        text = rest.trim_end().to_string();
-    }
     if node.kind() == "type_definition" && body.is_some() {
         text += " ";
         text += &p.name(node).unwrap_or_default();
@@ -258,7 +382,7 @@ pub fn outline(path: &str, text: &[u8]) -> Vec<Symbol> {
         return headings(text);
     }
     let Some(parsed) = parse(path, text) else { return vec![] };
-    items(&parsed).into_iter().map(|item| Symbol { signature: short(&item.symbol.signature, MAX_SIGNATURE), ..item.symbol }).collect()
+    items(&parsed).into_iter().map(|item| item.symbol).collect()
 }
 
 pub(crate) fn is_markdown(path: &str) -> bool {

@@ -93,11 +93,15 @@ fn long_names_inside_of_each_other_take_no_more_room_than_their_text() {
 
 #[test]
 fn trailing_delimiters_in_a_signature_are_stripped() {
-    let yaml = format!("a: {}\n", ":".repeat(5_000));
+    let yaml = format!("a: {}\n", ":".repeat(50_000));
+    let now = || rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+    let start = now();
     let symbols = outline("a.yaml", yaml.as_bytes());
+    let took_ms = (now() - start).tv_sec * 1000 + (now() - start).tv_nsec / 1_000_000;
     assert_eq!(symbols.len(), 1);
     assert_eq!(symbols[0].name, "a");
     assert_eq!(symbols[0].signature, "a");
+    assert!(took_ms < 250, "50k trailing delimiters took too long ({took_ms}ms)");
 }
 
 #[test]

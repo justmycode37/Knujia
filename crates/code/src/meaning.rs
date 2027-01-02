@@ -10,8 +10,9 @@
 
 use crate::languages::Role;
 use crate::outline::{Item, items, walk};
-use crate::tree::{MAX_DEPTH, Parsed, children, parse, parse_once};
+use crate::tree::{MAX_DEPTH, Parsed, children, for_each_flat_piece, parse, parse_once};
 use crate::{Kind, last};
+use knujia_core::Hash;
 use knujia_core::diff::{Hunk, hunks, lines};
 use knujia_core::merge::{Labels, merge_text};
 use std::cell::{Cell, OnceCell, RefCell};
@@ -1048,7 +1049,11 @@ fn key(p: &Parsed, node: Node, in_list: bool) -> Option<String> {
             let inside: Vec<String> = children(node).into_iter().filter(|kid| matches!(p.role(*kid), Role::Item(_) | Role::Wrap)).filter_map(|kid| key(p, kid, false)).collect();
             (!inside.is_empty()).then(|| inside.join(" "))
         }
-        Role::Space => Some(format!("space {}", p.str(node.byte_range()).lines().next().unwrap_or_default().trim())),
+        Role::Space => {
+            let bytes = &p.text[node.byte_range()];
+            let end = bytes.iter().position(|&b| b == b'\n').unwrap_or(bytes.len());
+            Some(format!("space {}", String::from_utf8_lossy(&bytes[..end]).trim()))
+        }
         Role::Case => {
             let pattern = p.flat(children(node).into_iter().find(|kid| kid.is_named())?.byte_range());
             // A pattern that can match what another one means has to stay where it is.
@@ -1057,12 +1062,63 @@ fn key(p: &Parsed, node: Node, in_list: bool) -> Option<String> {
             (precise && !guarded).then(|| format!("case {pattern}"))
         }
         _ if in_list => {
-            let kids = children(node);
-            let named = kids.get(1).is_some_and(|k| matches!(&p.text[k.byte_range()], b":" | b"=>" | b"="));
-            Some(if named { format!("key {}", p.flat(kids[0].byte_range())) } else { format!("text {}", p.flat(p.range(node))) })
+            let named = node.child(1).is_some_and(|k| matches!(&p.text[k.byte_range()], b":" | b"=>" | b"="));
+            Some(if named {
+                let first = node.child(0).map_or(0..0, |k| k.byte_range());
+                format!("key {}", p.flat(first))
+            } else {
+                flat_text_key(p, p.range(node))
+            })
         }
         _ => None,
     }
+}
+
+/// Key for an unnamed list element. Short elements keep their normalized text verbatim; longer
+/// ones stream into a deterministic 128-bit hash so nested containers never copy O(depth * N).
+fn flat_text_key(p: &Parsed, range: Range<usize>) -> String {
+    const MAX_LITERAL: usize = 128;
+    let mut small = String::from("text ");
+    let mut hashing = false;
+    let mut hashed: Option<Hash> = None;
+    let mut buf = [0u8; 4096];
+    let mut buf_len = 0usize;
+    let feed = |hashed: &mut Option<Hash>, buf: &mut [u8; 4096], buf_len: &mut usize, mut data: &[u8]| {
+        while !data.is_empty() {
+            let take = (buf.len() - *buf_len).min(data.len());
+            buf[*buf_len..*buf_len + take].copy_from_slice(&data[..take]);
+            *buf_len += take;
+            data = &data[take..];
+            if *buf_len == buf.len() {
+                *hashed = Some(match *hashed {
+                    None => Hash::of_parts(&[b"\x00", &buf[..]]),
+                    Some(prev) => Hash::of_parts(&[b"\x00", &prev.0, &buf[..]]),
+                });
+                *buf_len = 0;
+            }
+        }
+    };
+    for_each_flat_piece(&p.text[range], |piece| {
+        if !hashing {
+            let used = small.len() - 5;
+            if used + piece.len() <= MAX_LITERAL {
+                small.push_str(piece);
+                return true;
+            }
+            hashing = true;
+            feed(&mut hashed, &mut buf, &mut buf_len, &small.as_bytes()[5..]);
+        }
+        feed(&mut hashed, &mut buf, &mut buf_len, piece.as_bytes());
+        true
+    });
+    if !hashing {
+        return small;
+    }
+    let hash = match hashed {
+        None => Hash::of_parts(&[b"\x01", &buf[..buf_len]]),
+        Some(prev) => Hash::of_parts(&[b"\x01", &prev.0, &buf[..buf_len]]),
+    };
+    format!("text #{}", knujia_core::hash::hex(&hash.0[..16]))
 }
 
 /// The names that an import takes from one place. In Python they stand in the import itself.

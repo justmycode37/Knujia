@@ -102,6 +102,136 @@ pub fn children(node: Node) -> Vec<Node> {
     node.children(&mut node.walk()).collect()
 }
 
+/// Calls `emit` with each non-whitespace piece and single-space separator of `bytes`, stopping
+/// early if `emit` returns `false`. Walks in small UTF-8-safe windows so capped callers never scan
+/// a whole large slice.
+pub(crate) fn for_each_flat_piece(bytes: &[u8], mut emit: impl FnMut(&str) -> bool) {
+    let mut started = false;
+    let mut space = false;
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let mut end = (pos + 1024).min(bytes.len());
+        let mut extra = 0;
+        while extra < 3 && end < bytes.len() && (bytes[end] & 0xC0) == 0x80 {
+            end += 1;
+            extra += 1;
+        }
+        let slice = &bytes[pos..end];
+        pos = end;
+        for chunk in slice.utf8_chunks() {
+            let valid = chunk.valid();
+            if !valid.is_empty() {
+                let mut words = valid.split_whitespace().peekable();
+                if words.peek().is_none() {
+                    if started {
+                        space = true;
+                    }
+                } else {
+                    if started && valid.starts_with(char::is_whitespace) {
+                        space = true;
+                    }
+                    for word in words {
+                        if space && !emit(" ") {
+                            return;
+                        }
+                        if !emit(word) {
+                            return;
+                        }
+                        started = true;
+                        space = true;
+                    }
+                    if !valid.ends_with(char::is_whitespace) {
+                        space = false;
+                    }
+                }
+            }
+            if !chunk.invalid().is_empty() {
+                if space {
+                    if !emit(" ") {
+                        return;
+                    }
+                    space = false;
+                }
+                if !emit("\u{FFFD}") {
+                    return;
+                }
+                started = true;
+            }
+        }
+    }
+}
+
+/// Collapses every run of whitespace into a single space, stopping after `cap` characters if set.
+pub(crate) fn flat_bytes(bytes: &[u8], cap: Option<usize>) -> String {
+    let limit = cap.unwrap_or(usize::MAX);
+    if limit == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(bytes.len().min(limit.saturating_mul(2)).min(256));
+    let mut count = 0usize;
+    for_each_flat_piece(bytes, |piece| {
+        if limit == usize::MAX {
+            out.push_str(piece);
+            return true;
+        }
+        let left = limit - count;
+        if piece.len() <= left {
+            out.push_str(piece);
+            count += if piece.is_ascii() { piece.len() } else { piece.chars().count() };
+            return count < limit;
+        }
+        for c in piece.chars() {
+            if count >= limit {
+                return false;
+            }
+            out.push(c);
+            count += 1;
+        }
+        count < limit
+    });
+    out
+}
+
+/// Converts `bytes` lossily to UTF-8, stopping after `cap` characters if set without scanning the rest.
+pub(crate) fn lossy_capped(bytes: &[u8], cap: Option<usize>) -> String {
+    let Some(limit) = cap else {
+        return String::from_utf8_lossy(bytes).into_owned();
+    };
+    if limit == 0 {
+        return String::new();
+    }
+    // Every character (valid or invalid maximal subpart) is at most 4 bytes.
+    let window = &bytes[..bytes.len().min(limit.saturating_mul(4))];
+    let mut out = String::with_capacity(window.len().min(256));
+    let mut count = 0usize;
+    for chunk in window.utf8_chunks() {
+        let valid = chunk.valid();
+        if !valid.is_empty() {
+            let left = limit - count;
+            if valid.len() <= left {
+                out.push_str(valid);
+                count += if valid.is_ascii() { valid.len() } else { valid.chars().count() };
+            } else {
+                for c in valid.chars() {
+                    if count >= limit {
+                        return out;
+                    }
+                    out.push(c);
+                    count += 1;
+                }
+            }
+        }
+        if !chunk.invalid().is_empty() {
+            if count >= limit {
+                return out;
+            }
+            out.push('\u{FFFD}');
+            count += 1;
+        }
+    }
+    out
+}
+
 impl<'a> Parsed<'a> {
     /// Calls `see` for every node without children, from first to last, with its parent.
     pub fn leaves<'t>(&self, root: Node<'t>, mut see: impl FnMut(Node<'t>, Option<Node<'t>>)) {
@@ -139,7 +269,7 @@ impl<'a> Parsed<'a> {
 
     /// The text of a node with every run of spaces as one.
     pub fn flat(&self, range: Range<usize>) -> String {
-        self.str(range).split_whitespace().collect::<Vec<_>>().join(" ")
+        flat_bytes(&self.text[range], None)
     }
 
     /// Some grammars count the line break after a comment or a table as part of it.
@@ -475,5 +605,34 @@ mod tests {
         assert!(!Meaning.says_twice("a.cpp", [bad_base.as_bytes(), ok, ok], ok));
         let took = thread_time().saturating_sub(start);
         assert!(took < Duration::from_millis(50), "says_twice parsed base unnecessarily ({took:?})");
+    }
+
+    #[test]
+    fn flat_bytes_and_lossy_capped_match_lossy_string_across_boundaries() {
+        let cases: &[&[u8]] = &[
+            b"",
+            b"   \t\n\x0b\x0c\r  ",
+            b"hello   world\n\tfoo",
+            b"foo\xffbar",
+            b"foo \xff bar",
+            b"  \xff  \xff\xff  ",
+            "  café\u{2003}日本語\u{00A0}🦀  ".as_bytes(),
+            b"\xe0\xa0 \xf0\x90\x80 x",
+        ];
+        // Also test multi-byte chars and invalid bytes straddling the 1024-byte window boundary.
+        let mut long_utf8 = vec![b'a'; 1022];
+        long_utf8.extend_from_slice("é\u{2003}🦀".as_bytes());
+        long_utf8.extend_from_slice(&vec![b'b'; 1020]);
+        long_utf8.extend_from_slice(b"  \xff\x80\x80  end");
+        for bytes in cases.iter().copied().chain(std::iter::once(long_utf8.as_slice())) {
+            let expected_lossy = String::from_utf8_lossy(bytes);
+            let expected_flat = expected_lossy.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert_eq!(flat_bytes(bytes, None), expected_flat);
+            assert_eq!(lossy_capped(bytes, None), expected_lossy);
+            for cap in [0, 1, 2, 5, 16, 240, 1025] {
+                assert_eq!(flat_bytes(bytes, Some(cap)), expected_flat.chars().take(cap).collect::<String>(), "flat cap={cap}");
+                assert_eq!(lossy_capped(bytes, Some(cap)), expected_lossy.chars().take(cap).collect::<String>(), "lossy cap={cap}");
+            }
+        }
     }
 }
