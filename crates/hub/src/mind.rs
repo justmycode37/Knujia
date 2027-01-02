@@ -71,14 +71,27 @@ pub fn read(ctx: &Ctx, read: &[Read]) -> Result<()> {
 }
 
 fn remember(tx: &Tx, who: &str, r: &Read, at: ChangeId, heard: bool) -> Result<()> {
+    remember_at(tx, who, tx.path_id(&r.path)?, r, at, heard)
+}
+
+fn remember_at(tx: &Tx, who: &str, path_id: i64, r: &Read, at: ChangeId, heard: bool) -> Result<()> {
     let (first, last) = r.lines.unwrap_or((0, 0));
     // Whoever reads an old version again has still heard about the new one.
     tx.run(
         "INSERT INTO seen (agent, path, first, last, hash, at, heard) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT DO UPDATE SET hash = excluded.hash, at = max(at, excluded.at), heard = min(heard, excluded.heard)",
-        (who, tx.path_id(&r.path)?, first, last, r.hash, at, heard),
+        (who, path_id, first, last, r.hash, at, heard),
     )?;
     Ok(())
+}
+
+fn cached_path_id<'a>(tx: &Tx, cache: &mut HashMap<&'a str, i64>, path: &'a str) -> Result<i64> {
+    if let Some(&id) = cache.get(path) {
+        return Ok(id);
+    }
+    let id = tx.path_id(path)?;
+    cache.insert(path, id);
+    Ok(id)
 }
 
 /// What it has written itself and landed, it has in its head too. Up to its base, or up to the
@@ -151,7 +164,7 @@ impl Concern {
 struct Item {
     concern: Concern,
     text: String,
-    by: Change,
+    by: ChangeId,
 }
 
 /// Puts into an agent's inbox what is no longer as it believes. `base` is what its directory was
@@ -176,13 +189,20 @@ pub fn outdated(ctx: &Ctx, base: Option<ChangeId>) -> Result<()> {
     let Some((now, found)) = found else { return Ok(()) };
     if !found.is_empty() {
         ctx.project.write(|tx| {
+            let mut ids = HashMap::new();
             for (from, to) in &found.moved {
-                tx.run("UPDATE OR REPLACE seen SET path = ?1 WHERE agent = ?2 AND path = ?3", (tx.path_id(to)?, who, tx.path_id(from)?))?;
+                let to_id = cached_path_id(tx, &mut ids, to)?;
+                let from_id = cached_path_id(tx, &mut ids, from)?;
+                tx.run("UPDATE OR REPLACE seen SET path = ?1 WHERE agent = ?2 AND path = ?3", (to_id, who, from_id))?;
             }
             for path in &found.paths {
-                tx.run("UPDATE seen SET at = ?1 WHERE agent = ?2 AND path = ?3", (now.0, who, tx.path_id(path)?))?;
+                let id = cached_path_id(tx, &mut ids, path)?;
+                tx.run("UPDATE seen SET at = ?1 WHERE agent = ?2 AND path = ?3", (now.0, who, id))?;
             }
-            found.learned.iter().try_for_each(|r| remember(tx, who, r, now.0, true))?;
+            for r in &found.learned {
+                let id = cached_path_id(tx, &mut ids, &r.path)?;
+                remember_at(tx, who, id, r, now.0, true)?;
+            }
             if !found.items.is_empty() {
                 talk::tell(tx, &[who], &say(tx, &found)?, None)?;
             }
@@ -312,13 +332,13 @@ fn look(view: &View, who: &str, w: Option<&Workspace>, base: ChangeId, (head_id,
         if now.is_none()
             && let Some(gone) = steps.iter().rev().find(|s| s.after.is_none())
         {
-            if seen.iter().any(|s| s.at >= gone.change.id) || !edits && (is_behind || seen.is_empty()) {
+            if seen.iter().any(|s| s.at >= gone.id) || !edits && (is_behind || seen.is_empty()) {
                 continue;
             }
             let concern = if edits { Concern::Edits } else { Concern::Skimmed };
-            let to = moved_to(view, &path, gone.change.id)?;
+            let to = moved_to(view, &path, gone.id)?;
             let text = to.as_ref().map_or_else(|| format!("{path} is gone"), |to| format!("{path} is {to} now"));
-            found.items.push(Item { concern, text, by: gone.change.clone() });
+            found.items.push(Item { concern, text, by: gone.id });
             if let Some(to) = to {
                 found.moved.push((path.clone(), to.clone()));
                 if !is_behind {
@@ -345,7 +365,7 @@ fn look(view: &View, who: &str, w: Option<&Workspace>, base: ChangeId, (head_id,
             found.learned.extend(learned);
         }
     }
-    found.items.sort_by_key(|item| (item.concern, std::cmp::Reverse(item.by.id)));
+    found.items.sort_by_key(|item| (item.concern, std::cmp::Reverse(item.by)));
     Ok(found)
 }
 
@@ -357,27 +377,44 @@ impl View<'_> {
     }
 }
 
+/// Fetches the newest 100 changes touching a path after `since` along with each previous tree and
+/// rename source in one query. `agent != who` is filtered in Rust after `LIMIT 100`.
+const STEPS_SQL: &str = "SELECT c.id, c.agent, c.tree, prev.tree, m.path
+FROM change_paths cp
+JOIN paths p ON p.id = cp.path
+JOIN changes c ON c.id = cp.change
+LEFT JOIN changes prev ON prev.id = c.id - 1
+LEFT JOIN paths m ON m.id = cp.moved_from
+WHERE p.path = ?1 AND cp.change > ?2
+ORDER BY cp.change DESC LIMIT 100";
+
 /// What one change did to a file.
 struct Step {
-    change: Change,
+    id: ChangeId,
     before: Option<Hash>,
     after: Option<Hash>,
 }
 
 /// The changes that others made to a file, oldest first.
 fn steps(view: &View, path: &str, who: &str, since: ChangeId) -> Result<Vec<Step>> {
-    let mut steps = vec![];
-    for change in view.changes_of(path, since, 100)?.into_iter().rev().filter(|c| c.agent != who) {
-        let before = view.get_change(ChangeId(change.id.0 - 1))?.tree;
-        let from = moved_from(view, path, change.id)?;
+    let rows: Vec<(ChangeId, String, Hash, Option<Hash>, Option<String>)> = view.rows(STEPS_SQL, (path, since))?;
+    let mut steps = Vec::with_capacity(rows.len());
+    for (id, agent, tree, before_tree, from) in rows.into_iter().rev() {
+        if agent == who {
+            continue;
+        }
+        let Some(before_tree) = before_tree else {
+            let prev = ChangeId(id.0.saturating_sub(1));
+            return Err(err!("not_found", "There is no {prev} in this project.").status(404));
+        };
         let hash = |file: Option<FileRef>| file.map(|f| f.hash);
-        steps.push(Step { before: hash(find(view, before, from.as_deref().unwrap_or(path))?), after: hash(find(view, change.tree, path)?), change });
+        steps.push(Step {
+            id,
+            before: hash(find(view, before_tree, from.as_deref().unwrap_or(path))?),
+            after: hash(find(view, tree, path)?),
+        });
     }
     Ok(steps)
-}
-
-fn moved_from(view: &View, path: &str, by: ChangeId) -> Result<Option<String>> {
-    view.value("SELECT f.path FROM change_paths c JOIN paths p ON p.id = c.path JOIN paths f ON f.id = c.moved_from WHERE p.path = ?1 AND c.change = ?2", (path, by))
 }
 
 fn moved_to(view: &View, path: &str, by: ChangeId) -> Result<Option<String>> {
@@ -407,8 +444,8 @@ impl<'a> Concerns<'a> {
     fn about(&self, steps: &[Step], now: Hash) -> Result<Option<(Item, Vec<Read>)>> {
         // Without functions or sections a file is one thing.
         if self.view.file(self.path, Some(now))?.outline.is_empty() {
-            let new = steps.last().filter(|step| !self.is_behind && self.seen.iter().any(|s| s.at < step.change.id));
-            return Ok(new.map(|step| (Item { concern: Concern::Read, text: format!("{} is different", self.path), by: step.change.clone() }, vec![])));
+            let new = steps.last().filter(|step| !self.is_behind && self.seen.iter().any(|s| s.at < step.id));
+            return Ok(new.map(|step| (Item { concern: Concern::Read, text: format!("{} is different", self.path), by: step.id }, vec![])));
         }
         // For each name: the first and the last step that matters, and why.
         let mut names: BTreeMap<String, (usize, usize, Concern)> = BTreeMap::new();
@@ -452,7 +489,7 @@ impl<'a> Concerns<'a> {
                 s.text += &self.used_in(&s.change)?.map_or(String::new(), |place| format!(" (you use it in {place})"));
             }
         }
-        Ok(Some((Item { concern, text: format!("{}: {}", self.path, in_words(&said)), by: steps[by].change.clone() }, learned)))
+        Ok(Some((Item { concern, text: format!("{}: {}", self.path, in_words(&said)), by: steps[by].id }, learned)))
     }
 
     /// What is different between two versions. That more files may use something is no news, as those who could
@@ -497,7 +534,7 @@ impl<'a> Concerns<'a> {
         // about a body, as those are passed over in silence.
         let body = change.change == What::Body;
         if self.is_behind {
-            if body || step.change.id <= self.base {
+            if body || step.id <= self.base {
                 return Ok(None);
             }
             let Some(mine) = self.mine else { return Ok(None) };
@@ -508,12 +545,12 @@ impl<'a> Concerns<'a> {
                 (has_use && change.kind != Kind::Section && self.used_in(change)?.is_some()).then_some(Concern::Calls)
             };
             let Some(candidate) = candidate else { return Ok(None) };
-            if self.seen.iter().any(|s| s.lines.is_none() && s.at >= step.change.id) {
+            if self.seen.iter().any(|s| s.lines.is_none() && s.at >= step.id) {
                 return Ok(None);
             }
-            if self.seen.iter().any(|s| s.lines.is_some() && s.at >= step.change.id) {
+            if self.seen.iter().any(|s| s.lines.is_some() && s.at >= step.id) {
                 let read = self.read()?;
-                if read.names.get(&change.name).into_iter().flatten().any(|&(s, _)| s.at >= step.change.id) {
+                if read.names.get(&change.name).into_iter().flatten().any(|&(s, _)| s.at >= step.id) {
                     return Ok(None);
                 }
             }
@@ -529,10 +566,10 @@ impl<'a> Concerns<'a> {
                 why = Some(why.map_or(concern, |why: Concern| why.min(concern)));
             }
         }
-        if knows.is_some_and(|at| at >= step.change.id) {
+        if knows.is_some_and(|at| at >= step.id) {
             return Ok(None);
         }
-        let mine = self.mine.filter(|_| step.change.id > self.base);
+        let mine = self.mine.filter(|_| step.id > self.base);
         if mine.is_some_and(|mine| mine.work.edits(self.path, &change.name)) {
             return Ok(Some(Concern::Edits));
         }
@@ -613,11 +650,14 @@ const LINES: usize = 6;
 fn say(view: &View, found: &Found) -> Result<String> {
     let how = if found.is_behind { "Trunk (save to pull)" } else { "Changed" };
     let (first, more) = found.items.split_at(found.items.len().min(LINES));
-    let mut changes: BTreeMap<ChangeId, (&Change, Vec<&str>)> = BTreeMap::new();
+    let mut changes: BTreeMap<ChangeId, Vec<&str>> = BTreeMap::new();
     for item in first {
-        changes.entry(item.by.id).or_insert((&item.by, vec![])).1.push(&item.text);
+        changes.entry(item.by).or_default().push(&item.text);
     }
-    let part = |(id, (by, texts)): (&ChangeId, &(&Change, Vec<&str>))| Ok(format!("{how}, {id} {}:{}{}", called::author(view, &by.agent, &by.detail)?, if texts.len() > 1 { "\n- " } else { " " }, texts.join("\n- ")));
+    let part = |(id, texts): (&ChangeId, &Vec<&str>)| {
+        let by = view.get_change(*id)?;
+        Ok(format!("{how}, {id} {}:{}{}", called::author(view, &by.agent, &by.detail)?, if texts.len() > 1 { "\n- " } else { " " }, texts.join("\n- ")))
+    };
     let mut text = changes.iter().map(part).collect::<Result<Vec<_>>>()?.join("\n");
     if !more.is_empty() {
         text += &format!("\nAlso changed: {}", some(more.iter().map(|i| i.text.split([':', ' ']).next().unwrap_or_default()), 6));
@@ -1053,7 +1093,7 @@ mod tests {
         let mut paths = found.paths.clone();
         paths.sort();
         Ok(LookSnapshot {
-            items: found.items.iter().map(|i| (i.concern, i.text.clone(), i.by.id)).collect(),
+            items: found.items.iter().map(|i| (i.concern, i.text.clone(), i.by)).collect(),
             paths,
             moved: found.moved.clone(),
             learned: found.learned.iter().map(|r| (r.path.clone(), r.hash, r.lines)).collect(),
@@ -1648,6 +1688,27 @@ mod tests {
         assert!(joined.contains("SEARCH p USING INTEGER PRIMARY KEY"), "{joined}");
         assert!(joined.contains("SEARCH c USING PRIMARY KEY (path=?)"), "{joined}");
         assert!(!joined.contains("SCAN "), "unexpected full scan:\n{joined}");
+    }
+
+    #[test]
+    fn skinny_steps_query_uses_primary_keys_without_temp_sort() {
+        let env = Env::new();
+        env.land("ben", &[("src/a.rs", Some("pub fn a() {}\n"))], None);
+        let plan: Vec<String> = env
+            .project
+            .read(|view| {
+                let rows: Vec<(i64, i64, i64, String)> = view.rows(&format!("EXPLAIN QUERY PLAN {STEPS_SQL}"), ("src/a.rs", ChangeId(1)))?;
+                Ok(rows.into_iter().map(|(_, _, _, detail)| detail).collect())
+            })
+            .unwrap();
+        let joined = plan.join("\n");
+        assert!(joined.contains("SEARCH p USING COVERING INDEX") || joined.contains("SEARCH p USING INDEX"), "{joined}");
+        assert!(joined.contains("SEARCH cp USING PRIMARY KEY (path=? AND change>?)"), "{joined}");
+        assert!(joined.contains("SEARCH c USING INTEGER PRIMARY KEY"), "{joined}");
+        assert!(joined.contains("SEARCH prev USING INTEGER PRIMARY KEY"), "{joined}");
+        assert!(joined.contains("SEARCH m USING INTEGER PRIMARY KEY"), "{joined}");
+        assert!(!joined.contains("SCAN "), "unexpected full scan:\n{joined}");
+        assert!(!joined.contains("USE TEMP B-TREE"), "unexpected temp sort:\n{joined}");
     }
 
     // --- Release benchmark ---
