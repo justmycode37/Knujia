@@ -126,29 +126,110 @@ fn scalar(value: &Value) -> String {
     }
 }
 
+/// Printable ASCII plus `\t` and `\n`: always kept verbatim regardless of prior state.
+#[inline(always)]
+fn is_safe_ascii(b: u8) -> bool {
+    (b.wrapping_sub(0x20) < 0x5f) | (b.wrapping_sub(0x09) < 2)
+}
+
+/// Offset of the first non-safe-ASCII byte, or `bytes.len()` if all bytes are safe ASCII.
+/// Scans 32-byte chunks with a branchless fold so LLVM auto-vectorizes to NEON/SSE2.
+#[inline]
+fn first_unsafe_ascii(bytes: &[u8]) -> usize {
+    let (chunks, rem) = bytes.as_chunks::<32>();
+    let mut i = 0;
+    for chunk in chunks {
+        if !chunk.iter().fold(true, |ok, &b| ok & is_safe_ascii(b)) {
+            return i + chunk.iter().position(|&b| !is_safe_ascii(b)).unwrap_or(0);
+        }
+        i += 32;
+    }
+    if rem.iter().fold(true, |ok, &b| ok & is_safe_ascii(b)) {
+        return bytes.len();
+    }
+    i + rem.iter().position(|&b| !is_safe_ascii(b)).unwrap_or(0)
+}
+
+/// Streams `text` from its first non-safe-ASCII byte `first` into `out`, collapsing `\r\n` to `\n`
+/// when `CRLF` is set. Returns `(had_escaped, had_crlf)`.
+#[inline]
+fn told_rest<const CRLF: bool>(
+    text: &str,
+    first: usize,
+    out: &mut String,
+    mut hidden: impl FnMut(char, &mut String),
+) -> (bool, bool) {
+    let bytes = text.as_bytes();
+    out.push_str(&text[..first]);
+    let mut before = if first > 0 { bytes[first - 1] as char } else { ' ' };
+    let mut letters: u8 = 0;
+    let mut had_escaped = false;
+    let mut had_crlf = false;
+    let mut i = first;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if is_safe_ascii(b) {
+            let run = 1 + first_unsafe_ascii(&bytes[i + 1..]);
+            out.push_str(&text[i..i + run]);
+            before = bytes[i + run - 1] as char;
+            letters = 0;
+            i += run;
+            continue;
+        }
+        if b < 0x80 {
+            if CRLF && b == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                out.push('\n');
+                had_crlf = true;
+                before = '\n';
+                letters = 0;
+                i += 2;
+                continue;
+            }
+            had_escaped = true;
+            hidden(b as char, out);
+            before = ' ';
+            letters = 0;
+            i += 1;
+            continue;
+        }
+        let Some(c) = text[i..].chars().next() else { break };
+        i += c.len_utf8();
+        let is_flag = letters > 0 && matches!(c, '\u{e0020}'..='\u{e007f}');
+        letters = if c == '\u{1f3f4}' { 7 } else if is_flag { letters - 1 } else { 0 };
+        let is_letter = !before.is_ascii() && !is_tricky(before);
+        let stays = match c {
+            '\u{200c}' | '\u{200d}' => is_letter || is_selector(before),
+            '\u{fe0f}' if matches!(before, '0'..='9' | '#' | '*') => text[i..].starts_with('\u{20e3}'),
+            c if is_selector(c) => is_letter,
+            c => is_flag || !is_tricky(c),
+        };
+        if stays {
+            out.push(c);
+            before = c;
+        } else {
+            had_escaped = true;
+            hidden(c, out);
+            before = ' ';
+        }
+    }
+    (had_escaped, had_crlf)
+}
+
 /// Agents write much of what others read here. A character that begins a line without being a line
 /// break, that moves the cursor or turns the direction of a text around, would let them write lines
 /// that seem to be ours, or code that seems to do something else. So would one that isn't seen: with it
 /// two names look the same, or the end of a command is pushed out of sight. What emoji and some
 /// languages are made of stays where it does something, and never so many in a row that they say
 /// something: one behind a letter that isn't ASCII, and after a black flag the few that say whose it is.
+#[inline]
 fn told(text: &str, hidden: impl Fn(char, &mut String)) -> String {
-    let (mut out, mut before, mut letters) = (String::with_capacity(text.len()), ' ', 0);
-    let mut all = text.chars().peekable();
-    while let Some(c) = all.next() {
-        let is_flag = letters > 0 && matches!(c, '\u{e0020}'..='\u{e007f}');
-        letters = if c == '\u{1f3f4}' { 7 } else if is_flag { letters - 1 } else { 0 };
-        let is_letter = !before.is_ascii() && !is_tricky(before);
-        let stays = match c {
-            '\n' | '\t' => true,
-            '\u{200c}' | '\u{200d}' => is_letter || is_selector(before),
-            '\u{fe0f}' if matches!(before, '0'..='9' | '#' | '*') => all.peek() == Some(&'\u{20e3}'),
-            c if is_selector(c) => is_letter,
-            c => is_flag || !is_tricky(c),
-        };
-        if stays { out.push(c) } else { hidden(c, &mut out) }
-        before = if stays { c } else { ' ' };
+    let first = first_unsafe_ascii(text.as_bytes());
+    if first == text.len() {
+        return text.to_owned();
     }
+    let mut out = String::with_capacity(text.len());
+    told_rest::<false>(text, first, &mut out, hidden);
     out
 }
 
@@ -162,12 +243,30 @@ fn is_mark(c: char) -> bool {
     matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}')
 }
 
+fn is_from_right(c: char) -> bool {
+    !is_mark(c) && matches!(c, '\u{590}'..='\u{8ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{fefc}' | '\u{10800}'..='\u{10fff}' | '\u{1e800}'..='\u{1efff}')
+}
+
 /// Where nothing is written from right to left, such a mark does nothing but hide in a name.
 fn plain(text: &str) -> String {
-    let is_from_right = |c: char| !is_mark(c) && matches!(c, '\u{590}'..='\u{8ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{fefc}' | '\u{10800}'..='\u{10fff}' | '\u{1e800}'..='\u{1efff}');
-    let keeps = text.contains(is_from_right);
-    let hidden = |c: char, out: &mut String| if c.is_control() { out.push(' ') } else if keeps && is_mark(c) { out.push(c) } else { out.extend(c.escape_unicode()) };
-    told(&text.replace("\r\n", "\n"), hidden).trim_end().into()
+    let first = first_unsafe_ascii(text.as_bytes());
+    if first == text.len() {
+        return text.trim_ascii_end().to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut keeps: Option<bool> = None;
+    told_rest::<true>(text, first, &mut out, |c, out| {
+        if c.is_control() {
+            out.push(' ');
+        } else if is_mark(c) && *keeps.get_or_insert_with(|| text.contains(is_from_right)) {
+            out.push(c);
+        } else {
+            out.extend(c.escape_unicode());
+        }
+    });
+    let len = out.trim_end().len();
+    out.truncate(len);
+    out
 }
 
 /// The same for code and for names, where whoever reads it needs to know what is really there.
@@ -180,13 +279,24 @@ pub fn prose(text: &str) -> String {
     told(text, |c, out| if is_mark(c) { out.push(c) } else { out.extend(c.escape_unicode()) })
 }
 
+fn visible_suffix(had_escaped: bool, had_crlf: bool) -> &'static str {
+    match (had_escaped, had_crlf) {
+        (false, false) => "",
+        (true, false) => ", control characters written as \\u{1b}",
+        (false, true) => ", lines end with \\r\\n",
+        (true, true) => ", control characters written as \\u{1b}, lines end with \\r\\n",
+    }
+}
+
 /// Whoever edits it is also told.
 fn visible(code: &str) -> (String, String) {
-    let text = code.replace("\r\n", "\n");
-    let out = written_out(&text);
-    let written_out = if out.len() > text.len() { ", control characters written as \\u{1b}" } else { "" };
-    let returns = if text.len() < code.len() { ", lines end with \\r\\n" } else { "" };
-    (out, format!("{written_out}{returns}"))
+    let first = first_unsafe_ascii(code.as_bytes());
+    if first == code.len() {
+        return (code.to_owned(), String::new());
+    }
+    let mut out = String::with_capacity(code.len());
+    let (had_escaped, had_crlf) = told_rest::<true>(code, first, &mut out, |c, out| out.extend(c.escape_unicode()));
+    (out, visible_suffix(had_escaped, had_crlf).to_owned())
 }
 
 /// Lines with a mark, unless they have one.
