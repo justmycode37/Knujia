@@ -59,7 +59,8 @@ const IS_WORD: [bool; 256] = {
 /// Bitmasks of `KEYS` indices matching the byte at prefix positions 0, 1, and 2 (lowest bit first).
 const BY_BYTE: [[u32; 256]; 3] = {
     assert!(KEYS.len() <= 32);
-    assert!(MIN_KEY_LEN >= 3);
+    // 4-byte-aligned 16-byte span coverage requires every key to be at least 4 + 16 - 1 = 19 bytes.
+    assert!(MIN_KEY_LEN >= 19);
     let mut tables = [[0u32; 256]; 3];
     let mut i = 0;
     while i < KEYS.len() {
@@ -77,6 +78,14 @@ const BY_BYTE: [[u32; 256]; 3] = {
     }
     tables
 };
+
+/// Tail of every PEM private-key header line.
+const PEM_END: &[u8; 16] = b"PRIVATE KEY-----";
+/// Shortest possible header is `-----BEGIN ` (11) + `PEM_END` (16), before `\n` + 40-byte body.
+const PEM_HEAD_LEN: usize = 11;
+/// Index of `b'Y'` inside `PEM_END`, and bytes remaining from `b'Y'` through the end of `PEM_END`.
+const PEM_Y_OFFSET: usize = 10;
+const PEM_Y_TAIL: usize = PEM_END.len() - PEM_Y_OFFSET;
 
 pub struct Key<'a> {
     pub line: usize,
@@ -113,8 +122,7 @@ pub fn find<'a>(path: &str, text: &'a [u8]) -> Vec<Key<'a>> {
         return vec![];
     }
     let mut hits = vec![];
-    scan_keys(text, &mut hits);
-    scan_pem(text, &mut hits);
+    scan_all(text, &mut hits);
     if hits.is_empty() {
         return vec![];
     }
@@ -122,18 +130,152 @@ pub fn find<'a>(path: &str, text: &'a [u8]) -> Vec<Key<'a>> {
     let mut found = Vec::with_capacity(hits.len());
     let (mut pos, mut line) = (0usize, 1usize);
     for hit in hits {
-        line += text[pos..hit.offset].iter().filter(|&&b| b == b'\n').count();
+        line += count_newlines(&text[pos..hit.offset]);
         pos = hit.offset;
         found.push(Key { line, whose: hit.whose, text: hit.text });
     }
     found
 }
 
-/// Stride-`MIN_KEY_LEN` probe: a non-word byte rules out any key overlapping the preceding window.
-fn scan_keys<'a>(text: &'a [u8], hits: &mut Vec<Hit<'a>>) {
-    let mut checked = 0;
-    // Cache the last checked line so many keys on one long line never re-scan it.
+/// Exact branchless `IS_WORD` predicate returning `0` for word bytes and `0xFF` for non-word bytes.
+#[inline(always)]
+fn non_word_mask(b: u8) -> u8 {
+    let alpha = (b | 0x20).wrapping_sub(b'a') <= 25;
+    let digit = b.wrapping_sub(b'0') <= 9;
+    let sym = (b == b'_') | (b == b'-');
+    if alpha | digit | sym { 0 } else { 0xFF }
+}
+
+/// Classifies a 32-byte block into an 8-bit quarter non-word mask and a `b'Y'` presence flag.
+/// Structured as fixed-width unit-stride loops so LLVM auto-vectorizes to NEON/SSE2.
+#[inline(always)]
+fn classify_block(block: &[u8; 32]) -> (u32, bool) {
+    let mut bad = [0u8; 32];
+    for (dst, &b) in bad.iter_mut().zip(block) {
+        *dst = non_word_mask(b);
+    }
+    let w0 = [
+        u32::from_ne_bytes([bad[0], bad[1], bad[2], bad[3]]),
+        u32::from_ne_bytes([bad[4], bad[5], bad[6], bad[7]]),
+        u32::from_ne_bytes([bad[8], bad[9], bad[10], bad[11]]),
+        u32::from_ne_bytes([bad[12], bad[13], bad[14], bad[15]]),
+    ];
+    let w1 = [
+        u32::from_ne_bytes([bad[16], bad[17], bad[18], bad[19]]),
+        u32::from_ne_bytes([bad[20], bad[21], bad[22], bad[23]]),
+        u32::from_ne_bytes([bad[24], bad[25], bad[26], bad[27]]),
+        u32::from_ne_bytes([bad[28], bad[29], bad[30], bad[31]]),
+    ];
+    const B0: [u32; 4] = [1, 2, 4, 8];
+    const B1: [u32; 4] = [16, 32, 64, 128];
+    let mut acc = [0u32; 4];
+    for i in 0..4 {
+        acc[i] = (if w0[i] != 0 { B0[i] } else { 0 }) | (if w1[i] != 0 { B1[i] } else { 0 });
+    }
+    let mask = acc[0] | acc[1] | acc[2] | acc[3];
+    let mut y = [0u8; 32];
+    for (dst, &b) in y.iter_mut().zip(block) {
+        *dst = u8::from(b == b'Y');
+    }
+    let mut ym = 0u32;
+    for c in y.as_chunks::<4>().0 {
+        ym |= u32::from_ne_bytes(*c);
+    }
+    (mask, ym != 0)
+}
+
+/// Single-pass 32-byte SIMD-friendly scan for both `KEYS` and PEM headers.
+///
+/// Every `>= 20`-byte word covers at least one 4-byte-aligned 16-byte run of `IS_WORD` bytes,
+/// and every PEM header contains `Y-` inside `PRIVATE KEY-----`. Checking both per 32-byte block
+/// keeps ~94% of blocks on a branchless vector path with a single memory pass.
+fn scan_all<'a>(text: &'a [u8], hits: &mut Vec<Hit<'a>>) {
+    let pem_limit = text.len().saturating_sub(PEM_Y_TAIL + 40);
+    let mut key_done = 0usize;
+    let mut pem_floor = 0usize;
     let mut line_cache: Option<(usize, bool)> = None;
+    let mut prev_tail = 0b111u32;
+
+    let (chunks, _) = text.as_chunks::<32>();
+    for (idx, block) in chunks.iter().enumerate() {
+        let (quarter_mask, any_y) = classify_block(block);
+        let bits = prev_tail | (quarter_mask << 3);
+        prev_tail = bits >> 8;
+        let pair = bits | (bits >> 1);
+        let quad = pair | (pair >> 2);
+        let key_cands = (!quad) & 0xFF;
+
+        if (key_cands != 0) | any_y {
+            let pos = idx * 32;
+            if key_cands != 0 {
+                check_key_cands(text, pos, key_cands, &mut key_done, &mut line_cache, hits);
+            }
+            if any_y && pos < pem_limit {
+                check_pem_block(text, block, pos, pem_limit, &mut pem_floor, hits);
+            }
+        }
+    }
+
+    // Handle the trailing `< 32` bytes (and any word straddling the last 32-byte boundary).
+    let full_len = chunks.len() * 32;
+    if text.len() >= MIN_KEY_LEN {
+        let mut tail_start = key_done.max(full_len.saturating_sub(MIN_KEY_LEN - 1));
+        while tail_start > key_done && tail_start > 0 && IS_WORD[text[tail_start - 1] as usize] {
+            tail_start -= 1;
+        }
+        scan_keys_tail(text, tail_start, &mut line_cache, hits);
+    }
+    let mut y = full_len.max(pem_floor + PEM_HEAD_LEN + PEM_Y_OFFSET);
+    while y < pem_limit {
+        if text[y] == b'Y'
+            && text[y + 1] == b'-'
+            && let Some(next_floor) = check_pem_at(text, pem_floor, y, hits)
+        {
+            pem_floor = next_floor;
+            y = pem_floor + PEM_HEAD_LEN + PEM_Y_OFFSET;
+            continue;
+        }
+        y += 1;
+    }
+}
+
+fn check_key_cands<'a>(
+    text: &'a [u8],
+    pos: usize,
+    mut cands: u32,
+    key_done: &mut usize,
+    line_cache: &mut Option<(usize, bool)>,
+    hits: &mut Vec<Hit<'a>>,
+) {
+    while cands != 0 {
+        let r = cands.trailing_zeros() as usize;
+        cands &= cands - 1;
+        let span_start = pos + r * 4 - 12;
+        if span_start + 16 <= *key_done {
+            continue;
+        }
+        // All 16 bytes of `span_start..span_start+16` are already proven `IS_WORD`.
+        let mut start = span_start;
+        while start > *key_done && IS_WORD[text[start - 1] as usize] {
+            start -= 1;
+        }
+        let mut end = span_start + 16;
+        while end < text.len() && IS_WORD[text[end] as usize] {
+            end += 1;
+        }
+        if end - start >= MIN_KEY_LEN {
+            record_key(text, start, end, line_cache, hits);
+        }
+        *key_done = if end == text.len() { end } else { end + 1 };
+    }
+}
+
+fn scan_keys_tail<'a>(
+    text: &'a [u8],
+    mut checked: usize,
+    line_cache: &mut Option<(usize, bool)>,
+    hits: &mut Vec<Hit<'a>>,
+) {
     while checked + MIN_KEY_LEN <= text.len() {
         let probe = checked + MIN_KEY_LEN - 1;
         if !IS_WORD[text[probe] as usize] {
@@ -149,28 +291,82 @@ fn scan_keys<'a>(text: &'a [u8], hits: &mut Vec<Hit<'a>>) {
             end += 1;
         }
         if end - start >= MIN_KEY_LEN {
-            let word = &text[start..end];
-            if let Some(whose) = match_key(word) {
-                let is_fake = match line_cache {
-                    Some((line_end, fake)) if start < line_end => fake,
-                    prev => {
-                        let floor = prev.map_or(0, |(prev_end, _)| prev_end + 1);
-                        let (line_start, line_end) = enclosing_line(text, floor, start, end);
-                        let fake = says_fake(&text[line_start..line_end]);
-                        line_cache = Some((line_end, fake));
-                        fake
-                    }
-                };
-                if !is_fake {
-                    hits.push(Hit { offset: start, is_word: true, whose, text: word });
-                }
-            }
+            record_key(text, start, end, line_cache, hits);
         }
         if end == text.len() {
             break;
         }
         checked = end + 1;
     }
+}
+
+fn record_key<'a>(
+    text: &'a [u8],
+    start: usize,
+    end: usize,
+    line_cache: &mut Option<(usize, bool)>,
+    hits: &mut Vec<Hit<'a>>,
+) {
+    let word = &text[start..end];
+    if let Some(whose) = match_key(word) {
+        let is_fake = match *line_cache {
+            Some((line_end, fake)) if start < line_end => fake,
+            prev => {
+                let floor = prev.map_or(0, |(prev_end, _)| prev_end + 1);
+                let (line_start, line_end) = enclosing_line(text, floor, start, end);
+                let fake = says_fake(&text[line_start..line_end]);
+                *line_cache = Some((line_end, fake));
+                fake
+            }
+        };
+        if !is_fake {
+            hits.push(Hit { offset: start, is_word: true, whose, text: word });
+        }
+    }
+}
+
+fn check_pem_block<'a>(
+    text: &'a [u8],
+    block: &[u8; 32],
+    pos: usize,
+    pem_limit: usize,
+    pem_floor: &mut usize,
+    hits: &mut Vec<Hit<'a>>,
+) {
+    // Reject blocks with no `-` (e.g. a file full of `Y`) in a single vector pass.
+    let mut any_dash = text.get(pos + 32) == Some(&b'-');
+    for &b in block {
+        any_dash |= b == b'-';
+    }
+    if !any_dash {
+        return;
+    }
+    let end = (pos + 32).min(pem_limit);
+    let mut y = pos.max(*pem_floor + PEM_HEAD_LEN + PEM_Y_OFFSET);
+    while y < end {
+        if text[y] == b'Y'
+            && text[y + 1] == b'-'
+            && let Some(next_floor) = check_pem_at(text, *pem_floor, y, hits)
+        {
+            *pem_floor = next_floor;
+            y = (*pem_floor + PEM_HEAD_LEN + PEM_Y_OFFSET).max(y + 1);
+            continue;
+        }
+        y += 1;
+    }
+}
+
+fn count_newlines(slice: &[u8]) -> usize {
+    let mut total = 0usize;
+    let (chunks, tail) = slice.as_chunks::<32>();
+    for block in chunks {
+        let mut n = 0u8;
+        for &b in block {
+            n = n.wrapping_add(u8::from(b == b'\n'));
+        }
+        total += n as usize;
+    }
+    total + tail.iter().filter(|&&b| b == b'\n').count()
 }
 
 /// Preserves exact `KEYS` order so earlier prefixes (such as `sk_test_`) shadow later ones (`sk_`).
@@ -197,19 +393,27 @@ fn enclosing_line(text: &[u8], floor: usize, start: usize, end: usize) -> (usize
     (line_start, line_end)
 }
 
-fn scan_pem<'a>(text: &'a [u8], hits: &mut Vec<Hit<'a>>) {
-    let mut offset = 0;
-    let mut lines = text.split(|c| *c == b'\n').peekable();
-    while let Some(line) = lines.next() {
-        if line.trim_ascii_start().starts_with(b"-----BEGIN ")
-            && line.trim_ascii_end().ends_with(b"PRIVATE KEY-----")
-            && let Some(next) = lines.peek().copied().filter(|next| next.len() >= 40 && is_random(next))
-            && !says_fake(line)
-        {
-            hits.push(Hit { offset, is_word: false, whose: "a server or a person", text: next });
-        }
-        offset += line.len() + 1;
+/// Checks a `Y-` match at `y`, returning the next line's start if `PEM_END` matched so the whole line is decided once.
+fn check_pem_at<'a>(text: &'a [u8], floor: usize, y: usize, hits: &mut Vec<Hit<'a>>) -> Option<usize> {
+    let match_start = y - PEM_Y_OFFSET;
+    let match_end = y + PEM_Y_TAIL;
+    if &text[match_start..match_end] != PEM_END {
+        return None;
     }
+    let (line_start, line_end) = enclosing_line(text, floor, match_start, match_end);
+    let line = &text[line_start..line_end];
+    if line_end < text.len()
+        && line.trim_ascii_start().starts_with(b"-----BEGIN ")
+        && line.trim_ascii_end().ends_with(PEM_END)
+    {
+        let next_start = line_end + 1;
+        let next_end = text[next_start..].iter().position(|&c| c == b'\n').map_or(text.len(), |n| next_start + n);
+        let next = &text[next_start..next_end];
+        if next.len() >= 40 && is_random(next) && !says_fake(line) {
+            hits.push(Hit { offset: line_start, is_word: false, whose: "a server or a person", text: next });
+        }
+    }
+    Some(if line_end == text.len() { line_end } else { line_end + 1 })
 }
 
 fn says_fake(text: &[u8]) -> bool {
@@ -326,6 +530,41 @@ mod tests {
         let got = find(path, text);
         let want = reference_find(path, text);
         assert_eq!(snapshot(&got), snapshot(&want), "{context}");
+    }
+
+    #[test]
+    fn lookup_tables_match_keys_table() {
+        assert_eq!(MIN_KEY_LEN, 20);
+        let expected_min = KEYS.iter().map(|(_, begin, least)| begin.len().saturating_add(*least)).min().unwrap();
+        assert_eq!(MIN_KEY_LEN, expected_min);
+        for byte in 0u8..=255 {
+            assert_eq!(IS_WORD[byte as usize], byte.is_ascii_alphanumeric() || b"_-".contains(&byte));
+            assert_eq!(non_word_mask(byte) == 0, IS_WORD[byte as usize]);
+        }
+        let mut first_bytes = Vec::new();
+        for (i, (_, begin, _)) in KEYS.iter().enumerate() {
+            let bytes = begin.as_bytes();
+            assert!(bytes.len() >= 3, "{begin} must be at least 3 bytes");
+            assert!(bytes.iter().all(|&b| IS_WORD[b as usize]), "{begin} must use word bytes only");
+            if !first_bytes.contains(&bytes[0]) {
+                first_bytes.push(bytes[0]);
+            }
+            for pos in 0..3 {
+                assert_ne!(BY_BYTE[pos][bytes[pos] as usize] & (1u32 << i), 0);
+            }
+        }
+        assert_eq!(first_bytes, [b's', b'r', b'g', b'A', b'h', b'n', b'x']);
+        for (pos, table) in BY_BYTE.iter().enumerate() {
+            for (b, &mask) in table.iter().enumerate() {
+                let mut expected = 0u32;
+                for (i, (_, begin, _)) in KEYS.iter().enumerate() {
+                    if begin.as_bytes()[pos] as usize == b {
+                        expected |= 1u32 << i;
+                    }
+                }
+                assert_eq!(mask, expected);
+            }
+        }
     }
 
     #[test]
