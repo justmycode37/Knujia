@@ -519,38 +519,81 @@ struct Difference {
     there: usize,
 }
 
+impl Difference {
+    fn push_lines(&mut self, mark: char, slice: &[&[u8]], most: usize) {
+        let len = slice.len();
+        let is_minus = mark == '-';
+        for (i, line) in slice.iter().enumerate() {
+            if self.text.len() > most {
+                let rem = len - i;
+                self.count += rem;
+                if is_minus {
+                    self.there += rem;
+                }
+                return;
+            }
+            self.count += 1;
+            self.there += usize::from(is_minus);
+            self.text.push(mark);
+            self.text.push_str(readable(line).trim_end());
+            self.text.push('\n');
+        }
+    }
+}
+
+/// Where `at` in `theirs` stands unchanged in `yours`, if no hunk touches it.
+/// Returns `Ok(lines)` when unchanged, or `Err(k)` with the first hunk index `k` whose `a.end > wanted.start`.
+fn locate_hunk(all: &[Hunk], theirs_len: usize, at: &Lines) -> std::result::Result<Lines, usize> {
+    let wanted = *at.start() - 1..(*at.end()).min(theirs_len);
+    if wanted.is_empty() {
+        return Err(all.len());
+    }
+    let k = all.partition_point(|h| h.a.end <= wanted.start);
+    if all.get(k).is_some_and(|h| h.a.start < wanted.end) {
+        return Err(k);
+    }
+    let (next, there) = if k > 0 { (all[k - 1].a.end, all[k - 1].b.end) } else { (0, 0) };
+    let start = there + (wanted.start - next) + 1;
+    Ok(start..=start + wanted.len() - 1)
+}
+
 /// `all` is what differs between the two. To find that takes long, so it is done once for a file.
 fn compare(all: &[Hunk], theirs: &[&[u8]], yours: &[&[u8]], at: &Lines, most: usize) -> Now {
-    let wanted = *at.start() - 1..(*at.end()).min(theirs.len());
-    // Up to where both are the same, and by how much the lines have moved.
-    let (mut next, mut there, mut found, mut is_same) = (0, 0, Difference { text: String::new(), count: 0, there: 0 }, true);
-    let mut start = None;
-    let mut push = |mark: char, line: &[u8]| {
-        found.count += 1;
-        found.there += usize::from(mark == '-');
-        if found.text.len() <= most {
-            found.text += &format!("{mark}{}\n", readable(line).trim_end());
-        }
+    let k = match locate_hunk(all, theirs.len(), at) {
+        Ok(now) => return Now::At(now),
+        Err(k) => k,
     };
-    let end = Hunk { a: theirs.len()..theirs.len(), b: yours.len()..yours.len() };
-    for h in all.iter().chain([&end]) {
+    let wanted = *at.start() - 1..(*at.end()).min(theirs.len());
+    if wanted.is_empty() {
+        return Now::Differs(Difference { text: String::new(), count: 0, there: 0 });
+    }
+    let mut next = if k > 0 { all[k - 1].a.end } else { 0 };
+    let mut found = Difference { text: String::new(), count: 0, there: 0 };
+    for h in &all[k..] {
         let from = next.max(wanted.start);
-        for line in theirs.get(from..h.a.start.min(wanted.end)).unwrap_or_default() {
-            start.get_or_insert(there + (from - next) + 1);
-            push(' ', line);
+        let to = h.a.start.min(wanted.end);
+        if from < to {
+            found.push_lines(' ', &theirs[from..to], most);
+        }
+        if h.a.start >= wanted.end {
+            return Now::Differs(found);
         }
         let touches = if h.a.is_empty() { wanted.start < h.a.start && h.a.start < wanted.end } else { h.a.start < wanted.end && wanted.start < h.a.end };
         if touches {
-            is_same = false;
-            h.b.clone().for_each(|i| push('-', yours[i]));
-            (h.a.start.max(wanted.start)..h.a.end.min(wanted.end)).for_each(|i| push('+', theirs[i]));
+            found.push_lines('-', &yours[h.b.clone()], most);
+            let a_start = h.a.start.max(wanted.start);
+            let a_end = h.a.end.min(wanted.end);
+            if a_start < a_end {
+                found.push_lines('+', &theirs[a_start..a_end], most);
+            }
         }
-        (next, there) = (h.a.end, h.b.end);
+        next = h.a.end;
     }
-    match start {
-        Some(start) if is_same => Now::At(start..=start + wanted.len() - 1),
-        _ => Now::Differs(found),
+    let from = next.max(wanted.start);
+    if from < wanted.end {
+        found.push_lines(' ', &theirs[from..wanted.end], most);
     }
+    Now::Differs(found)
 }
 
 /// Another version of a file that a message points at.
