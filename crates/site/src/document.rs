@@ -17,9 +17,24 @@ const LONG: usize = 4 << 20;
 /// Draws a document of the project whose pages are below `base`. If it has no headline, `title` is it, unless
 /// that is empty.
 pub fn draw(base: &str, title: &str, Document { path, text }: &Document) -> Html {
-    let mut page = Drawing { base, path, ..Drawing::default() };
+    let cap = (text.len() + text.len() / 4).min(LONG);
+    let mut page = Drawing {
+        base,
+        path,
+        out: String::with_capacity(cap),
+        open: Vec::with_capacity(8),
+        ..Drawing::default()
+    };
     page.read(text);
-    html! { @if !page.title && !title.is_empty() { h1 { (title) } } (Html::from_already_escaped(page.out)) }
+    if page.title || title.is_empty() {
+        return Html::from_already_escaped(page.out);
+    }
+    let mut out = String::with_capacity(page.out.len() + title.len() + 9);
+    out.push_str("<h1>");
+    push_escaped(&mut out, title);
+    out.push_str("</h1>");
+    out.push_str(&page.out);
+    Html::from_already_escaped(out)
 }
 
 /// A message, where a line is a line, and nothing is a headline. Whatever stands in `said`, such as
@@ -31,9 +46,19 @@ pub fn draw(base: &str, title: &str, Document { path, text }: &Document) -> Html
 /// stands there as it was written.
 pub fn words(base: &str, text: &str, said: &[(String, usize, Html)]) -> Html {
     let mut index = SaidIndex::new(said);
-    let mut page = Drawing { base, is_words: true, said: index.as_mut(), ..Drawing::default() };
+    let out_cap = (text.len() + text.len() / 4 + 32).min(LONG);
+    let seen_cap = text.len().min(LONG);
+    let mut page = Drawing {
+        base,
+        is_words: true,
+        said: index.as_mut(),
+        out: String::with_capacity(out_cap),
+        seen: String::with_capacity(seen_cap),
+        open: Vec::with_capacity(8),
+        ..Drawing::default()
+    };
     page.read(text);
-    if !letters(&page.seen).eq(letters(text)) {
+    if !letters_eq(&page.seen, text) {
         page.reset_for_fallback();
         page.begin("<p class=\"written\">", "</p>");
         page.words(text, false);
@@ -42,8 +67,45 @@ pub fn words(base: &str, text: &str, said: &[(String, usize, Html)]) -> Html {
     Html::from_already_escaped(page.out)
 }
 
-fn letters(text: &str) -> impl Iterator<Item = char> {
-    text.chars().filter(|c| c.is_alphanumeric())
+fn next_letter(s: &str, i: &mut usize) -> Option<char> {
+    let bytes = s.as_bytes();
+    while *i < bytes.len() {
+        let b = bytes[*i];
+        if b < 0x80 {
+            *i += 1;
+            if b.is_ascii_alphanumeric() {
+                return Some(b as char);
+            }
+        } else {
+            let c = s[*i..].chars().next()?;
+            *i += c.len_utf8();
+            if c.is_alphanumeric() {
+                return Some(c);
+            }
+        }
+    }
+    None
+}
+
+/// Checks whether `a` and `b` contain the exact same sequence of alphanumeric characters.
+fn letters_eq(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    let (mut ia, mut ib) = (0usize, 0usize);
+    loop {
+        // Identical ASCII bytes contribute identical alphanumeric (or non-alphanumeric) characters.
+        while ia < ab.len() && ib < bb.len() && ab[ia] == bb[ib] && ab[ia] < 0x80 {
+            ia += 1;
+            ib += 1;
+        }
+        match (next_letter(a, &mut ia), next_letter(b, &mut ib)) {
+            (Some(ca), Some(cb)) if ca == cb => {}
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
 }
 
 const OPTIONS: Options = Options::ENABLE_TABLES.union(Options::ENABLE_STRIKETHROUGH).union(Options::ENABLE_TASKLISTS);
@@ -97,12 +159,48 @@ fn starts_with_word(text: &str, at: usize) -> bool {
     if b < 0x80 { ASCII_WORD[b as usize] } else { text[at..].chars().next().is_some_and(char::is_alphanumeric) }
 }
 
+const fn splat(b: u8) -> u64 {
+    u64::from_ne_bytes([b; 8])
+}
+
+#[inline(always)]
+fn has_byte(word: u64, mask: u64) -> bool {
+    let x = word ^ mask;
+    (x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080) != 0
+}
+
+const SPLAT_AMP: u64 = splat(b'&');
+const SPLAT_LT: u64 = splat(b'<');
+const SPLAT_GT: u64 = splat(b'>');
+const SPLAT_QUOT: u64 = splat(b'"');
+const SPLAT_F3: u64 = splat(0xF3);
+
+#[inline]
+fn is_blank(text: &str) -> bool {
+    if text.as_bytes().first().is_some_and(|&b| b > 0x20 && b < 0x80) {
+        return false;
+    }
+    text.trim().is_empty()
+}
+
 /// Appends `text` to `out` with Maud's exact HTML escaping (`&`, `<`, `>`, `"`).
 fn push_escaped(out: &mut String, text: &str) {
     let bytes = text.as_bytes();
+    let len = bytes.len();
     let mut start = 0usize;
     let mut i = 0usize;
-    while i < bytes.len() {
+    while i < len {
+        while i + 8 <= len {
+            let chunk: [u8; 8] = [bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3], bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]];
+            let word = u64::from_ne_bytes(chunk);
+            if has_byte(word, SPLAT_AMP) | has_byte(word, SPLAT_LT) | has_byte(word, SPLAT_GT) | has_byte(word, SPLAT_QUOT) {
+                break;
+            }
+            i += 8;
+        }
+        if i >= len {
+            break;
+        }
         let esc = match bytes[i] {
             b'&' => "&amp;",
             b'<' => "&lt;",
@@ -120,7 +218,94 @@ fn push_escaped(out: &mut String, text: &str) {
         i += 1;
         start = i;
     }
-    if start < bytes.len() {
+    if start < len {
+        out.push_str(&text[start..]);
+    }
+}
+
+/// Appends `text` to `out` with HTML escaping, converting invisible Unicode Tag characters
+/// (`U+E0020..=U+E007E`) to their visible ASCII counterparts before escaping.
+fn push_escaped_tags(out: &mut String, text: &str) {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < len {
+        while i + 8 <= len {
+            let chunk: [u8; 8] = [bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3], bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]];
+            let word = u64::from_ne_bytes(chunk);
+            if has_byte(word, SPLAT_AMP)
+                | has_byte(word, SPLAT_LT)
+                | has_byte(word, SPLAT_GT)
+                | has_byte(word, SPLAT_QUOT)
+                | has_byte(word, SPLAT_F3)
+            {
+                break;
+            }
+            i += 8;
+        }
+        if i >= len {
+            break;
+        }
+        match bytes[i] {
+            b'&' => {
+                if start < i {
+                    out.push_str(&text[start..i]);
+                }
+                out.push_str("&amp;");
+                i += 1;
+                start = i;
+            }
+            b'<' => {
+                if start < i {
+                    out.push_str(&text[start..i]);
+                }
+                out.push_str("&lt;");
+                i += 1;
+                start = i;
+            }
+            b'>' => {
+                if start < i {
+                    out.push_str(&text[start..i]);
+                }
+                out.push_str("&gt;");
+                i += 1;
+                start = i;
+            }
+            b'"' => {
+                if start < i {
+                    out.push_str(&text[start..i]);
+                }
+                out.push_str("&quot;");
+                i += 1;
+                start = i;
+            }
+            // UTF-8 of U+E0020..=U+E007E:
+            //   0xF3 0xA0 0x80 0xA0..=0xBF -> ASCII 0x20..=0x3F
+            //   0xF3 0xA0 0x81 0x80..=0xBE -> ASCII 0x40..=0x7E
+            0xF3 if i + 3 < len
+                && bytes[i + 1] == 0xA0
+                && ((bytes[i + 2] == 0x80 && bytes[i + 3] >= 0xA0)
+                    || (bytes[i + 2] == 0x81 && bytes[i + 3] <= 0xBE)) =>
+            {
+                if start < i {
+                    out.push_str(&text[start..i]);
+                }
+                let mapped = ((bytes[i + 2] & 1) << 6) | (bytes[i + 3] & 0x3F);
+                match mapped {
+                    b'&' => out.push_str("&amp;"),
+                    b'<' => out.push_str("&lt;"),
+                    b'>' => out.push_str("&gt;"),
+                    b'"' => out.push_str("&quot;"),
+                    b => out.push(b as char),
+                }
+                i += 4;
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if start < len {
         out.push_str(&text[start..]);
     }
 }
@@ -298,6 +483,8 @@ struct Drawing<'a, 's> {
     names: HashMap<String, usize>,
     /// The words of the heading that is being written.
     heading: String,
+    /// True while inside a non-deep document heading so `plain` only collects heading text then.
+    in_heading: bool,
     /// Up to where there are words, and not only pictures.
     wrote: usize,
 }
@@ -315,6 +502,7 @@ impl<'a> Drawing<'a, '_> {
         self.title = false;
         self.names.clear();
         self.heading.clear();
+        self.in_heading = false;
         self.wrote = 0;
         if let Some(said) = &mut self.said {
             said.reset_counts();
@@ -400,7 +588,9 @@ impl<'a> Drawing<'a, '_> {
             Event::Rule => self.out.push_str("<hr>"),
             Event::TaskListMarker(done) => {
                 self.out.push_str(if done { "☑ " } else { "☐ " });
-                self.seen.push_str(written);
+                if self.is_words {
+                    self.seen.push_str(written);
+                }
             }
             // In the middle of a sentence only a picture counts, or a new line. The words between two tags come by themselves.
             Event::InlineHtml(tag) => {
@@ -483,7 +673,7 @@ impl<'a> Drawing<'a, '_> {
             self.in_link -= 1;
         }
         // A picture from elsewhere isn't shown, and then nothing is left of the link or the line it was in.
-        if ["</p>", "</a>"].contains(&close) && self.out[inside..].trim().is_empty() {
+        if (close == "</p>" || close == "</a>") && is_blank(&self.out[inside..]) {
             return self.out.truncate(at);
         }
         if close == "</p>" && self.wrote <= inside {
@@ -501,6 +691,7 @@ impl<'a> Drawing<'a, '_> {
         };
         self.title |= close == "</h1>";
         self.heading.clear();
+        self.in_heading = !self.is_words && self.open.len() < DEEP;
         self.begin(open, close);
     }
 
@@ -508,15 +699,21 @@ impl<'a> Drawing<'a, '_> {
     fn end_heading(&mut self) {
         let Some(heading) = self.open.last() else { return };
         let (at, is_deep) = (heading.at, heading.close.is_empty());
+        self.in_heading = false;
         self.end();
-        let mut name = slug(&std::mem::take(&mut self.heading));
-        if !is_deep && !name.is_empty() && !self.is_words {
-            let times = self.names.entry(name.clone()).or_default();
-            if *times > 0 {
-                name = format!("{name}-{times}");
+        if !is_deep && !self.is_words {
+            let mut name = slug(&self.heading);
+            self.heading.clear();
+            if !name.is_empty() {
+                let times = self.names.entry(name.clone()).or_default();
+                if *times > 0 {
+                    name = format!("{name}-{times}");
+                }
+                *times += 1;
+                self.out.insert_str(at + 3, &format!(" id=\"to-{name}\""));
             }
-            *times += 1;
-            self.out.insert_str(at + 3, &format!(" id=\"to-{name}\""));
+        } else {
+            self.heading.clear();
         }
     }
 
@@ -631,16 +828,19 @@ impl<'a> Drawing<'a, '_> {
     }
 
     fn plain(&mut self, text: &str) {
-        self.heading.push_str(text);
+        if text.is_empty() {
+            return;
+        }
+        if self.in_heading {
+            self.heading.push_str(text);
+        }
         if self.is_words {
             self.seen.push_str(text);
-            // Letters of Unicode that agents read and no font draws.
-            let drawn: String = text.chars().map(|c| if ('\u{e0020}'..='\u{e007e}').contains(&c) { char::from(c as u8) } else { c }).collect();
-            self.out.push_str(&html! { (drawn) }.into_string());
+            push_escaped_tags(&mut self.out, text);
         } else {
-            self.out.push_str(&html! { (text) }.into_string());
+            push_escaped(&mut self.out, text);
         }
-        if !text.trim().is_empty() {
+        if !is_blank(text) {
             self.wrote = self.out.len();
         }
     }
