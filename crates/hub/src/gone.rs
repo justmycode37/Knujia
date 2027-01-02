@@ -78,7 +78,7 @@ impl People {
 }
 
 /// Projects whose grace period is over and that [`Hub::delete_old`] may remove.
-pub(crate) const OLD_PROJECTS_SQL: &str = "SELECT id, owner, name, file FROM projects WHERE gone <= ?1";
+pub(crate) const OLD_PROJECTS_SQL: &str = "SELECT id, owner, name, file FROM projects WHERE gone IS NOT NULL AND gone <= ?1";
 
 impl Hub {
     /// Refuses a folder that is from a deleted project of the same name, or everything in it would get into this one.
@@ -188,5 +188,25 @@ impl crate::Memory {
             *self.asked.lock() = None;
         }
         self.bell.ring([crate::Topic::Landing, crate::Topic::Tasks, crate::Topic::Checks]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::people::explain_plan;
+
+    #[test]
+    fn delete_old_query_uses_projects_gone_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let people = People::open_or_mend(&dir.path().join("hub.db"), &dir.path().join("copy.db")).unwrap();
+        people
+            .read(|db| {
+                let plan = explain_plan(db, OLD_PROJECTS_SQL, (now() - WEEK,));
+                assert!(plan.contains("projects_gone"), "delete_old plan: {plan}");
+                assert!(!plan.contains("SCAN projects"), "delete_old plan: {plan}");
+                Ok(())
+            })
+            .unwrap();
     }
 }
