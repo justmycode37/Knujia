@@ -516,3 +516,804 @@ fn is_used(view: &View, table: &str, row: &Map<String, Value>) -> Result<bool> {
 fn is_there(view: &View, table: &str, row: &Map<String, Value>) -> Result<bool> {
     Ok(view.value::<i64>(&format!("SELECT 1 FROM {table} WHERE id = ?1 AND at = ?2"), (row["id"].as_i64(), row["at"].as_i64()))?.is_some())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hub::{Caller, Hub};
+    use knujia_core::commands::Call;
+    use knujia_core::objects::{FileRef, Kind};
+    use knujia_core::reply::Reply;
+    use knujia_core::wire::{Blobs, Move};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    use std::hint::black_box;
+    use std::time::Instant;
+    use tempfile::TempDir;
+
+    // --- Verbatim reference copies of original implementations for bit-for-bit differential tests ---
+
+    fn ref_key(dir: &Path) -> Result<[u8; 32]> {
+        static MAKING: Mutex<()> = Mutex::new(());
+        let _one = MAKING.lock();
+        let file = dir.join("seal");
+        if let Ok(key) = std::fs::read(&file)
+            && let Ok(key) = key.try_into()
+        {
+            return Ok(key);
+        }
+        let mut key = [0; 32];
+        getrandom::fill(&mut key).map_err(|e| err!("internal", "no random numbers: {e}").status(500))?;
+        let new = file.with_extension("new");
+        let mut out = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&new)?;
+        out.write_all(&key)?;
+        out.sync_all()?;
+        std::fs::rename(new, file)?;
+        Ok(key)
+    }
+
+    fn ref_newest(view: &View, of: &[On]) -> Result<Option<On>> {
+        let on_trunk = of.iter().filter_map(|on| is_on_trunk(view, *on).map(|is| is.then_some(*on)).transpose());
+        Ok(on_trunk.collect::<Result<Vec<_>>>()?.into_iter().max())
+    }
+
+    fn ref_columns(view: &View, table: &str) -> Result<Vec<(String, bool)>> {
+        view.rows("SELECT name, type = 'BLOB' FROM pragma_table_info(?1)", (table,))
+    }
+
+    fn ref_row(view: &View, table: &str, id: i64) -> Result<Option<Map<String, Value>>> {
+        let all: Vec<String> = ref_columns(view, table)?
+            .into_iter()
+            .map(|(name, is_blob)| if is_blob { format!("'{name}', hex({name})") } else { format!("'{name}', {name}") })
+            .collect();
+        Ok(view.value::<Json<Map<String, Value>>>(&format!("SELECT json_object({}) FROM {table} WHERE id = ?1", all.join(", ")), (id,))?.map(|row| row.0))
+    }
+
+    fn ref_sealed(project: &Project, receipt: &[u8]) -> Result<Arc<[u8]>> {
+        Ok([&seal(&ref_key(&project.dir)?, receipt).0[..], receipt].concat().into())
+    }
+
+    fn ref_receipts(project: &Project, knows: &[On], forgotten: Option<Millis>, room: u64) -> Result<Vec<(On, Arc<[u8]>)>> {
+        project.read(|view| {
+            let head = view.head()?;
+            let last = forget::last(view)?;
+            let is_behind = !knows.is_empty() && forgotten.is_some_and(|at| at < last);
+            let known = if is_behind { 0 } else { ref_newest(view, knows)?.map_or(0, |on| on.0.0) };
+            let (mut all, mut size) = (vec![], 0);
+            for id in (known.max(head.id.0 - MOST) + 1..=head.id.0).rev() {
+                let change = view.get_change(ChangeId(id))?;
+                if known == 0 && !is_behind && change.at < head.at - HOUR {
+                    break;
+                }
+                let Some(submission) = change.submission.map(|id| view.submission(id)).transpose()? else { break };
+                let before = view.get_change(ChangeId(id - 1))?;
+                let edits: Edits = diff_trees(view, before.tree, change.tree)?.into_iter().map(|d| (d.path, d.after)).collect();
+                let mut blobs = vec![];
+                let of = |hash: Hash| Ok((view.size(hash)?, hash));
+                for (bytes, hash) in edits.values().flatten().map(|file| of(file.hash)).collect::<Result<BTreeSet<_>>>()? {
+                    if size + bytes > room {
+                        break;
+                    }
+                    size += bytes;
+                    if !forget::is_gone(view, hash)? {
+                        blobs.push((hash, view.blob(hash)?));
+                    }
+                }
+                let mut rows = vec![];
+                for (table, id) in [
+                    ("changes", Some(id)),
+                    ("submissions", Some(submission.id.0)),
+                    ("workspaces", Some(submission.workspace.0)),
+                    ("tasks", change.task.map(|id| id.0)),
+                ] {
+                    rows.extend(id.map(|id| ref_row(view, table, id)).transpose()?.flatten().map(|row| (table.to_string(), row)));
+                }
+                let on = (change.id, change.hash);
+                let undoes = submission.undoes.map(|id| Ok::<_, Error>((id, view.get_change(id)?.hash))).transpose()?;
+                let receipt = pack(
+                    &Receipt { project: view.get_change(ChangeId(1))?.hash, on, before: (before.id, before.hash), rows, edits, undoes },
+                    &blobs,
+                )?;
+                all.push((on, ref_sealed(project, &receipt)?));
+            }
+            all.reverse();
+            Ok(all)
+        })
+    }
+
+    fn ref_along(project: &Project, knows: &[On], forgotten: Option<Millis>, desk: Option<&Desk>, answer: &mut Answer) -> Result<Vec<(On, Hash)>> {
+        let Some(to) = &answer.desk else { return Ok(vec![]) };
+        if let (Some(knows), Some(was), Some(is)) = (project.read(|view| ref_newest(view, knows))?, desk.and_then(|desk| desk.on.first()), to.on)
+            && knows.0 >= was.0
+            && !answer.blobs.is_empty()
+        {
+            let landed: HashSet<Hash> = project.read(|view| {
+                if !is_on_trunk(view, *was)? {
+                    return Ok(HashSet::new());
+                }
+                Ok(diff_trees(view, view.get_change(was.0)?.tree, view.get_change(is.0)?.tree)?.into_iter().filter_map(|d| Some(d.after?.hash)).collect())
+            })?;
+            answer.blobs.retain(|(hash, _)| !landed.contains(hash));
+        }
+        let new: Vec<_> = ref_receipts(project, knows, forgotten, SENT_ALONG)?.into_iter().map(|(on, receipt)| (on, Hash::of(&receipt), receipt)).collect();
+        Ok(new
+            .into_iter()
+            .map(|(on, hash, receipt)| {
+                answer.blobs.push((hash, receipt));
+                (on, hash)
+            })
+            .collect())
+    }
+
+    // --- Test & benchmark fixtures ---
+
+    struct Fixture {
+        home: TempDir,
+        _hub: Hub,
+        project: Arc<Project>,
+        who: Caller,
+        files: BTreeMap<String, Arc<[u8]>>,
+        base: BTreeMap<String, FileRef>,
+        tree: Hash,
+        workspace: Option<WorkspaceId>,
+        on: Vec<On>,
+        stamp: u64,
+        turn: u64,
+        call_id: u64,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let home = tempfile::tempdir().unwrap();
+            let hub = Hub::open(home.path()).unwrap();
+            let project = hub.create("p").unwrap();
+            let head = project.read(|v| v.head()).unwrap();
+            Self {
+                home,
+                _hub: hub,
+                project,
+                who: Caller::named("ann"),
+                files: BTreeMap::new(),
+                base: BTreeMap::new(),
+                tree: head.tree,
+                workspace: None,
+                on: vec![(head.id, head.hash)],
+                stamp: 1,
+                turn: 0,
+                call_id: 0,
+            }
+        }
+
+        fn call(&mut self, command: &str, args: Value) -> Answer {
+            self.call_id += 1;
+            let now: BTreeMap<String, FileRef> =
+                self.files.iter().map(|(path, data)| (path.clone(), FileRef { kind: Kind::File, hash: Hash::of(data) })).collect();
+            let mut edits = Edits::new();
+            let mut blobs = Blobs::new();
+            for (path, file) in &now {
+                if self.base.get(path) != Some(file) {
+                    edits.insert(path.clone(), Some(*file));
+                    blobs.insert(file.hash, self.files[path].clone());
+                }
+            }
+            for path in self.base.keys() {
+                if !now.contains_key(path) {
+                    edits.insert(path.clone(), None);
+                }
+            }
+            self.turn += 1;
+            let desk = Desk {
+                workspace: self.workspace,
+                tree: self.tree,
+                stamp: self.stamp,
+                turn: self.turn,
+                edits,
+                on: self.on.clone(),
+                ..Desk::default()
+            };
+            let call = Call::read(command, args).unwrap();
+            let answer = self.project.call(&self.who, &self.call_id.to_string(), &call, Some(&desk), &blobs).unwrap();
+            if let Some(to) = &answer.desk {
+                let by_hash: Blobs = answer.blobs.iter().cloned().collect();
+                for (path, file) in &to.files {
+                    match file {
+                        None => _ = self.files.remove(path),
+                        Some(file) => _ = self.files.insert(path.clone(), by_hash[&file.hash].clone()),
+                    }
+                }
+                self.on = to.on.map_or_else(Vec::new, |on| vec![on]);
+                self.base = self.files.iter().map(|(path, data)| (path.clone(), FileRef { kind: Kind::File, hash: Hash::of(data) })).collect();
+                self.tree = to.tree;
+                self.workspace = to.workspace;
+                self.stamp += 1;
+                self.turn = 0;
+            }
+            answer
+        }
+
+        fn start(&mut self, what: &str) {
+            self.call("start", json!({ "what": what }));
+        }
+
+        fn write(&mut self, path: &str, data: impl AsRef<[u8]>) {
+            self.files.insert(path.to_string(), Arc::from(data.as_ref()));
+        }
+
+        fn remove(&mut self, path: &str) {
+            self.files.remove(path);
+        }
+
+        fn land(&mut self, summary: &str, more: bool) {
+            self.call("land", json!({ "summary": summary, "why": "Because.", "more": more }));
+        }
+
+        fn all_ons(&self) -> Vec<On> {
+            self.project.read(|v| v.rows("SELECT id, hash FROM changes ORDER BY id", ())).unwrap()
+        }
+    }
+
+    fn realistic_source(change_idx: usize, file_idx: usize, target_bytes: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(target_bytes + 128);
+        let mut line = 0usize;
+        while out.len() < target_bytes {
+            let text = format!(
+                "pub fn handle_change_{change_idx}_file_{file_idx}_step_{line}(input: u64) -> u64 {{ input.wrapping_mul({0}).wrapping_add({1}) }}\n",
+                (change_idx * 31 + file_idx * 17 + line * 13 + 3),
+                (change_idx ^ (file_idx << 8) ^ line),
+            );
+            out.extend_from_slice(text.as_bytes());
+            line += 1;
+        }
+        out.truncate(target_bytes);
+        out
+    }
+
+    fn assert_receipts_eq(project: &Project, knows: &[On], forgotten: Option<Millis>, room: u64, label: &str) {
+        let expected = ref_receipts(project, knows, forgotten, room).unwrap();
+        let actual = receipts(project, knows, forgotten, room).unwrap();
+        assert_eq!(actual.len(), expected.len(), "{label}: receipt count mismatch");
+        for (idx, ((a_on, a_bytes), (e_on, e_bytes))) in actual.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(a_on, e_on, "{label}[{idx}]: On mismatch");
+            assert_eq!(a_bytes.as_ref(), e_bytes.as_ref(), "{label}[{idx}]: sealed receipt bytes differ");
+        }
+    }
+
+    fn clone_answer(answer: &Answer) -> Answer {
+        Answer {
+            reply: answer.reply.clone(),
+            desk: answer.desk.clone(),
+            blobs: answer.blobs.clone(),
+            until: answer.until.clone(),
+        }
+    }
+
+    fn assert_along_eq(project: &Project, knows: &[On], forgotten: Option<Millis>, desk: Option<&Desk>, template: &Answer, label: &str) {
+        let mut expected_ans = clone_answer(template);
+        let mut actual_ans = clone_answer(template);
+        let expected_landed = ref_along(project, knows, forgotten, desk, &mut expected_ans).unwrap();
+        let actual_landed = along(project, knows, forgotten, desk, &mut actual_ans).unwrap();
+        assert_eq!(actual_landed, expected_landed, "{label}: landed mismatch");
+        assert_eq!(actual_ans.blobs.len(), expected_ans.blobs.len(), "{label}: blobs count mismatch");
+        for (idx, ((a_hash, a_bytes), (e_hash, e_bytes))) in actual_ans.blobs.iter().zip(expected_ans.blobs.iter()).enumerate() {
+            assert_eq!(a_hash, e_hash, "{label}: blob[{idx}] hash mismatch");
+            assert_eq!(a_bytes.as_ref(), e_bytes.as_ref(), "{label}: blob[{idx}] bytes mismatch");
+        }
+    }
+
+    fn median_us(runs: usize, mut setup: impl FnMut(), mut f: impl FnMut()) -> f64 {
+        let mut samples = Vec::with_capacity(runs);
+        for _ in 0..runs {
+            setup();
+            let t0 = Instant::now();
+            f();
+            samples.push(t0.elapsed().as_secs_f64() * 1e6);
+        }
+        samples.sort_by(|a, b| a.total_cmp(b));
+        samples[runs / 2]
+    }
+
+    fn copy_dir_all(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let dst = to.join(entry.file_name());
+            if entry.path().is_dir() {
+                copy_dir_all(&entry.path(), &dst);
+            } else {
+                std::fs::copy(entry.path(), dst).unwrap();
+            }
+        }
+    }
+
+    // --- Comprehensive differential equivalence tests ---
+
+    #[test]
+    fn receipts_match_reference_across_empty_single_and_multi_change_history() {
+        let mut fx = Fixture::new();
+        // Only C1 (Start, no submission).
+        assert_receipts_eq(&fx.project, &[], None, SENT_ALONG, "fresh-empty");
+
+        // Single change with task.
+        fx.start("First task");
+        fx.write("src/a.rs", "fn a() -> i32 { 1 }\n");
+        fx.write("src/empty.txt", "");
+        fx.land("Land first", true);
+        let ons = fx.all_ons();
+        assert_receipts_eq(&fx.project, &[], None, SENT_ALONG, "single-cold");
+        assert_receipts_eq(&fx.project, &[], None, SENT_ALONG, "single-warm");
+        assert_receipts_eq(&fx.project, &[ons[1]], None, SENT_ALONG, "single-already-known");
+
+        // Multiple changes: shared workspace/task, duplicate blob hashes across two paths, deletions, loose change without task.
+        fx.write("src/dup1.txt", "identical content across two files\n");
+        fx.write("src/dup2.txt", "identical content across two files\n");
+        fx.land("Duplicate blobs", false);
+
+        fx.write("src/loose.rs", "pub const X: u32 = 42;\n");
+        fx.remove("src/dup2.txt");
+        fx.land("Loose deletion and add", false);
+
+        for i in 0..5 {
+            fx.start(&format!("Task {i}"));
+            fx.write(&format!("src/m{i}.rs"), realistic_source(i, 0, 1024));
+            fx.land(&format!("Change {i}"), false);
+        }
+
+        let ons = fx.all_ons();
+        let newest_first: Vec<On> = ons.iter().copied().rev().collect();
+        for (label, knows) in [
+            ("multi-empty-cold", &[][..]),
+            ("multi-empty-warm", &[][..]),
+            ("multi-latest", &newest_first[..1]),
+            ("multi-mid", &newest_first[3..6]),
+            ("multi-old", &ons[1..3]),
+        ] {
+            assert_receipts_eq(&fx.project, knows, None, SENT_ALONG, label);
+        }
+    }
+
+    #[test]
+    fn receipts_match_reference_under_tight_room_partial_cutoffs() {
+        let mut fx = Fixture::new();
+        fx.start("Sized files");
+        fx.write("zero.txt", "");
+        fx.write("tiny.txt", "a".repeat(50));
+        fx.write("small.txt", "b".repeat(200));
+        fx.write("med.txt", "c".repeat(600));
+        fx.land("First batch", false);
+
+        fx.start("More sized files");
+        fx.write("p1.txt", "d".repeat(120));
+        fx.write("p2.txt", "e".repeat(450));
+        fx.write("p3.txt", "f".repeat(1500));
+        fx.land("Second batch", false);
+
+        // First: tight room first (must not cache partial receipts), then generous, then tight again (must not return full cached receipt!).
+        for room in [0u64, 1, 50, 120, 170, 400, 570, 620, 1000, 2070, 2500, 5000, SENT_ALONG, 400, 120, 0, SENT_ALONG] {
+            assert_receipts_eq(&fx.project, &[], None, room, &format!("room-{room}"));
+        }
+    }
+
+    #[test]
+    fn receipts_invalidate_when_forgotten_changes_including_same_timestamp_forks() {
+        let mut fx = Fixture::new();
+        let person = Caller { name: "eva".into(), person: true, ..Caller::default() };
+        fx.start("Secrets");
+        fx.write("secret_a.txt", "super_secret_token_alpha_123456\n");
+        fx.write("secret_b.txt", "super_secret_token_beta_789012\n");
+        fx.land("Add secrets", false);
+
+        fx.start("Remove secrets from trunk");
+        fx.remove("secret_a.txt");
+        fx.remove("secret_b.txt");
+        fx.write("clean.txt", "clean file content\n");
+        fx.land("Clean trunk", false);
+
+        // Warm cache before any forget.
+        assert_receipts_eq(&fx.project, &[], None, SENT_ALONG, "before-forget-cold");
+        assert_receipts_eq(&fx.project, &[], None, SENT_ALONG, "before-forget-warm");
+
+        // Fork the hub (same seal key, same project hash, same trunk!) before forgetting.
+        fx.project.db.settle().unwrap();
+        let fork_dir = tempfile::tempdir().unwrap();
+        copy_dir_all(fx.home.path(), fork_dir.path());
+        let fork_hub = Hub::open(fork_dir.path()).unwrap();
+        let fork_project = fork_hub.project("p").unwrap();
+
+        // Forget secret_a in original hub via real forget command.
+        let forget_call = Call::read("forget", json!({ "path": "secret_a.txt", "for_good": true })).unwrap();
+        fx.project.call(&person, "forget-1", &forget_call, None, &Blobs::new()).unwrap();
+        let last = fx.project.read(forget::last).unwrap();
+        let ons = fx.all_ons();
+        assert_receipts_eq(&fx.project, &[], None, SENT_ALONG, "after-forget-none");
+        assert_receipts_eq(&fx.project, &[ons[ons.len() - 1]], Some(0), SENT_ALONG, "after-forget-behind");
+        assert_receipts_eq(&fx.project, &[ons[ons.len() - 1]], Some(last), SENT_ALONG, "after-forget-caught-up");
+
+        // Insert an older timestamp row into `forgotten` (max(at) does NOT change — mimics once_more replay!).
+        let hash_b = Hash::of(b"super_secret_token_beta_789012\n");
+        fx.project
+            .write(|tx| {
+                tx.run(
+                    "INSERT OR IGNORE INTO forgotten (hash, path, by, at) VALUES (?1, 'secret_b.txt', 'eva', ?2)",
+                    (hash_b, last - 10),
+                )
+                .map(drop)
+            })
+            .unwrap();
+        assert_receipts_eq(&fx.project, &[], None, SENT_ALONG, "after-older-forgotten-row");
+
+        // In the fork (same seal key & project hash!), insert a DIFFERENT forgotten hash at the EXACT SAME timestamp `last`!
+        let hash_clean = Hash::of(b"clean file content\n");
+        fork_project
+            .write(|tx| {
+                tx.run(
+                    "INSERT OR IGNORE INTO forgotten (hash, path, by, at) VALUES (?1, 'clean.txt', 'eva', ?2)",
+                    (hash_clean, last),
+                )
+                .map(drop)
+            })
+            .unwrap();
+        assert_receipts_eq(&fork_project, &[], None, SENT_ALONG, "fork-same-timestamp-different-hash");
+        assert_receipts_eq(&fx.project, &[], None, SENT_ALONG, "orig-still-matches-after-fork");
+    }
+
+    #[test]
+    fn receipts_invalidate_when_rows_mutate_after_landing() {
+        let mut fx = Fixture::new();
+        fx.start("Mutable task");
+        fx.write("src/lib.rs", "pub fn v1() {}\n");
+        fx.land("Step 1", true);
+
+        // Warm the cache.
+        assert_receipts_eq(&fx.project, &[], None, SENT_ALONG, "initial-cold");
+        assert_receipts_eq(&fx.project, &[], None, SENT_ALONG, "initial-warm");
+
+        // Mutate task row after landing.
+        fx.project.write(|tx| tx.run("UPDATE tasks SET title = 'Renamed task', result = 'updated' WHERE id = 1", ()).map(drop)).unwrap();
+        assert_receipts_eq(&fx.project, &[], None, SENT_ALONG, "after-task-update");
+
+        // Mutate workspace row after landing (e.g. saving new edits on active workspace).
+        fx.write("src/lib.rs", "pub fn v1() {}\npub fn v2() {}\n");
+        fx.call("save", json!({ "note": "More work" }));
+        assert_receipts_eq(&fx.project, &[], None, SENT_ALONG, "after-workspace-update");
+
+        // Mutate submission row after landing.
+        fx.project.write(|tx| tx.run("UPDATE submissions SET detail = json_set(detail, '$.checked', 1) WHERE id = 1", ()).map(drop)).unwrap();
+        assert_receipts_eq(&fx.project, &[], None, SENT_ALONG, "after-submission-update");
+
+        // Mutate changes row after landing (e.g. background line/file counting).
+        fx.project.write(|tx| tx.run("UPDATE changes SET added = 999, removed = 7 WHERE id = 2", ()).map(drop)).unwrap();
+        assert_receipts_eq(&fx.project, &[], None, SENT_ALONG, "after-change-update");
+    }
+
+    #[test]
+    fn key_cache_invalidates_on_seal_replacement_rotation_corruption_and_deletion() {
+        let mut fx = Fixture::new();
+        fx.start("Key test");
+        fx.write("a.txt", "hello\n");
+        fx.land("One", false);
+
+        let dir = fx.project.dir.clone();
+        let seal_file = dir.join("seal");
+
+        let k1 = key(&dir).unwrap();
+        assert_eq!(k1, ref_key(&dir).unwrap());
+        assert_eq!(key(&dir).unwrap(), k1);
+        assert_receipts_eq(&fx.project, &[], None, SENT_ALONG, "key-v1");
+
+        // Atomic rotation via rename (new inode).
+        let k2 = [0xA5u8; 32];
+        let tmp = seal_file.with_extension("rot");
+        std::fs::write(&tmp, k2).unwrap();
+        std::fs::rename(&tmp, &seal_file).unwrap();
+        assert_eq!(key(&dir).unwrap(), k2);
+        assert_eq!(ref_key(&dir).unwrap(), k2);
+        assert_receipts_eq(&fx.project, &[], None, SENT_ALONG, "key-rotated");
+
+        // Corrupt length -> regenerates valid 32-byte key.
+        std::fs::write(&seal_file, b"too-short").unwrap();
+        let k3 = key(&dir).unwrap();
+        assert_ne!(k3, k2);
+        assert_eq!(ref_key(&dir).unwrap(), k3);
+        assert_receipts_eq(&fx.project, &[], None, SENT_ALONG, "key-regenerated-after-corrupt");
+
+        // Delete seal file -> regenerates new 32-byte key.
+        std::fs::remove_file(&seal_file).unwrap();
+        let k4 = key(&dir).unwrap();
+        assert_ne!(k4, k3);
+        assert_eq!(ref_key(&dir).unwrap(), k4);
+        assert_receipts_eq(&fx.project, &[], None, SENT_ALONG, "key-regenerated-after-delete");
+    }
+
+    #[test]
+    fn newest_matches_reference_for_empty_partial_unordered_duplicate_and_off_trunk_knows() {
+        let mut fx = Fixture::new();
+        for i in 0..10 {
+            fx.write("f.txt", format!("version {i}\n"));
+            fx.land(&format!("v{i}"), false);
+        }
+        let ons = fx.all_ons();
+        let bogus_same_id = (ons[9].0, Hash::of(b"wrong-hash-9"));
+        let bogus_future = (ChangeId(999), Hash::of(b"future"));
+        let bogus_low = (ChangeId(3), Hash::of(b"wrong-hash-3"));
+
+        let cases: Vec<(&str, Vec<On>)> = vec![
+            ("empty", vec![]),
+            ("single-on-trunk", vec![ons[5]]),
+            ("single-off-trunk", vec![bogus_future]),
+            ("desc-all-on-trunk", ons.iter().copied().rev().collect()),
+            ("asc-all-on-trunk", ons.clone()),
+            ("desc-head-off-trunk", vec![bogus_future, bogus_same_id, ons[7], ons[3]]),
+            ("all-off-trunk", vec![bogus_future, bogus_same_id, bogus_low]),
+            ("duplicates-and-same-id-collision", vec![bogus_same_id, ons[9], bogus_same_id, ons[4], ons[9], ons[4]]),
+            ("unordered-mixed", vec![ons[2], bogus_future, ons[8], bogus_low, ons[1], ons[6], bogus_same_id, ons[8]]),
+        ];
+
+        fx.project
+            .read(|view| {
+                for (label, knows) in &cases {
+                    let expected = ref_newest(view, knows)?;
+                    let actual = newest(view, knows)?;
+                    assert_eq!(actual, expected, "{label}");
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn receipts_with_undoes_and_hour_cutoff_match_reference() {
+        let mut fx = Fixture::new();
+        fx.start("To undo");
+        fx.write("a.txt", "before\n");
+        fx.land("Good", false);
+
+        fx.start("Bad change");
+        fx.write("a.txt", "bad\n");
+        fx.land("Bad", false);
+
+        fx.call("undo", json!({ "what": "C3", "why": "Revert bad change." }));
+        assert_receipts_eq(&fx.project, &[], None, SENT_ALONG, "undo-cold");
+        assert_receipts_eq(&fx.project, &[], None, SENT_ALONG, "undo-warm");
+
+        // Backdate C2 and C3 beyond HOUR relative to head (C4).
+        let head_at = fx.project.read(|v| Ok(v.head()?.at)).unwrap();
+        fx.project.write(|tx| tx.run("UPDATE changes SET at = ?1 WHERE id IN (2, 3)", (head_at - HOUR - 1_000,)).map(drop)).unwrap();
+        // known == 0 && !is_behind stops before C3.
+        assert_receipts_eq(&fx.project, &[], None, SENT_ALONG, "hour-cutoff-known-empty");
+        // is_behind == true ignores HOUR cutoff.
+        fx.project
+            .write(|tx| tx.run("INSERT INTO forgotten (hash, path, by, at) VALUES (?1, 'x.txt', 'eva', 500)", (Hash::of(b"x"),)).map(drop))
+            .unwrap();
+        let ons = fx.all_ons();
+        assert_receipts_eq(&fx.project, &[ons[3]], Some(100), SENT_ALONG, "hour-cutoff-ignored-when-behind");
+    }
+
+    #[test]
+    fn along_matches_reference_across_blob_deduplication_cases() {
+        let mut fx = Fixture::new();
+        fx.start("One");
+        fx.write("a.txt", "alpha v1\n");
+        fx.write("b.txt", "beta v1\n");
+        fx.land("One", false);
+
+        fx.start("Two");
+        fx.write("a.txt", "alpha v2\n");
+        fx.write("c.txt", "gamma v1\n");
+        fx.land("Two", false);
+
+        let ons = fx.all_ons();
+        let c1 = ons[0];
+        let c2 = ons[1];
+        let c3 = ons[2];
+        let h_a2 = Hash::of(b"alpha v2\n");
+        let h_c1 = Hash::of(b"gamma v1\n");
+        let h_extra = Hash::of(b"unlanded local blob\n");
+
+        let mk_answer = |desk_move: Option<Move>, blobs: Vec<(Hash, Arc<[u8]>)>| Answer {
+            reply: Reply::default(),
+            desk: desk_move,
+            blobs,
+            until: vec![],
+        };
+        let tree_c3 = fx.project.read(|v| Ok(v.get_change(c3.0)?.tree)).unwrap();
+        let move_to_c3 = Move { workspace: None, tree: tree_c3, on: Some(c3), files: BTreeMap::new(), left_out: BTreeMap::new() };
+        let move_no_on = Move { on: None, ..move_to_c3.clone() };
+        let blobs_mixed: Vec<(Hash, Arc<[u8]>)> = vec![
+            (h_a2, Arc::from(&b"alpha v2\n"[..])),
+            (h_extra, Arc::from(&b"unlanded local blob\n"[..])),
+            (h_c1, Arc::from(&b"gamma v1\n"[..])),
+        ];
+
+        // 1. answer.desk is None.
+        assert_along_eq(&fx.project, &[c2], None, None, &mk_answer(None, blobs_mixed.clone()), "no-answer-desk");
+
+        // 2. desk is None.
+        assert_along_eq(&fx.project, &[c2], None, None, &mk_answer(Some(move_to_c3.clone()), blobs_mixed.clone()), "no-request-desk");
+
+        // 3. to.on is None.
+        let desk_at_c2 = Desk { on: vec![c2], ..Desk::default() };
+        assert_along_eq(&fx.project, &[c2], None, Some(&desk_at_c2), &mk_answer(Some(move_no_on), blobs_mixed.clone()), "to-on-none");
+
+        // 4. knows >= was, was on trunk, mixed blobs -> strips landed (h_a2, h_c1), keeps h_extra, appends C3 receipt!
+        assert_along_eq(
+            &fx.project,
+            &[c2],
+            None,
+            Some(&desk_at_c2),
+            &mk_answer(Some(move_to_c3.clone()), blobs_mixed.clone()),
+            "dedup-strip-cold",
+        );
+        // Same again with warm cache!
+        assert_along_eq(
+            &fx.project,
+            &[c2],
+            None,
+            Some(&desk_at_c2),
+            &mk_answer(Some(move_to_c3.clone()), blobs_mixed.clone()),
+            "dedup-strip-warm",
+        );
+
+        // 5. knows < was -> must NOT strip blobs!
+        assert_along_eq(
+            &fx.project,
+            &[c1],
+            None,
+            Some(&desk_at_c2),
+            &mk_answer(Some(move_to_c3.clone()), blobs_mixed.clone()),
+            "knows-below-was",
+        );
+
+        // 6. was NOT on trunk (wrong hash) -> must NOT strip blobs!
+        let desk_off_trunk = Desk { on: vec![(c2.0, Hash::of(b"not-trunk"))], ..Desk::default() };
+        assert_along_eq(
+            &fx.project,
+            &[c3, c2],
+            None,
+            Some(&desk_off_trunk),
+            &mk_answer(Some(move_to_c3.clone()), blobs_mixed.clone()),
+            "was-off-trunk",
+        );
+
+        // 7. was == is (already at c3) -> nothing stripped, no new receipts.
+        let desk_at_c3 = Desk { on: vec![c3], ..Desk::default() };
+        assert_along_eq(
+            &fx.project,
+            &[c3, c2],
+            None,
+            Some(&desk_at_c3),
+            &mk_answer(Some(move_to_c3.clone()), blobs_mixed.clone()),
+            "was-equals-is",
+        );
+
+        // 8. Empty answer.blobs with knows=[c2] -> appends C3 receipt cleanly.
+        assert_along_eq(&fx.project, &[c2], None, Some(&desk_at_c2), &mk_answer(Some(move_to_c3), vec![]), "empty-blobs");
+    }
+
+    #[test]
+    fn receipts_invalidate_when_table_schema_changes() {
+        let mut fx = Fixture::new();
+        fx.start("Schema change");
+        fx.write("a.txt", "hello\n");
+        fx.land("One", false);
+
+        assert_receipts_eq(&fx.project, &[], None, SENT_ALONG, "before-alter-cold");
+        assert_receipts_eq(&fx.project, &[], None, SENT_ALONG, "before-alter-warm");
+
+        fx.project.write(|tx| tx.run("ALTER TABLE tasks ADD COLUMN extra TEXT NOT NULL DEFAULT 'v2'", ()).map(drop)).unwrap();
+        assert_receipts_eq(&fx.project, &[], None, SENT_ALONG, "after-alter");
+    }
+
+    /// Reproducible `--release` benchmark for `back::receipts` and `back::along` (median of 5 runs):
+    /// `cargo test -p knujia-hub --release --lib back::tests::bench_back_receipts_and_along -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_back_receipts_and_along() {
+        let mut fx = Fixture::new();
+        for c in 0..50 {
+            fx.start(&format!("Task {c}"));
+            for f in 0..5 {
+                fx.write(&format!("src/mod_{f}.rs"), realistic_source(c, f, 16 * 1024));
+            }
+            fx.land(&format!("Land change {c}"), false);
+        }
+
+        let ons = fx.all_ons();
+        assert_eq!(ons.len(), 51, "1 Start + 50 landed changes");
+        let head = *ons.last().unwrap();
+        let prev = ons[ons.len() - 2];
+        // 50 entries in `knows` covering C1..=C50 (newest first, leaving only C51 new).
+        let knows_50: Vec<On> = ons[..50].iter().copied().rev().collect();
+        assert_eq!(knows_50.len(), 50);
+
+        // 1. receipts_50_changes_cold (50 changes, cold cache, knows = []).
+        let cold_50_us = median_us(
+            5,
+            || {},
+            || {
+                let res = receipts(&fx.project, &[], None, SENT_ALONG).unwrap();
+                assert_eq!(res.len(), 50);
+                black_box(res.len());
+            },
+        );
+
+        // Warm up caches once before warm benchmarks.
+        let warm_check = receipts(&fx.project, &[], None, SENT_ALONG).unwrap();
+        assert_eq!(warm_check.len(), 50);
+
+        // 2. receipts_50_changes_warm (50 changes, warm cache, knows = []).
+        const WARM_50_ITERS: usize = 5;
+        let warm_50_us = median_us(
+            5,
+            || {},
+            || {
+                for _ in 0..WARM_50_ITERS {
+                    let res = receipts(&fx.project, &[], None, SENT_ALONG).unwrap();
+                    assert_eq!(res.len(), 50);
+                    black_box(res.len());
+                }
+            },
+        ) / WARM_50_ITERS as f64;
+
+        // 3. receipts_1_new_change_warm (1 new change, 50 entries in `knows`, warm cache).
+        const WARM_1_ITERS: usize = 50;
+        let warm_1_us = median_us(
+            5,
+            || {},
+            || {
+                for _ in 0..WARM_1_ITERS {
+                    let res = receipts(&fx.project, &knows_50, None, SENT_ALONG).unwrap();
+                    assert_eq!(res.len(), 1);
+                    black_box(res.len());
+                }
+            },
+        ) / WARM_1_ITERS as f64;
+
+        // 4. along_1_new_change_warm (`back::along` end-to-end with 50 `knows` and warm cache).
+        let head_tree = fx.project.read(|v| Ok(v.get_change(head.0)?.tree)).unwrap();
+        let prev_tree = fx.project.read(|v| Ok(v.get_change(prev.0)?.tree)).unwrap();
+        let landed_blobs: Vec<(Hash, Arc<[u8]>)> = fx
+            .project
+            .read(|v| {
+                let mut out = vec![];
+                for d in diff_trees(v, prev_tree, head_tree)? {
+                    if let Some(file) = d.after {
+                        out.push((file.hash, v.blob(file.hash)?));
+                    }
+                }
+                Ok(out)
+            })
+            .unwrap();
+        assert_eq!(landed_blobs.len(), 5);
+        let desk = Desk { on: vec![prev], ..Desk::default() };
+        let template = Answer {
+            reply: Reply::default(),
+            desk: Some(Move { workspace: None, tree: head_tree, on: Some(head), files: BTreeMap::new(), left_out: BTreeMap::new() }),
+            blobs: landed_blobs,
+            until: vec![],
+        };
+        // Prime `along` once so lazy receipt hashes are warm too.
+        let mut prime = clone_answer(&template);
+        let primed = along(&fx.project, &knows_50, None, Some(&desk), &mut prime).unwrap();
+        assert_eq!(primed.len(), 1);
+
+        const ALONG_ITERS: usize = 50;
+        let along_1_us = median_us(
+            5,
+            || {},
+            || {
+                for _ in 0..ALONG_ITERS {
+                    let mut answer = clone_answer(&template);
+                    let res = along(&fx.project, &knows_50, None, Some(&desk), &mut answer).unwrap();
+                    assert_eq!(res.len(), 1);
+                    black_box(answer.blobs.len());
+                }
+            },
+        ) / ALONG_ITERS as f64;
+
+        eprintln!("BENCH back receipts & along (50 changes x 5 x 16 KiB, median of 5 runs):");
+        eprintln!("  receipts_50_changes_cold:   {:10.2} us ({:7.3} ms)", cold_50_us, cold_50_us / 1e3);
+        eprintln!("  receipts_50_changes_warm:   {:10.2} us ({:7.3} ms)", warm_50_us, warm_50_us / 1e3);
+        eprintln!("  receipts_1_new_change_warm: {:10.2} us ({:7.3} ms)", warm_1_us, warm_1_us / 1e3);
+        eprintln!("  along_1_new_change_warm:    {:10.2} us ({:7.3} ms)", along_1_us, along_1_us / 1e3);
+    }
+}
