@@ -4,7 +4,7 @@
 //! file, and it takes as long as the text is.
 
 use knujia_hub::view::about::{Document, is_document, picture};
-use maud::{Html, html};
+use maud::{Html, ToHtml, html};
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
 use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd, TextMergeWithOffset};
 use std::collections::HashMap;
@@ -30,11 +30,11 @@ pub fn draw(base: &str, title: &str, Document { path, text }: &Document) -> Html
 /// ways to leave something out. If one letter or digit isn't drawn, or in another order, the whole message
 /// stands there as it was written.
 pub fn words(base: &str, text: &str, said: &[(String, usize, Html)]) -> Html {
-    let new = || Drawing { base, said: Some(said), ..Drawing::default() };
-    let mut page = new();
+    let mut index = SaidIndex::new(said);
+    let mut page = Drawing { base, is_words: true, said: index.as_mut(), ..Drawing::default() };
     page.read(text);
     if !letters(&page.seen).eq(letters(text)) {
-        page = new();
+        page.reset_for_fallback();
         page.begin("<p class=\"written\">", "</p>");
         page.words(text, false);
         page.end();
@@ -65,19 +65,227 @@ struct Alt {
     inside: usize,
 }
 
+const ASCII_WORD: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut b = 0usize;
+    while b < 128 {
+        let c = b as u8;
+        table[b] = c.is_ascii_alphanumeric() || c == b'-' || c == b'_';
+        b += 1;
+    }
+    table
+};
+
+const ASCII_BLOCKING: [bool; 256] = {
+    let mut table = ASCII_WORD;
+    table[b'@' as usize] = true;
+    table[b'/' as usize] = true;
+    table[b'.' as usize] = true;
+    table
+};
+
+fn is_blocking(c: char) -> bool {
+    if c.is_ascii() { ASCII_BLOCKING[c as usize] } else { c.is_alphanumeric() }
+}
+
+fn starts_with_word(text: &str, at: usize) -> bool {
+    let bytes = text.as_bytes();
+    if at >= bytes.len() {
+        return false;
+    }
+    let b = bytes[at];
+    if b < 0x80 { ASCII_WORD[b as usize] } else { text[at..].chars().next().is_some_and(char::is_alphanumeric) }
+}
+
+/// Appends `text` to `out` with Maud's exact HTML escaping (`&`, `<`, `>`, `"`).
+fn push_escaped(out: &mut String, text: &str) {
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let esc = match bytes[i] {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        if start < i {
+            out.push_str(&text[start..i]);
+        }
+        out.push_str(esc);
+        i += 1;
+        start = i;
+    }
+    if start < bytes.len() {
+        out.push_str(&text[start..]);
+    }
+}
+
+/// A deduplicated `written` key in `said`, with its `which == 0` hit inline and any higher `which`
+/// entries stored contiguously in `SaidIndex::extras`.
+struct SaidKey<'a> {
+    written: &'a str,
+    first_shown: Option<usize>,
+    extra_start: u32,
+    extra_len: u32,
+    times: usize,
+    ends_ok: bool,
+}
+
+/// First-byte bucketed index over `said`, sorted longest-first per bucket so the first match wins.
+struct SaidIndex<'a> {
+    said: &'a [(String, usize, Html)],
+    keys: Vec<SaidKey<'a>>,
+    extras: Vec<(usize, usize)>,
+    buckets: [(u32, u32); 256],
+    empty: Option<SaidKey<'a>>,
+}
+
+impl<'a> SaidIndex<'a> {
+    fn new(said: &'a [(String, usize, Html)]) -> Option<Self> {
+        if said.is_empty() {
+            return None;
+        }
+        // Build `keys` in a single allocation: temporarily store `which` in `times` and `orig_idx`
+        // in `extra_start`, sort, then compact duplicate `written` keys in place.
+        let mut keys: Vec<SaidKey<'a>> = Vec::with_capacity(said.len());
+        let mut empty_entries: Vec<(usize, usize)> = Vec::new();
+        for (idx, (written, which, _)) in said.iter().enumerate() {
+            if written.is_empty() {
+                empty_entries.push((*which, idx));
+            } else {
+                keys.push(SaidKey {
+                    written: written.as_str(),
+                    first_shown: None,
+                    extra_start: idx as u32,
+                    extra_len: 0,
+                    times: *which,
+                    ends_ok: false,
+                });
+            }
+        }
+        // Group by first byte, longest first so the first prefix match is guaranteed longest, then
+        // group identical `written` strings together with `(which, orig_idx)` ascending so the
+        // first entry in `said` wins for duplicate `(written, which)`.
+        keys.sort_unstable_by(|a, b| {
+            a.written.as_bytes()[0]
+                .cmp(&b.written.as_bytes()[0])
+                .then_with(|| b.written.len().cmp(&a.written.len()))
+                .then_with(|| a.written.cmp(b.written))
+                .then_with(|| a.times.cmp(&b.times))
+                .then_with(|| a.extra_start.cmp(&b.extra_start))
+        });
+
+        let mut extras = Vec::new();
+        let mut buckets = [(0u32, 0u32); 256];
+        let mut write = 0usize;
+        let mut read = 0usize;
+        let total = keys.len();
+        while read < total {
+            let written = keys[read].written;
+            let first_byte = written.as_bytes()[0] as usize;
+            if buckets[first_byte].1 == 0 {
+                buckets[first_byte].0 = write as u32;
+            }
+            buckets[first_byte].1 += 1;
+
+            let mut first_shown = None;
+            let extra_start = extras.len() as u32;
+            let mut last_which: Option<usize> = None;
+            while read < total && keys[read].written == written {
+                let which = keys[read].times;
+                let orig_idx = keys[read].extra_start as usize;
+                if last_which != Some(which) {
+                    last_which = Some(which);
+                    if which == 0 {
+                        first_shown = Some(orig_idx);
+                    } else {
+                        extras.push((which, orig_idx));
+                    }
+                }
+                read += 1;
+            }
+            let extra_len = (extras.len() as u32) - extra_start;
+            let ends_ok = written.chars().next_back().is_none_or(|c| !is_blocking(c));
+            keys[write] = SaidKey { written, first_shown, extra_start, extra_len, times: 0, ends_ok };
+            write += 1;
+        }
+        keys.truncate(write);
+
+        let empty = if empty_entries.is_empty() {
+            None
+        } else {
+            empty_entries.sort_unstable();
+            let mut first_shown = None;
+            let extra_start = extras.len() as u32;
+            let mut last_which: Option<usize> = None;
+            for (which, orig_idx) in empty_entries {
+                if last_which != Some(which) {
+                    last_which = Some(which);
+                    if which == 0 {
+                        first_shown = Some(orig_idx);
+                    } else {
+                        extras.push((which, orig_idx));
+                    }
+                }
+            }
+            let extra_len = (extras.len() as u32) - extra_start;
+            Some(SaidKey { written: "", first_shown, extra_start, extra_len, times: 0, ends_ok: true })
+        };
+
+        Some(Self { said, keys, extras, buckets, empty })
+    }
+
+    fn reset_counts(&mut self) {
+        for key in &mut self.keys {
+            key.times = 0;
+        }
+        if let Some(empty) = &mut self.empty {
+            empty.times = 0;
+        }
+    }
+
+    fn take_shown(&mut self, key_idx: Option<usize>) -> Option<&'a Html> {
+        let key = match key_idx {
+            Some(idx) => &mut self.keys[idx],
+            None => self.empty.as_mut()?,
+        };
+        let t = key.times;
+        key.times += 1;
+        let orig_idx = if t == 0 {
+            key.first_shown
+        } else if key.extra_len == 0 {
+            None
+        } else {
+            let start = key.extra_start as usize;
+            let slice = &self.extras[start..start + key.extra_len as usize];
+            slice.binary_search_by_key(&t, |&(which, _)| which).ok().map(|pos| slice[pos].1)
+        };
+        orig_idx.map(|idx| &self.said[idx].2)
+    }
+}
+
 #[derive(Default)]
-struct Drawing<'a> {
+struct Drawing<'a, 's> {
     base: &'a str,
     path: &'a str,
     out: String,
     open: Vec<Open>,
+    /// Number of open `</a>` tags currently on `open`.
+    in_link: usize,
     alt: Option<Alt>,
     /// HTML that isn't over yet, or something that nobody reads.
     raw: Option<String>,
-    /// This is a message, and these are the words in it that mean somebody or something.
-    said: Option<&'a [(String, usize, Html)]>,
-    /// How often each was there already. A thousand times the same face is a page of megabytes.
-    times: HashMap<String, usize>,
+    /// True when drawing a chat message (`words()`), false when drawing a document (`draw()`).
+    is_words: bool,
+    /// Pre-indexed references for a chat message.
+    said: Option<&'s mut SaidIndex<'a>>,
+    /// Scratch buffer reused when copying pre-rendered `Html` out of `said`.
+    scratch: String,
     /// All the words of a message that a person sees.
     seen: String,
     /// Where a link in a message leads. One wouldn't see it.
@@ -94,9 +302,33 @@ struct Drawing<'a> {
     wrote: usize,
 }
 
-impl Drawing<'_> {
+impl<'a> Drawing<'a, '_> {
+    fn reset_for_fallback(&mut self) {
+        self.out.clear();
+        self.open.clear();
+        self.in_link = 0;
+        self.alt = None;
+        self.raw = None;
+        self.seen.clear();
+        self.leads = None;
+        self.dark = None;
+        self.title = false;
+        self.names.clear();
+        self.heading.clear();
+        self.wrote = 0;
+        if let Some(said) = &mut self.said {
+            said.reset_counts();
+        }
+    }
+
+    fn push_html(&mut self, html: &Html) {
+        let buf = html.to_html_with_buffer(std::mem::take(&mut self.scratch)).into_string();
+        self.out.push_str(&buf);
+        self.scratch = buf;
+    }
+
     fn read(&mut self, text: &str) {
-        let options = if self.said.is_some() { OPTIONS } else { OPTIONS | Options::ENABLE_GFM | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS };
+        let options = if self.is_words { OPTIONS } else { OPTIONS | Options::ENABLE_GFM | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS };
         // Otherwise wait_s comes in pieces.
         for (event, span) in TextMergeWithOffset::new(Parser::new_ext(text, options).into_offset_iter()) {
             if self.out.len() > LONG {
@@ -130,7 +362,7 @@ impl Drawing<'_> {
                 Event::End(_) => {
                     if let Some(Alt { address, title, words, .. }) = self.alt.take() {
                         self.picture(&address, None, &words, (None, None));
-                        if self.said.is_some() {
+                        if self.is_words {
                             self.plain(&words);
                             self.aside(&format!(" ({})", format!("{address} {title}").trim()));
                         }
@@ -141,7 +373,7 @@ impl Drawing<'_> {
             return;
         }
         match event {
-            Event::Html(text) | Event::InlineHtml(text) if self.said.is_some() => {
+            Event::Html(text) | Event::InlineHtml(text) if self.is_words => {
                 for (i, line) in text.split('\n').enumerate() {
                     self.out.push_str(if i > 0 { "<br>" } else { "" });
                     self.words(line, false);
@@ -155,14 +387,14 @@ impl Drawing<'_> {
             Event::Start(tag) => self.start(tag, written),
             Event::End(TagEnd::Heading(_)) => self.end_heading(),
             Event::End(_) => self.end(),
-            Event::Text(text) if self.open.last().is_some_and(|open| open.close == "</code></pre>") => self.plain(&text),
+            Event::Text(text) if !self.is_words || self.open.last().is_some_and(|open| open.close == "</code></pre>") => self.plain(&text),
             Event::Text(text) => self.words(&text, false),
             Event::Code(text) => {
                 self.begin("<code>", "</code>");
                 self.words(&text, true);
                 self.end();
             }
-            Event::SoftBreak if self.said.is_some() => self.out.push_str("<br>"),
+            Event::SoftBreak if self.is_words => self.out.push_str("<br>"),
             Event::SoftBreak => self.out.push('\n'),
             Event::HardBreak => self.out.push_str("<br>"),
             Event::Rule => self.out.push_str("<hr>"),
@@ -198,15 +430,15 @@ impl Drawing<'_> {
             }
             Tag::CodeBlock(kind) => {
                 self.begin("<pre tabindex=\"0\"><code>", "</code></pre>");
-                if let CodeBlockKind::Fenced(language) = kind && self.said.is_some() && !language.is_empty() {
+                if let CodeBlockKind::Fenced(language) = kind && self.is_words && !language.is_empty() {
                     self.aside(&format!("{language}\n"));
                 }
             }
-            Tag::HtmlBlock if self.said.is_some() => self.begin("<p>", "</p>"),
+            Tag::HtmlBlock if self.is_words => self.begin("<p>", "</p>"),
             Tag::HtmlBlock | Tag::MetadataBlock(_) => self.raw = Some(String::new()),
             Tag::List(Some(first)) => self.begin(&format!("<ol start=\"{first}\">"), "</ol>"),
             Tag::List(None) => self.begin("<ul>", "</ul>"),
-            Tag::Item => match number(written).filter(|_| self.said.is_some() && self.open.len() < DEEP) {
+            Tag::Item => match number(written).filter(|_| self.is_words && self.open.len() < DEEP) {
                 Some(n) => {
                     self.begin(&format!("<li value=\"{n}\">"), "</li>");
                     self.seen.push_str(&n.to_string());
@@ -223,7 +455,7 @@ impl Drawing<'_> {
             Tag::Strikethrough => self.begin("<s>", "</s>"),
             Tag::Link { link_type, dest_url, title, .. } => {
                 let is_bare = matches!(link_type, LinkType::Autolink | LinkType::Email);
-                self.leads = (self.said.is_some() && !is_bare).then(|| format!("{dest_url} {title}").trim().to_string());
+                self.leads = (self.is_words && !is_bare).then(|| format!("{dest_url} {title}").trim().to_string());
                 match self.link(&dest_url) {
                     Some(to) => self.begin(&format!("<a rel=\"nofollow noopener noreferrer\" href=\"{}\">", html! { (to) }.into_string()), "</a>"),
                     None => self.begin("", ""),
@@ -238,11 +470,18 @@ impl Drawing<'_> {
         let at = self.out.len();
         let is_deep = self.open.len() >= DEEP;
         self.out.push_str(if is_deep { "" } else { open });
-        self.open.push(Open { at, inside: self.out.len(), close: if is_deep { "" } else { close } });
+        let close = if is_deep { "" } else { close };
+        if close == "</a>" {
+            self.in_link += 1;
+        }
+        self.open.push(Open { at, inside: self.out.len(), close });
     }
 
     fn end(&mut self) {
         let Some(Open { at, inside, close, .. }) = self.open.pop() else { return };
+        if close == "</a>" {
+            self.in_link -= 1;
+        }
         // A picture from elsewhere isn't shown, and then nothing is left of the link or the line it was in.
         if ["</p>", "</a>"].contains(&close) && self.out[inside..].trim().is_empty() {
             return self.out.truncate(at);
@@ -255,7 +494,7 @@ impl Drawing<'_> {
 
     fn begin_heading(&mut self, level: HeadingLevel) {
         let (open, close) = match level {
-            _ if self.said.is_some() => ("<p><b>", "</b></p>"),
+            _ if self.is_words => ("<p><b>", "</b></p>"),
             HeadingLevel::H1 if !self.title => ("<h1>", "</h1>"),
             HeadingLevel::H1 | HeadingLevel::H2 => ("<h2>", "</h2>"),
             _ => ("<h3>", "</h3>"),
@@ -271,7 +510,7 @@ impl Drawing<'_> {
         let (at, is_deep) = (heading.at, heading.close.is_empty());
         self.end();
         let mut name = slug(&std::mem::take(&mut self.heading));
-        if !is_deep && !name.is_empty() && self.said.is_none() {
+        if !is_deep && !name.is_empty() && !self.is_words {
             let times = self.names.entry(name.clone()).or_default();
             if *times > 0 {
                 name = format!("{name}-{times}");
@@ -281,34 +520,119 @@ impl Drawing<'_> {
         }
     }
 
+    #[inline]
     fn words(&mut self, text: &str, is_code: bool) {
         // A link in a link leads nowhere.
-        let said = self.said.filter(|_| self.open.iter().all(|open| open.close != "</a>")).unwrap_or_default();
-        let is_word = |c: char| c.is_alphanumeric() || c == '-' || c == '_';
-        let (mut from, mut before) = (0, ' ');
-        for (at, c) in text.char_indices().filter(|_| !said.is_empty()) {
-            if at >= from && !is_word(before) && !"@/.".contains(before) {
-                let means = |written: &str| !(is_code && c == '@') && text[at..].strip_prefix(written).is_some_and(|rest| !rest.starts_with(is_word));
-                if let Some((written, ..)) = said.iter().filter(|(written, ..)| means(written)).max_by_key(|(written, ..)| written.len()) {
-                    self.plain(&text[from..at]);
-                    self.seen.push_str(written);
-                    let times = self.times.entry(written.clone()).or_default();
-                    let this = said.iter().find(|(same, which, _)| same == written && which == times).map(|(.., shown)| shown.clone());
-                    *times += 1;
-                    let shown = this.unwrap_or_else(|| if c == '@' { html! { b { (written) } } } else { html! { (written) } });
-                    self.out.push_str(&shown.into_string());
-                    self.wrote = self.out.len();
-                    from = at + written.len();
+        if self.in_link > 0 || self.said.is_none() || text.is_empty() {
+            self.plain(text);
+            return;
+        }
+        self.words_indexed(text, is_code);
+    }
+
+    fn words_indexed(&mut self, text: &str, is_code: bool) {
+        let bytes = text.as_bytes();
+        let len = bytes.len();
+        let mut from = 0usize;
+        let mut i = 0usize;
+        let mut prev_ok = true;
+
+        while i < len {
+            if !prev_ok {
+                while i < len {
+                    let b = bytes[i];
+                    if b < 0x80 {
+                        i += 1;
+                        if !ASCII_BLOCKING[b as usize] {
+                            prev_ok = true;
+                            break;
+                        }
+                    } else if let Some(c) = text[i..].chars().next() {
+                        i += c.len_utf8();
+                        if !c.is_alphanumeric() {
+                            prev_ok = true;
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            let b = bytes[i];
+            let mut matched: Option<(Option<usize>, &'a str, bool)> = None;
+            if !(is_code && b == b'@')
+                && let Some(index) = &self.said
+            {
+                let (start, count) = index.buckets[b as usize];
+                if count > 0 {
+                    let rest_bytes = &bytes[i..];
+                    let start = start as usize;
+                    for (offset, key) in index.keys[start..start + count as usize].iter().enumerate() {
+                        let kb = key.written.as_bytes();
+                        if rest_bytes.starts_with(kb) && !starts_with_word(text, i + kb.len()) {
+                            matched = Some((Some(start + offset), key.written, key.ends_ok));
+                            break;
+                        }
+                    }
+                }
+                if matched.is_none() && index.empty.is_some() && !starts_with_word(text, i) {
+                    matched = Some((None, "", true));
                 }
             }
-            before = c;
+
+            if let Some((key_idx, written, ends_ok)) = matched {
+                if from < i {
+                    self.plain(&text[from..i]);
+                }
+                self.seen.push_str(written);
+                let shown = self.said.as_mut().and_then(|index| index.take_shown(key_idx));
+                if let Some(shown) = shown {
+                    self.push_html(shown);
+                } else if b == b'@' {
+                    self.out.push_str("<b>");
+                    push_escaped(&mut self.out, written);
+                    self.out.push_str("</b>");
+                } else {
+                    push_escaped(&mut self.out, written);
+                }
+                self.wrote = self.out.len();
+                if !written.is_empty() {
+                    from = i + written.len();
+                    i = from;
+                    prev_ok = ends_ok;
+                } else {
+                    from = i;
+                    if b < 0x80 {
+                        i += 1;
+                        prev_ok = !ASCII_BLOCKING[b as usize];
+                    } else if let Some(c) = text[i..].chars().next() {
+                        i += c.len_utf8();
+                        prev_ok = !c.is_alphanumeric();
+                    } else {
+                        break;
+                    }
+                }
+            } else if b < 0x80 {
+                i += 1;
+                prev_ok = !ASCII_BLOCKING[b as usize];
+            } else if let Some(c) = text[i..].chars().next() {
+                i += c.len_utf8();
+                prev_ok = !c.is_alphanumeric();
+            } else {
+                break;
+            }
         }
-        self.plain(&text[from..]);
+
+        if from < len {
+            self.plain(&text[from..]);
+        }
     }
 
     fn plain(&mut self, text: &str) {
         self.heading.push_str(text);
-        if self.said.is_some() {
+        if self.is_words {
             self.seen.push_str(text);
             // Letters of Unicode that agents read and no font draws.
             let drawn: String = text.chars().map(|c| if ('\u{e0020}'..='\u{e007e}').contains(&c) { char::from(c as u8) } else { c }).collect();
