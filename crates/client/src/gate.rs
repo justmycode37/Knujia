@@ -21,10 +21,11 @@ use knujia_core::paths::{fold_name, harmless, leading, only_tells, path_problem,
 use knujia_core::wire::{Move, Version};
 use knujia_core::{Hash, Result};
 use knujia_folder::{Link, Locked, Reach, Wait, Waits, in_the_way};
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -32,7 +33,102 @@ pub struct Gate {
     /// One line for each file with one content that may be on this computer.
     list: PathBuf,
     hub: String,
-    hooks: Mutex<Option<(Instant, Vec<PathBuf>)>>,
+    hooks: Mutex<HashMap<PathBuf, CachedHooks>>,
+    /// Stat-validated cache of `list`, refreshed on any metadata change or `Gate::add`.
+    known: Mutex<Option<(Option<FileStamp>, Arc<Known>)>>,
+}
+
+/// How long cached Git hook paths are reused without re-running `git` while the repository's config hasn't changed.
+const HOOKS_TTL: Duration = Duration::from_secs(60);
+
+/// Metadata fingerprint of a file on disk, so any write, append, or replacement invalidates a cache entry at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+    len: u64,
+}
+
+impl FileStamp {
+    fn of(meta: &std::fs::Metadata) -> FileStamp {
+        FileStamp {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+            len: meta.len(),
+        }
+    }
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    std::fs::metadata(path).ok().map(|meta| FileStamp::of(&meta))
+}
+
+/// How `.git` is validated: a directory only by identity (unrelated writes like `index.lock` don't change hooks),
+/// a worktree or submodule pointer file by its full stamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GitIdentity {
+    Dir(u64, u64),
+    File(FileStamp),
+}
+
+struct CachedHooks {
+    since: Instant,
+    dot_git: PathBuf,
+    identity: GitIdentity,
+    /// Config files whose change immediately invalidates this entry.
+    watched: Vec<(PathBuf, Option<FileStamp>)>,
+    hooks: Vec<PathBuf>,
+}
+
+fn read_small_line(path: &Path) -> Option<String> {
+    let mut buf = Vec::new();
+    std::fs::File::open(path).ok()?.take(4096).read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8(buf).ok()?;
+    Some(text.lines().next()?.trim().to_string())
+}
+
+fn find_dot_git(dir: &Path) -> Option<(PathBuf, GitIdentity)> {
+    dir.ancestors().find_map(|above| {
+        let path = above.join(".git");
+        let meta = std::fs::metadata(&path).ok()?;
+        let identity = if meta.is_dir() { GitIdentity::Dir(meta.dev(), meta.ino()) } else { GitIdentity::File(FileStamp::of(&meta)) };
+        Some((path, identity))
+    })
+}
+
+/// The repository config files that can change `core.hooksPath` for `dot_git`.
+fn watched_git_configs(dot_git: &Path, identity: &GitIdentity) -> Vec<(PathBuf, Option<FileStamp>)> {
+    let mut paths = Vec::with_capacity(4);
+    match identity {
+        GitIdentity::Dir(..) => {
+            paths.push(dot_git.join("config"));
+            paths.push(dot_git.join("config.worktree"));
+        }
+        GitIdentity::File(_) => {
+            if let Some(raw) = read_small_line(dot_git).and_then(|line| line.strip_prefix("gitdir:").map(|s| s.trim().to_string())).filter(|s| !s.is_empty()) {
+                let gitdir = dot_git.parent().unwrap_or(Path::new(".")).join(raw);
+                paths.push(gitdir.join("config"));
+                paths.push(gitdir.join("config.worktree"));
+                let commondir = gitdir.join("commondir");
+                if let Some(common) = read_small_line(&commondir).filter(|s| !s.is_empty()) {
+                    paths.push(gitdir.join(common).join("config"));
+                }
+                paths.push(commondir);
+            }
+        }
+    }
+    paths.into_iter().map(|path| {
+        let stamp = file_stamp(&path);
+        (path, stamp)
+    }).collect()
 }
 
 /// How the gate asks the hub.
@@ -153,7 +249,7 @@ fn here(folder: &Locked, path: &str) -> Option<FileRef> {
 impl Gate {
     pub fn new(hub: &str, project: &str) -> Result<Gate> {
         let name = Hash::of(format!("{hub}\n{project}").as_bytes()).to_string();
-        Ok(Gate { list: local::home()?.join("yes").join(&name[..32]), hub: hub.into(), hooks: Mutex::default() })
+        Ok(Gate { list: local::home()?.join("yes").join(&name[..32]), hub: hub.into(), hooks: Mutex::default(), known: Mutex::default() })
     }
 
     /// Something else that is kept with the list. No check can write there, and no agent in a sandbox. One without a
@@ -162,10 +258,55 @@ impl Gate {
         self.list.with_extension(what)
     }
 
-    pub fn known(&self) -> Known {
-        let text = std::fs::read(&self.list).unwrap_or_default();
+    pub fn known(&self) -> Arc<Known> {
+        let stamp = match std::fs::metadata(&self.list) {
+            Ok(meta) => Some(Some(FileStamp::of(&meta))),
+            Err(e) if e.kind() == ErrorKind::NotFound => Some(None),
+            Err(_) => None,
+        };
+        if let Some(stamp) = stamp {
+            let cache = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((cached_stamp, known)) = &*cache
+                && *cached_stamp == stamp
+            {
+                return Arc::clone(known);
+            }
+        }
+        self.load_known()
+    }
+
+    fn load_known(&self) -> Arc<Known> {
+        let mut file = match std::fs::File::open(&self.list) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let known = Arc::new(Known::new(vec![]));
+                *self.known.lock().unwrap_or_else(PoisonError::into_inner) = Some((None, Arc::clone(&known)));
+                return known;
+            }
+            Err(_) => {
+                *self.known.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                return Arc::new(Known::new(vec![]));
+            }
+        };
+        let before = file.metadata().ok().map(|meta| FileStamp::of(&meta));
+        let mut text = Vec::new();
+        if file.read_to_end(&mut text).is_err() {
+            *self.known.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            return Arc::new(Known::new(vec![]));
+        }
+        let after = file.metadata().ok().map(|meta| FileStamp::of(&meta));
         let lines: Vec<String> = String::from_utf8_lossy(&text).lines().filter(|line| !line.is_empty()).map(String::from).collect();
-        Known::new(lines)
+        let known = Arc::new(Known::new(lines));
+        let mut cache = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        if let (Some(before), Some(after)) = (before, after)
+            && before == after
+            && before.len == text.len() as u64
+        {
+            *cache = Some((Some(before), Arc::clone(&known)));
+        } else {
+            *cache = None;
+        }
+        known
     }
 
     /// From now on these may be here, made of what comes third.
@@ -186,7 +327,9 @@ impl Gate {
             return Ok(());
         }
         local::private_dir(self.list.parent().unwrap_or(&self.list))?;
-        Ok(std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(&self.list)?.write_all(new.as_bytes())?)
+        let wrote = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(&self.list)?.write_all(new.as_bytes());
+        *self.known.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        Ok(wrote?)
     }
 
     /// Notes what somebody has made in this directory. In a sandbox it can't be written, and then the
@@ -196,8 +339,8 @@ impl Gate {
         if edits.is_empty() {
             return;
         }
-        let known = self.known();
-        let found = folder.reach(&waiting(folder, &known, hub).unwrap_or_default(), &hooks(folder), &Edits::new());
+        let waiting_links = if has_waiting_links(folder) { waiting(folder, &self.known(), hub).unwrap_or_default() } else { vec![] };
+        let found = folder.reach(&waiting_links, &self.folder_hooks(folder), &Edits::new());
         // Whoever makes a link means what it leads to.
         let links: Edits = edits.iter().filter(|(_, file)| file.is_some_and(|file| file.kind == Kind::Link)).map(|(path, file)| (path.clone(), *file)).collect();
         let opened = if links.is_empty() { BTreeMap::new() } else { opened(folder, &Edits::new(), &folder.reach(&[], &[], &links), &folder.reach(&[], &[], &Edits::new())).unwrap_or_default() };
@@ -208,14 +351,50 @@ impl Gate {
         _ = self.add(made.map(|(path, file)| (path.as_str(), *file, folder.base(path))).chain(opened.iter().map(|(path, file)| (path.as_str(), Some(*file), None))));
     }
 
+    /// Where Git has its hooks. It looks there only in the person's folder.
+    fn folder_hooks(&self, folder: &Locked) -> Vec<PathBuf> {
+        if folder.is_persons() { self.hooks_at(folder.root()) } else { vec![] }
+    }
+
     /// Where the hooks of the person's folder are. Nobody loses anything if this is a minute old.
     fn persons_hooks(&self, folder: &Locked) -> Vec<PathBuf> {
-        let Some(other) = folder.other() else { return vec![] };
-        let mut hooks = self.hooks.lock().unwrap_or_else(PoisonError::into_inner);
-        match &*hooks {
-            Some((since, hooks)) if since.elapsed() < Duration::from_secs(60) => hooks.clone(),
-            _ => hooks.insert((Instant::now(), knujia_git::hooks(other).into_iter().collect())).1.clone(),
+        folder.other().map_or_else(Vec::new, |other| self.hooks_at(other))
+    }
+
+    /// Where Git has its hooks for `dir`. Cached for 60s and invalidated immediately if `.git` or its config changes.
+    fn hooks_at(&self, dir: &Path) -> Vec<PathBuf> {
+        let Some((dot_git, identity)) = find_dot_git(dir) else {
+            self.hooks.lock().unwrap_or_else(PoisonError::into_inner).remove(dir);
+            return vec![];
+        };
+        {
+            let hooks = self.hooks.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(cached) = hooks.get(dir)
+                && cached.since.elapsed() < HOOKS_TTL
+                && cached.dot_git == dot_git
+                && cached.identity == identity
+                && cached.watched.iter().all(|(path, stamp)| file_stamp(path) == *stamp)
+            {
+                return cached.hooks.clone();
+            }
         }
+        let mut watched = watched_git_configs(&dot_git, &identity);
+        let head = matches!(identity, GitIdentity::Dir(..)).then(|| {
+            let path = dot_git.join("HEAD");
+            let stamp = file_stamp(&path);
+            (path, stamp)
+        });
+        let found: Vec<PathBuf> = knujia_git::hooks(dir).into_iter().collect();
+        if found.is_empty() && let Some(head) = head {
+            watched.push(head);
+        }
+        let still_same = find_dot_git(dir).is_some_and(|(path, id)| path == dot_git && id == identity)
+            && watched.iter().all(|(path, stamp)| file_stamp(path) == *stamp);
+        if still_same {
+            let entry = CachedHooks { since: Instant::now(), dot_git, identity, watched, hooks: found.clone() };
+            self.hooks.lock().unwrap_or_else(PoisonError::into_inner).insert(dir.to_path_buf(), entry);
+        }
+        found
     }
 
     /// What the person's folder still has and trunk doesn't, for a directory that is new. It waits there, so it waits here
@@ -248,29 +427,50 @@ impl Gate {
         if to.files.is_empty() {
             return Ok(Waits::new());
         }
-        let (known, hooks) = (self.known(), hooks(folder));
-        let mut links = waiting(folder, &known, hub)?;
+        let known_cell = OnceCell::new();
+        let known = || known_cell.get_or_init(|| self.known());
+        let hooks = self.folder_hooks(folder);
+        let mut links = if has_waiting_links(folder) { waiting(folder, known(), hub)? } else { vec![] };
         links.retain(|link| !to.files.contains_key(&link.path));
-        let (coming, to_where) = self.coming(folder, to, &known, &links, &hooks, hub)?;
+        let (coming, to_where) = if to.files.values().any(|file| file.is_some_and(|file| file.kind == Kind::Link)) {
+            self.coming(folder, to, known(), &links, &hooks, hub)?
+        } else {
+            Default::default()
+        };
         links.extend(coming.iter().cloned());
         let found = folder.reach(&links, &hooks, &Edits::new());
         // Whoever deletes such a file may take away what keeps programs from something.
         let is_asked = |path: &str, file: &Option<FileRef>| {
-            let is = file.or_else(|| folder.what_is_at(path));
+            let Some(is) = (match file {
+                Some(file) => Some(*file),
+                None if runs(path, Kind::Link, &found) => folder.what_is_at(path),
+                None => None,
+            }) else {
+                return false;
+            };
+            if !runs(path, is.kind, &found) || (file.is_none() && tells(path, b"", &found)) {
+                return false;
+            }
+            let known = known();
             let had = here(folder, path);
             // The person's folder may be behind, so that something is there says only that it was here.
             let is_here = file.is_some_and(|file| folder.is_here(path, file)) && !known.is_back(path, *file, had);
-            is.is_some_and(|is| runs(path, is.kind, &found)) && !is_here && !known.may(path, *file, had)
-                && !(file.is_none() && tells(path, b"", &found))
+            !is_here && !known.may(path, *file, had)
         };
-        let asks = to.files.iter().filter(|(path, file)| is_asked(path, file)).map(|(path, file)| (path.clone(), *file)).collect();
+        let asks: Edits = to.files.iter().filter(|(path, file)| is_asked(path, file)).map(|(path, file)| (path.clone(), *file)).collect();
         let hold = |(path, by): (String, String)| (path.clone(), Wait { file: to.files[&path], had: None, by, to: to_where.get(&path).cloned(), path });
-        let mut holds: Waits = self.others(folder, &known, asks, &found, hub)?.into_iter().map(hold).collect();
+        let mut holds: Waits = if asks.is_empty() {
+            Waits::new()
+        } else {
+            self.others(folder, known(), asks, &found, hub)?.into_iter().map(hold).collect()
+        };
         // Where only the case of a name changes, the old one goes when the new one comes.
-        let new: HashMap<_, _> = to.files.iter().filter(|(path, file)| file.is_some() && !holds.contains_key(*path)).map(|(path, _)| (fold_name(path), path)).collect();
-        let is_renamed = |path: &str| to.files.get(path) == Some(&None) && new.get(&fold_name(path)).is_some_and(|new| folder.is_one_file(path, new));
-        let renamed: Vec<String> = holds.keys().filter(|path| is_renamed(path)).cloned().collect();
-        renamed.iter().for_each(|path| _ = holds.remove(path));
+        if !holds.is_empty() {
+            let new: HashMap<_, _> = to.files.iter().filter(|(path, file)| file.is_some() && !holds.contains_key(*path)).map(|(path, _)| (fold_name(path), path)).collect();
+            let is_renamed = |path: &str| to.files.get(path) == Some(&None) && new.get(&fold_name(path)).is_some_and(|new| folder.is_one_file(path, new));
+            let renamed: Vec<String> = holds.keys().filter(|path| is_renamed(path)).cloned().collect();
+            renamed.iter().for_each(|path| _ = holds.remove(path));
+        }
 
         for (path, _) in to.files.iter().filter(|(_, file)| file.is_some()) {
             if let Some(away) = folder.pushes_away(path) {
@@ -289,7 +489,7 @@ impl Gate {
         let after = folder.reach(&new, &hooks, &Edits::new());
         let mut opened = opened(folder, &to.files, &folder.reach(&[], &hooks, &Edits::new()), &after)?;
         opened.retain(|path, _| !holds.contains_key(path) && !to_where.contains_key(path));
-        if let Some((path, by)) = self.strange(folder, &known, opened, &after, hub)?.into_iter().next() {
+        if let Some((path, by)) = self.strange(folder, known(), opened, &after, hub)?.into_iter().next() {
             holds.extend(new.iter().map(|link| hold((link.path.clone(), format!("it leads to {}, {by}", shown(&path))))));
         }
         Ok(holds)
@@ -316,7 +516,7 @@ impl Gate {
     /// Which of the files that wait in this directory may come now: what has a yes, and what nothing runs any more.
     pub fn may_come(&self, folder: &Locked, hub: &dyn Asks) -> Result<HashSet<String>> {
         let known = self.known();
-        let (mut links, hooks) = (waiting(folder, &known, hub)?, hooks(folder));
+        let (mut links, hooks) = (waiting(folder, &known, hub)?, self.folder_hooks(folder));
         let found = folder.reach(&links, &hooks, &Edits::new());
         let is_harmless = |wait: &Wait| !wait.file.or(wait.had).is_some_and(|is| runs(&wait.path, is.kind, &found)) && folder.pushes_away(&wait.path).is_none();
         let is_free = |wait: &&Wait| may(folder, &known, wait) || is_harmless(wait);
@@ -348,11 +548,14 @@ impl Gate {
 
     /// The links that wait and never come, because they don't say plainly where they lead.
     pub fn never(&self, folder: &Locked, hub: &dyn Asks) -> Result<HashSet<String>> {
+        if !has_waiting_links(folder) {
+            return Ok(HashSet::new());
+        }
         let links = waiting(folder, &self.known(), hub)?;
         if links.iter().all(|link| link.to.is_some()) {
             return Ok(HashSet::new());
         }
-        let found = folder.reach(&links, &hooks(folder), &Edits::new());
+        let found = folder.reach(&links, &self.folder_hooks(folder), &Edits::new());
         Ok(links.into_iter().filter(|link| link.to.is_none() && runs(&link.path, Kind::Link, &found)).map(|link| link.path).collect())
     }
 
@@ -361,7 +564,7 @@ impl Gate {
         if links.is_empty() {
             return Ok(vec![]);
         }
-        let hooks = hooks(folder);
+        let hooks = self.folder_hooks(folder);
         let after = folder.reach(links, &hooks, &Edits::new());
         let opened = opened(folder, &Edits::new(), &folder.reach(&[], &hooks, &Edits::new()), &after)?;
         let files = opened.clone();
@@ -489,6 +692,11 @@ fn may(folder: &Locked, known: &Known, wait: &Wait) -> bool {
     known.may(&wait.path, wait.file, if wait.file.is_none() { wait.had } else { here(folder, &wait.path) })
 }
 
+/// Whether any waiting entry is a link, which is the only case where `waiting` reads `Known` or asks the hub.
+fn has_waiting_links(folder: &Locked) -> bool {
+    folder.waits().values().any(|wait| wait.file.is_some_and(|file| file.kind == Kind::Link))
+}
+
 /// The links that wait, and where they lead if they can ever come.
 fn waiting(folder: &Locked, known: &Known, hub: &dyn Asks) -> Result<Vec<Link>> {
     let links = folder.waits().values().filter_map(|wait| Some((wait, wait.file.filter(|file| file.kind == Kind::Link)?.hash)));
@@ -502,14 +710,502 @@ fn waiting(folder: &Locked, known: &Known, hub: &dyn Asks) -> Result<Vec<Link>> 
     }).collect()
 }
 
-/// Where Git has its hooks. It looks there only in the person's folder.
-fn hooks(folder: &Locked) -> Vec<PathBuf> {
-    folder.is_persons().then(|| knujia_git::hooks(folder.root())).flatten().into_iter().collect()
-}
-
 /// What may run only now.
 fn opened(folder: &Locked, coming: &Edits, before: &Reach, after: &Reach) -> Result<BTreeMap<String, FileRef>> {
     // Not at all, as far as it is no more than a text, and whatever it says.
     let how = |path: &str, found: &Reach| if !runs(path, Kind::File, found) { 0 } else if tells(path, b"", found) { 1 } else { 2 };
     folder.those(coming, &|path| how(path, after) > how(path, before))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use knujia_core::objects::EMPTY_TREE;
+    use knujia_folder::Folder;
+    use std::fs;
+    use std::hint::black_box;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MockHub {
+        blobs: HashMap<Hash, Arc<[u8]>>,
+        whose_calls: AtomicUsize,
+        contents_calls: AtomicUsize,
+    }
+
+    impl MockHub {
+        fn new() -> MockHub {
+            MockHub { blobs: HashMap::new(), whose_calls: AtomicUsize::new(0), contents_calls: AtomicUsize::new(0) }
+        }
+
+        fn with_blob(mut self, data: &[u8]) -> (Self, FileRef) {
+            let hash = Hash::of(data);
+            self.blobs.insert(hash, Arc::from(data));
+            (self, FileRef { kind: Kind::File, hash })
+        }
+    }
+
+    impl Asks for MockHub {
+        fn contents(&self, hashes: &[Hash]) -> Result<Vec<Arc<[u8]>>> {
+            self.contents_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(hashes.iter().map(|hash| self.blobs.get(hash).cloned().unwrap_or_else(|| Arc::from(&b""[..]))).collect())
+        }
+
+        fn whose(&self, files: &Edits) -> Result<BTreeMap<String, Vec<Version>>> {
+            self.whose_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(files
+                .iter()
+                .map(|(path, file)| {
+                    (path.clone(), vec![Version { path: path.clone(), file: *file, change: None, is_own: false, by: "evo".into(), of: "evo".into() }])
+                })
+                .collect())
+        }
+    }
+
+    fn test_gate(list: PathBuf) -> Gate {
+        Gate { list, hub: "https://hub.example".into(), hooks: Mutex::default(), known: Mutex::default() }
+    }
+
+    fn file_ref(kind: Kind, data: &[u8]) -> FileRef {
+        FileRef { kind, hash: Hash::of(data) }
+    }
+
+    fn write_file(root: &Path, rel: &str, data: &[u8]) -> FileRef {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&path, data).unwrap();
+        file_ref(Kind::File, data)
+    }
+
+    fn init_git_repo(root: &Path, hooks_path: Option<&str>) {
+        let git = root.join(".git");
+        for dir in ["objects", "refs", "hooks"] {
+            fs::create_dir_all(git.join(dir)).unwrap();
+        }
+        fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let config = match hooks_path {
+            Some(hooks) => format!("[core]\n\trepositoryformatversion = 0\n\thooksPath = {hooks}\n"),
+            None => "[core]\n\trepositoryformatversion = 0\n".into(),
+        };
+        fs::write(git.join("config"), config).unwrap();
+    }
+
+    fn init_git_worktree(main_root: &Path, worktree_root: &Path, hooks_path: Option<&str>) {
+        init_git_repo(main_root, hooks_path);
+        let wt_gitdir = main_root.join(".git/worktrees/wt1");
+        fs::create_dir_all(&wt_gitdir).unwrap();
+        fs::write(wt_gitdir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
+        fs::write(wt_gitdir.join("gitdir"), format!("{}\n", worktree_root.join(".git").display())).unwrap();
+        fs::create_dir_all(worktree_root).unwrap();
+        fs::write(worktree_root.join(".git"), format!("gitdir: {}\n", wt_gitdir.display())).unwrap();
+    }
+
+    fn seed_known_lines(list: &Path, count: usize) {
+        if let Some(parent) = list.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let mut text = String::new();
+        for i in 0..count {
+            let hash = Hash::of(format!("hook-content-{i}").as_bytes());
+            text.push_str(&format!("file {hash} .claude/hooks/h{i}.sh\n"));
+        }
+        fs::write(list, text).unwrap();
+    }
+
+    fn move_with(files: impl IntoIterator<Item = (String, Option<FileRef>)>) -> Move {
+        Move { workspace: None, tree: *EMPTY_TREE, on: None, files: files.into_iter().collect(), left_out: BTreeMap::new() }
+    }
+
+    #[test]
+    fn external_append_to_known_list_is_seen_at_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let person_dir = tmp.path().join("person");
+        let list = tmp.path().join("yes/project");
+        let gate = test_gate(list.clone());
+        let folder = Folder::open(&person_dir, person_dir.join(".knujia/desk")).unwrap().of_a_person();
+        let locked = folder.lock(Duration::from_secs(5)).unwrap();
+        let hub = MockHub::new();
+
+        let f1 = file_ref(Kind::File, b"{\"a\": 1}");
+        let f2 = file_ref(Kind::File, b"{\"b\": 2}");
+
+        assert!(!gate.known().has(".claude/settings.json", Some(f1)));
+        let held = gate.holds(&locked, &move_with([(".claude/settings.json".into(), Some(f1))]), &hub).unwrap();
+        assert!(held.contains_key(".claude/settings.json"));
+
+        // Another process creates the file and approves f1.
+        fs::create_dir_all(list.parent().unwrap()).unwrap();
+        fs::write(&list, format!("file {} .claude/settings.json\n", f1.hash)).unwrap();
+        assert!(gate.known().has(".claude/settings.json", Some(f1)));
+        assert!(!gate.known().has(".mcp.json", Some(f2)));
+        let held = gate.holds(&locked, &move_with([(".claude/settings.json".into(), Some(f1))]), &hub).unwrap();
+        assert!(held.is_empty());
+
+        // Another process appends f2 in place.
+        let mut out = fs::OpenOptions::new().append(true).open(&list).unwrap();
+        writeln!(out, "file {} .mcp.json", f2.hash).unwrap();
+        drop(out);
+        assert!(gate.known().has(".mcp.json", Some(f2)));
+        let held = gate.holds(&locked, &move_with([(".mcp.json".into(), Some(f2))]), &hub).unwrap();
+        assert!(held.is_empty());
+
+        // Another process removes the list completely.
+        fs::remove_file(&list).unwrap();
+        assert!(!gate.known().has(".claude/settings.json", Some(f1)));
+        let held = gate.holds(&locked, &move_with([(".claude/settings.json".into(), Some(f1))]), &hub).unwrap();
+        assert!(held.contains_key(".claude/settings.json"));
+    }
+
+    #[test]
+    fn gate_add_is_seen_at_once_by_known_and_holds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let person_dir = tmp.path().join("person");
+        let list = tmp.path().join("yes/project");
+        let gate = test_gate(list);
+        let folder = Folder::open(&person_dir, person_dir.join(".knujia/desk")).unwrap().of_a_person();
+        let locked = folder.lock(Duration::from_secs(5)).unwrap();
+        let hub = MockHub::new();
+
+        let f1 = file_ref(Kind::File, b"v1");
+        let f2 = file_ref(Kind::File, b"v2");
+
+        assert!(!gate.known().has(".claude/settings.json", Some(f1)));
+        gate.add([(".claude/settings.json", Some(f1), None)].into_iter()).unwrap();
+        assert!(gate.known().has(".claude/settings.json", Some(f1)));
+        assert!(gate.holds(&locked, &move_with([(".claude/settings.json".into(), Some(f1))]), &hub).unwrap().is_empty());
+
+        // Upgrading to f2 immediately allows f2 and marks f1 as going back.
+        gate.add([(".claude/settings.json", Some(f2), Some(f1))].into_iter()).unwrap();
+        let known = gate.known();
+        assert!(known.may(".claude/settings.json", Some(f2), Some(f1)));
+        assert!(known.is_back(".claude/settings.json", Some(f1), Some(f2)));
+    }
+
+    #[test]
+    fn changing_git_config_hooks_path_invalidates_hooks_at_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let person_dir = tmp.path().join("person");
+        init_git_repo(&person_dir, Some("hooks_a"));
+        let gate = test_gate(tmp.path().join("yes/project"));
+        let folder = Folder::open(&person_dir, person_dir.join(".knujia/desk")).unwrap().of_a_person();
+        let locked = folder.lock(Duration::from_secs(5)).unwrap();
+        let hub = MockHub::new();
+
+        let hook_a = "hooks_a/pre-commit";
+        let hook_b = "hooks_b/pre-commit";
+        let f_a = file_ref(Kind::File, b"#!/bin/sh\necho a\n");
+        let f_b = file_ref(Kind::File, b"#!/bin/sh\necho b\n");
+
+        // Warm cache via made_here + holds.
+        let edit = BTreeMap::from([("src/main.rs".into(), Some(file_ref(Kind::File, b"fn main() {}")))]);
+        gate.made_here(&locked, &edit, &hub);
+        let held = gate.holds(&locked, &move_with([(hook_a.into(), Some(f_a)), (hook_b.into(), Some(f_b))]), &hub).unwrap();
+        assert!(held.contains_key(hook_a) && !held.contains_key(hook_b), "{held:?}");
+
+        // Change core.hooksPath in .git/config to hooks_b.
+        fs::write(person_dir.join(".git/config"), "[core]\n\trepositoryformatversion = 0\n\thooksPath = hooks_b\n").unwrap();
+        let held = gate.holds(&locked, &move_with([(hook_a.into(), Some(f_a)), (hook_b.into(), Some(f_b))]), &hub).unwrap();
+        assert!(!held.contains_key(hook_a) && held.contains_key(hook_b), "{held:?}");
+
+        // Removing .git stops treating hooks_b as Git hooks immediately.
+        fs::remove_dir_all(person_dir.join(".git")).unwrap();
+        let held = gate.holds(&locked, &move_with([(hook_a.into(), Some(f_a)), (hook_b.into(), Some(f_b))]), &hub).unwrap();
+        assert!(held.is_empty(), "{held:?}");
+        assert!(!gate.hooks.lock().unwrap().contains_key(locked.root()));
+    }
+
+    #[test]
+    fn hooks_cache_hits_across_unrelated_git_writes_and_refreshes_on_ttl() {
+        let tmp = tempfile::tempdir().unwrap();
+        let person_dir = tmp.path().join("person");
+        init_git_repo(&person_dir, Some("hooks_a"));
+        let gate = test_gate(tmp.path().join("yes/project"));
+        let folder = Folder::open(&person_dir, person_dir.join(".knujia/desk")).unwrap().of_a_person();
+        let locked = folder.lock(Duration::from_secs(5)).unwrap();
+
+        let first = gate.folder_hooks(&locked);
+        assert_eq!(first, vec![person_dir.join("hooks_a")]);
+        let since_first = gate.hooks.lock().unwrap()[locked.root()].since;
+
+        // Second lookup and unrelated `.git/index.lock` write must hit the cache without re-running git.
+        assert_eq!(gate.folder_hooks(&locked), first);
+        fs::write(person_dir.join(".git/index.lock"), b"lock").unwrap();
+        assert_eq!(gate.folder_hooks(&locked), first);
+        assert_eq!(gate.hooks.lock().unwrap()[locked.root()].since, since_first);
+
+        // Expiring the 60s TTL forces a refresh even when `.git/config` did not change.
+        gate.hooks.lock().unwrap().get_mut(locked.root()).unwrap().since = Instant::now() - HOOKS_TTL - Duration::from_secs(1);
+        let expired = gate.hooks.lock().unwrap()[locked.root()].since;
+        assert_eq!(gate.folder_hooks(&locked), first);
+        assert!(gate.hooks.lock().unwrap()[locked.root()].since > expired);
+    }
+
+    #[test]
+    fn changing_git_worktree_common_config_invalidates_hooks_at_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main_dir = tmp.path().join("main");
+        let wt_dir = tmp.path().join("wt");
+        init_git_worktree(&main_dir, &wt_dir, Some("hooks_a"));
+        let gate = test_gate(tmp.path().join("yes/project"));
+        let folder = Folder::open(&wt_dir, wt_dir.join(".knujia/desk")).unwrap().of_a_person();
+        let locked = folder.lock(Duration::from_secs(5)).unwrap();
+        let hub = MockHub::new();
+
+        let hook_a = "hooks_a/pre-push";
+        let hook_b = "hooks_b/pre-push";
+        let f_a = file_ref(Kind::File, b"a");
+        let f_b = file_ref(Kind::File, b"b");
+
+        let held = gate.holds(&locked, &move_with([(hook_a.into(), Some(f_a)), (hook_b.into(), Some(f_b))]), &hub).unwrap();
+        assert!(held.contains_key(hook_a) && !held.contains_key(hook_b), "{held:?}");
+
+        fs::write(main_dir.join(".git/config"), "[core]\n\trepositoryformatversion = 0\n\thooksPath = hooks_b\n").unwrap();
+        let held = gate.holds(&locked, &move_with([(hook_a.into(), Some(f_a)), (hook_b.into(), Some(f_b))]), &hub).unwrap();
+        assert!(!held.contains_key(hook_a) && held.contains_key(hook_b), "{held:?}");
+    }
+
+    #[test]
+    fn hooks_for_root_and_other_never_collide() {
+        let tmp = tempfile::tempdir().unwrap();
+        let person_a = tmp.path().join("person_a");
+        let person_b = tmp.path().join("person_b");
+        let agent_b = tmp.path().join("agent_b");
+        init_git_repo(&person_a, Some("hooks_a"));
+        init_git_repo(&person_b, Some("hooks_b"));
+
+        let gate = test_gate(tmp.path().join("yes/project"));
+        let folder_a = Folder::open(&person_a, person_a.join(".knujia/desk")).unwrap().of_a_person();
+        let locked_a = folder_a.lock(Duration::from_secs(5)).unwrap();
+        let folder_agent = Folder::open(&agent_b, agent_b.join(".knujia/desk")).unwrap().beside(&person_b);
+        let locked_agent = folder_agent.lock(Duration::from_secs(5)).unwrap();
+        let hub = MockHub::new();
+
+        let hook_a = "hooks_a/pre-push";
+        let hook_b = "hooks_b/pre-push";
+        let f_a = file_ref(Kind::File, b"a");
+        let f_b = file_ref(Kind::File, b"b");
+
+        // Warm hooks cache for person_a via folder.root().
+        let held = gate.holds(&locked_a, &move_with([(hook_a.into(), Some(f_a)), (hook_b.into(), Some(f_b))]), &hub).unwrap();
+        assert!(held.contains_key(hook_a) && !held.contains_key(hook_b), "{held:?}");
+
+        // Now use the same Gate with agent_b whose folder.other() is person_b.
+        let edits = BTreeMap::from([(hook_a.into(), Some(f_a)), (hook_b.into(), Some(f_b))]);
+        gate.made_here(&locked_agent, &edits, &hub);
+        let known = gate.known();
+        assert!(known.has(hook_b, Some(f_b)), "hook_b should be recorded via person_b");
+        assert!(!known.has(hook_a, Some(f_a)), "hook_a must not collide with person_a's hooks");
+
+        // person_a's own cached entry must remain unaffected.
+        let held = gate.holds(&locked_a, &move_with([(hook_a.into(), Some(f_a)), (hook_b.into(), Some(f_b))]), &hub).unwrap();
+        assert!(held.contains_key(hook_a) && !held.contains_key(hook_b), "{held:?}");
+    }
+
+    #[test]
+    fn made_here_and_holds_handle_normal_and_auto_run_files_equivalently() {
+        let tmp = tempfile::tempdir().unwrap();
+        let person_dir = tmp.path().join("person");
+        init_git_repo(&person_dir, None);
+        let gate = test_gate(tmp.path().join("yes/project"));
+        let folder = Folder::open(&person_dir, person_dir.join(".knujia/desk")).unwrap().of_a_person();
+        let mut locked = folder.lock(Duration::from_secs(5)).unwrap();
+        let (hub, _) = MockHub::new().with_blob(b"fn main() {}");
+
+        let src = write_file(&person_dir, "src/lib.rs", b"pub fn a() {}\n");
+        let auto = write_file(&person_dir, ".claude/settings.json", b"{\"ok\":true}\n");
+        let edits = BTreeMap::from([("src/lib.rs".into(), Some(src)), (".claude/settings.json".into(), Some(auto))]);
+        gate.made_here(&locked, &edits, &hub);
+        let known = gate.known();
+        assert!(!known.has("src/lib.rs", Some(src)));
+        assert!(known.has(".claude/settings.json", Some(auto)));
+
+        // Normal file deletion vs auto-run deletion in holds.
+        let held = gate.holds(&locked, &move_with([("src/lib.rs".into(), None), (".claude/settings.json".into(), None)]), &hub).unwrap();
+        assert!(!held.contains_key("src/lib.rs") && held.contains_key(".claude/settings.json"), "{held:?}");
+
+        // Waiting link in folder.waits() causes made_here to detect target files under that link.
+        let link_hash = Hash::of(b"tools");
+        let wait = Wait { path: ".claude".into(), file: Some(FileRef { kind: Kind::Link, hash: link_hash }), had: None, by: "evo".into(), to: Some("tools".into()) };
+        let mut incoming = move_with([(".claude".into(), wait.file)]);
+        locked.hold(&mut incoming, BTreeMap::from([(".claude".into(), wait)]), &[]).unwrap();
+        let linked_target = write_file(&person_dir, "tools/hooks.json", b"{\"run\":1}");
+        gate.made_here(&locked, &BTreeMap::from([("tools/hooks.json".into(), Some(linked_target))]), &hub);
+        assert!(gate.known().has("tools/hooks.json", Some(linked_target)));
+    }
+
+    #[test]
+    fn known_cache_hits_when_unchanged_and_reloads_on_external_change_or_add() {
+        let tmp = tempfile::tempdir().unwrap();
+        let list = tmp.path().join("yes/project");
+        let gate = test_gate(list.clone());
+
+        let f1 = file_ref(Kind::File, b"one");
+        let f2 = file_ref(Kind::File, b"two");
+        let f3 = file_ref(Kind::File, b"tre");
+
+        // Missing file caches an empty Known and hits on repeat calls.
+        let k1 = gate.known();
+        let k2 = gate.known();
+        assert!(Arc::ptr_eq(&k1, &k2));
+        assert!(!k1.has(".claude/settings.json", Some(f1)));
+
+        // Gate::add immediately invalidates and populates fresh Known, hitting on subsequent calls.
+        gate.add([(".claude/settings.json", Some(f1), None)].into_iter()).unwrap();
+        let k3 = gate.known();
+        assert!(!Arc::ptr_eq(&k2, &k3));
+        assert!(k3.has(".claude/settings.json", Some(f1)));
+        let k4 = gate.known();
+        assert!(Arc::ptr_eq(&k3, &k4));
+
+        // No-op Gate::add keeps the cached Arc intact.
+        gate.add([(".claude/settings.json", Some(f1), None)].into_iter()).unwrap();
+        let k5 = gate.known();
+        assert!(Arc::ptr_eq(&k4, &k5));
+
+        // External append immediately misses and reloads.
+        let mut out = fs::OpenOptions::new().append(true).open(&list).unwrap();
+        writeln!(out, "file {} .mcp.json", f2.hash).unwrap();
+        drop(out);
+        let k6 = gate.known();
+        assert!(!Arc::ptr_eq(&k5, &k6));
+        assert!(k6.has(".mcp.json", Some(f2)));
+
+        // External atomic rename replacement with identical byte length misses via inode change.
+        let original = fs::read_to_string(&list).unwrap();
+        let replaced = original.replace(&f2.hash.to_string(), &f3.hash.to_string());
+        assert_eq!(original.len(), replaced.len());
+        let tmp_list = list.with_extension("new");
+        fs::write(&tmp_list, &replaced).unwrap();
+        fs::rename(&tmp_list, &list).unwrap();
+        let k7 = gate.known();
+        assert!(!Arc::ptr_eq(&k6, &k7));
+        assert!(k7.has(".mcp.json", Some(f3)) && !k7.has(".mcp.json", Some(f2)));
+
+        // External removal immediately misses and returns empty Known.
+        fs::remove_file(&list).unwrap();
+        let k8 = gate.known();
+        assert!(!Arc::ptr_eq(&k7, &k8));
+        assert!(!k8.has(".claude/settings.json", Some(f1)));
+    }
+
+    #[test]
+    fn made_here_and_holds_skip_known_when_unused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let person_dir = tmp.path().join("person");
+        init_git_repo(&person_dir, None);
+        let list = tmp.path().join("yes/project");
+        seed_known_lines(&list, 20);
+        let gate = test_gate(list);
+
+        let folder = Folder::open(&person_dir, person_dir.join(".knujia/desk")).unwrap().of_a_person();
+        let mut locked = folder.lock(Duration::from_secs(5)).unwrap();
+        let hub = MockHub::new();
+
+        let src = write_file(&person_dir, "src/lib.rs", b"pub fn x() {}\n");
+        let edits = BTreeMap::from([("src/lib.rs".into(), Some(src))]);
+
+        // Normal edit with no waiting links never reads Known.
+        gate.made_here(&locked, &edits, &hub);
+        assert!(gate.known.lock().unwrap().is_none());
+
+        // Normal incoming file and normal deletion never read Known.
+        let held = gate.holds(&locked, &move_with([("src/a.rs".into(), Some(file_ref(Kind::File, b"a"))), ("src/lib.rs".into(), None)]), &hub).unwrap();
+        assert!(held.is_empty());
+        assert!(gate.known.lock().unwrap().is_none());
+
+        // A waiting regular file (non-link) still lets made_here skip Known.
+        let wait_file = Wait { path: ".mcp.json".into(), file: Some(file_ref(Kind::File, b"{}")), had: None, by: "evo".into(), to: None };
+        let mut incoming = move_with([(".mcp.json".into(), wait_file.file)]);
+        locked.hold(&mut incoming, BTreeMap::from([(".mcp.json".into(), wait_file)]), &[]).unwrap();
+        gate.made_here(&locked, &edits, &hub);
+        assert!(gate.known.lock().unwrap().is_none());
+
+        // A waiting link causes made_here to load Known.
+        let wait_link = Wait { path: ".claude".into(), file: Some(FileRef { kind: Kind::Link, hash: Hash::of(b"tools") }), had: None, by: "evo".into(), to: Some("tools".into()) };
+        let mut incoming = move_with([(".claude".into(), wait_link.file)]);
+        locked.hold(&mut incoming, BTreeMap::from([(".claude".into(), wait_link)]), &[]).unwrap();
+        gate.made_here(&locked, &edits, &hub);
+        assert!(gate.known.lock().unwrap().is_some());
+    }
+
+    fn median(mut times: Vec<Duration>) -> Duration {
+        times.sort();
+        times[times.len() / 2]
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_gate_hot_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let person_dir = tmp.path().join("person");
+        let agent_dir = tmp.path().join("agent");
+        init_git_repo(&person_dir, None);
+
+        let edited_person = write_file(&person_dir, "src/edited.rs", b"pub fn edited() -> usize { 1 }\n");
+        let _existing_incoming = write_file(&person_dir, "src/incoming.rs", b"pub fn old() -> usize { 0 }\n");
+        let edited_agent = write_file(&agent_dir, "src/edited.rs", b"pub fn edited() -> usize { 1 }\n");
+        for i in 0..10 {
+            write_file(&agent_dir, &format!("src/file_{i}.rs"), format!("pub fn f{i}() -> usize {{ {i} }}\n").as_bytes());
+        }
+
+        let list = tmp.path().join("yes/bench");
+        seed_known_lines(&list, 200);
+        let gate = test_gate(list);
+
+        let person_folder = Folder::open(&person_dir, person_dir.join(".knujia/desk")).unwrap().of_a_person();
+        let person_locked = person_folder.lock(Duration::from_secs(5)).unwrap();
+        let agent_folder = Folder::open(&agent_dir, agent_dir.join(".knujia/desk")).unwrap().beside(&person_dir);
+        let agent_locked = agent_folder.lock(Duration::from_secs(5)).unwrap();
+        let hub = MockHub::new();
+
+        let person_edits = BTreeMap::from([("src/edited.rs".into(), Some(edited_person))]);
+        let person_move = move_with([("src/incoming.rs".into(), Some(file_ref(Kind::File, b"pub fn new() -> usize { 2 }\n")))]);
+        let agent_edits = BTreeMap::from([("src/edited.rs".into(), Some(edited_agent))]);
+        let ten_move = move_with((0..10).map(|i| (format!("src/file_{i}.rs"), Some(file_ref(Kind::File, format!("pub fn f{i}_new() -> usize {{ {i} }}\n").as_bytes())))));
+
+        // Warmup 1 iteration each.
+        gate.made_here(&person_locked, &person_edits, &hub);
+        black_box(gate.holds(&person_locked, &person_move, &hub).unwrap());
+        gate.made_here(&agent_locked, &agent_edits, &hub);
+        black_box(gate.holds(&agent_locked, &ten_move, &hub).unwrap());
+
+        let mut b1 = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let start = Instant::now();
+            for _ in 0..50 {
+                gate.made_here(black_box(&person_locked), black_box(&person_edits), &hub);
+                black_box(gate.holds(black_box(&person_locked), black_box(&person_move), &hub).unwrap());
+            }
+            b1.push(start.elapsed());
+        }
+
+        let mut b2 = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let start = Instant::now();
+            for _ in 0..500 {
+                gate.made_here(black_box(&agent_locked), black_box(&agent_edits), &hub);
+            }
+            b2.push(start.elapsed());
+        }
+
+        let mut b3 = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let start = Instant::now();
+            for _ in 0..500 {
+                black_box(gate.holds(black_box(&agent_locked), black_box(&ten_move), &hub).unwrap());
+            }
+            b3.push(start.elapsed());
+        }
+
+        let m1 = median(b1.clone());
+        let m2 = median(b2.clone());
+        let m3 = median(b3.clone());
+        eprintln!("=== gate::bench_gate_hot_paths ===");
+        eprintln!("1. person made_here+holds (50 iters):  median={:>9.3} ms ({:>8.2} us/iter)  batches={b1:?}", m1.as_secs_f64() * 1e3, m1.as_secs_f64() * 1e6 / 50.0);
+        eprintln!("2. agent made_here (500 iters):        median={:>9.3} ms ({:>8.2} us/iter)  batches={b2:?}", m2.as_secs_f64() * 1e3, m2.as_secs_f64() * 1e6 / 500.0);
+        eprintln!("3. agent holds 10 normal (500 iters):  median={:>9.3} ms ({:>8.2} us/iter)  batches={b3:?}", m3.as_secs_f64() * 1e3, m3.as_secs_f64() * 1e6 / 500.0);
+    }
 }
