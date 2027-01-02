@@ -9,6 +9,7 @@ use knujia_core::objects::{Delta, FileRef, Kind as FileKind, portion};
 use knujia_core::paths::leading;
 use knujia_core::sealed::names;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::ops::Range;
 
 /// One edited file.
@@ -23,9 +24,23 @@ pub struct Edit {
 /// The files that differ between two snapshots, as far as they are wanted.
 pub fn between(view: &View, from: Hash, to: Hash, wanted: impl Fn(&str) -> bool) -> Result<Vec<Edit>> {
     let deltas = diff_trees(view, from, to)?;
+    if deltas.is_empty() {
+        return Ok(vec![]);
+    }
     let moved = renames(view, &deltas)?;
-    let gone: HashSet<&str> = moved.iter().map(|(gone, _)| &*gone.path).collect();
-    let old: HashMap<&str, _> = moved.iter().map(|(gone, new)| (&*new.path, *gone)).collect();
+    if moved.is_empty() {
+        return Ok(deltas
+            .into_iter()
+            .filter(|d| wanted(&d.path))
+            .map(|d| Edit { path: d.path, from: None, before: d.before, after: d.after })
+            .collect());
+    }
+    let mut gone: HashSet<&str> = HashSet::with_capacity(moved.len());
+    let mut old: HashMap<&str, &Delta> = HashMap::with_capacity(moved.len());
+    for &(removed, added) in &moved {
+        gone.insert(&removed.path);
+        old.insert(&added.path, removed);
+    }
     let edit = |d: &Delta| {
         let from = old.get(&*d.path);
         Edit { path: d.path.clone(), from: from.map(|from| from.path.clone()), before: from.map_or(d.before, |from| from.before), after: d.after }
@@ -34,24 +49,64 @@ pub fn between(view: &View, from: Hash, to: Hash, wanted: impl Fn(&str) -> bool)
 }
 
 /// One line for each file: `src/land.rs: land(a: Args, proof: Proof), was land(a: Args); body of retry()`.
-pub fn in_words(source: &dyn Source, edits: &[Edit]) -> Result<Vec<String>> {
+pub fn in_words<'a>(view: &impl std::borrow::Borrow<View<'a>>, edits: &[Edit]) -> Result<Vec<String>> {
+    let view = view.borrow();
+    in_words_from(view, Some(&view.versions), edits)
+}
+
+fn in_words_from(source: &dyn Source, versions: Option<&Versions>, edits: &[Edit]) -> Result<Vec<String>> {
     // It was only moved, or is another kind of file now.
     let is_same = |e: &Edit| e.before.map(|f| f.hash) == e.after.map(|f| f.hash);
     let needs_texts = |e: &Edit| !is_same(e) && e.after.is_some();
-    let size = |e: &Edit| [e.before, e.after].iter().flatten().filter(|_| needs_texts(e)).try_fold(0, |sum, file| Ok(sum + source.size(file.hash)?));
+    let size = |e: &Edit| -> Result<u64> {
+        if !needs_texts(e) {
+            return Ok(0);
+        }
+        [e.before, e.after].iter().flatten().try_fold(0, |sum, file| Ok(sum + source.size(file.hash)?))
+    };
     let one = |(e, [a, b]): (&Edit, [Option<Arc<[u8]>>; 2])| {
         let from = e.from.as_ref().map_or(String::new(), |from| format!(", was {from}"));
-        let words = if is_same(e) { String::new() } else { format!(": {}", words(&e.path, a.as_deref(), b.as_deref())) };
+        let words = if is_same(e) { String::new() } else { format!(": {}", words(versions, &e.path, e.raw_hashes(), a.as_deref(), b.as_deref())) };
         format!("{}{from}{words}", leading(&e.path))
     };
-    let (mut left, mut all) = (edits, vec![]);
+    let (mut left, mut all) = (edits, Vec::with_capacity(edits.len()));
     while !left.is_empty() {
         let now = portion(left, size)?;
         left = &left[now.len()..];
         let texts = now.iter().map(|e| if needs_texts(e) { e.texts(source) } else { Ok([None, None]) }).collect::<Result<Vec<_>>>()?;
-        all.par_extend(now.par_iter().zip(texts).map(one));
+        if now.len() <= 1 {
+            all.extend(now.iter().zip(texts).map(one));
+        } else {
+            all.par_extend(now.par_iter().zip(texts).map(one));
+        }
     }
     Ok(all)
+}
+
+enum Outline {
+    Cached(Arc<knujia_code::File>),
+    Owned(Vec<Symbol>),
+}
+
+impl Outline {
+    fn as_slice(&self) -> &[Symbol] {
+        match self {
+            Outline::Cached(file) => &file.outline,
+            Outline::Owned(symbols) => symbols,
+        }
+    }
+}
+
+/// Fetches a file's outline through `Versions` when its raw bytes match `hash`, skipping unknown
+/// languages and oversized or empty texts so `Versions` is never polluted with empty entries.
+fn outline_for(versions: Option<&Versions>, path: &str, hash: Option<Hash>, text: &[u8]) -> Outline {
+    if text.is_empty() || !knujia_code::will_read(path, text.len() as u64) {
+        return Outline::Owned(vec![]);
+    }
+    match (versions, hash) {
+        (Some(versions), Some(hash)) => Outline::Cached(versions.read(path, hash, text)),
+        _ => Outline::Owned(knujia_code::outline(path, text)),
+    }
 }
 
 /// A longer line is cut.
@@ -60,10 +115,20 @@ const LONGEST: usize = 220;
 const AROUND: usize = 2;
 
 impl Edit {
+    fn is_sealed(&self) -> bool {
+        [self.before, self.after].iter().flatten().any(|file| file.kind == FileKind::Sealed)
+    }
+
+    /// Blob hashes matching the exact bytes returned by [`Edit::texts`]. Sealed edits rewrite both
+    /// sides through `sealed::names`, so neither side may read or populate `Versions`.
+    fn raw_hashes(&self) -> [Option<Hash>; 2] {
+        if self.is_sealed() { [None, None] } else { [self.before.map(|f| f.hash), self.after.map(|f| f.hash)] }
+    }
+
     fn texts(&self, source: &dyn Source) -> Result<[Option<Arc<[u8]>>; 2]> {
         let text = |file: Option<FileRef>| file.map(|file| source.blob(file.hash)).transpose();
         let [before, after] = [text(self.before)?, text(self.after)?];
-        if [self.before, self.after].iter().flatten().all(|file| file.kind != FileKind::Sealed) {
+        if !self.is_sealed() {
             return Ok([before, after]);
         }
         // Everybody sees which values are others now, and nobody which.
@@ -75,10 +140,14 @@ impl Edit {
     /// in. If there is no room for all of them, also the line where the rest begins. Lines count as in
     /// the new file, and what is gone belongs to the line behind it. `before` is the version that
     /// still has it, or nothing for those who can't get to it.
-    pub fn lines(&self, source: &dyn Source, wanted: &Lines, most: usize, before: &str) -> Result<(String, Option<usize>)> {
+    pub fn lines(&self, view: &View, wanted: &Lines, most: usize, before: &str) -> Result<(String, Option<usize>)> {
+        self.lines_from(view, Some(&view.versions), wanted, most, before)
+    }
+
+    fn lines_from(&self, source: &dyn Source, versions: Option<&Versions>, wanted: &Lines, most: usize, before: &str) -> Result<(String, Option<usize>)> {
         let [old, new] = self.texts(source)?.map(Option::unwrap_or_default);
         if !is_text(&old) || !is_text(&new) {
-            return Ok((words(&self.path, Some(&old), Some(&new)), None));
+            return Ok((words(None, &self.path, [None, None], Some(&old), Some(&new)), None));
         }
         let (a, b) = (lines(&old), lines(&new));
         // What to show: at each line, which ones are gone before it, and whether it is new.
@@ -94,13 +163,17 @@ impl Edit {
         // Where to begin, so that the next change comes with what is around it.
         let begin = |n: usize| change(n).map(|at| at.saturating_sub(AROUND).max(n));
         let Some(first) = begin(*wanted.start()) else { return Ok((String::new(), None)) };
-        let symbols = if has_markers(&new) { vec![] } else { knujia_code::outline(&self.path, &new) };
+        let symbols = if new.is_empty() || !knujia_code::will_read(&self.path, new.len() as u64) || has_markers(&new) {
+            Outline::Owned(vec![])
+        } else {
+            outline_for(versions, &self.path, self.raw_hashes()[1], &new)
+        };
         let (mut out, mut last, mut has_change) = (String::new(), 0, false);
         for (n, (gone, is_new)) in from(first) {
             let mut part = String::new();
             if out.is_empty() || *n > last + 1 {
                 let Some(at) = change(*n) else { break };
-                part = format!("@@ {at}{}\n", knujia_code::at(&symbols, at).map_or(String::new(), |s| format!(" {}", call(s))));
+                part = format!("@@ {at}{}\n", knujia_code::at(symbols.as_slice(), at).map_or(String::new(), |s| format!(" {}", call(s))));
             }
             for i in gone.clone() {
                 // However much is gone at once, it goes on behind it.
@@ -136,46 +209,100 @@ fn write(out: &mut String, sign: char, line: &[u8]) {
 /// The most things that are told about one file.
 const MOST: usize = 5;
 
+fn line_count(text: &[u8]) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    memchr::memchr_iter(b'\n', text).count() + usize::from(!text.ends_with(b"\n"))
+}
+
+/// Formats at most `max` items like `some(...)`, without formatting items that will only be counted.
+fn format_some<T>(items: impl IntoIterator<Item = T>, max: usize, mut fmt: impl FnMut(T) -> String) -> String {
+    let mut out = String::new();
+    let (mut shown, mut extra) = (0, 0);
+    for item in items {
+        if shown < max {
+            if shown > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&fmt(item));
+            shown += 1;
+        } else {
+            extra += 1;
+        }
+    }
+    if extra > 0 {
+        let _ = write!(out, " and {extra} more");
+    }
+    out
+}
+
 /// What changed in a file, function by function. If its language isn't known, how many lines.
-fn words(path: &str, before: Option<&[u8]>, after: Option<&[u8]>) -> String {
-    let size = |text: &[u8]| if is_text(text) { format!("{} lines", lines(text).len()) } else { format!("{} bytes", text.len()) };
+fn words(versions: Option<&Versions>, path: &str, hashes: [Option<Hash>; 2], before: Option<&[u8]>, after: Option<&[u8]>) -> String {
+    let size = |text: &[u8]| if is_text(text) { format!("{} lines", line_count(text)) } else { format!("{} bytes", text.len()) };
     let (a, b) = match (before, after) {
         (_, None) => return "gone".into(),
         // Whoever reads that as code finds things that nobody has written.
         (_, Some(text)) if has_markers(text) => return "still has both versions in it".into(),
         (None, Some(text)) => {
-            let names: Vec<String> = if path.ends_with(".json") {
-                vec![]
+            let names = if path.ends_with(".json") {
+                String::new()
             } else {
-                knujia_code::outline(path, text).iter().filter(|s| !s.name.contains("::") || s.kind == Kind::Function).map(call).collect()
+                let outline = outline_for(versions, path, hashes[1], text);
+                format_some(outline.as_slice().iter().filter(|s| !s.name.contains("::") || s.kind == Kind::Function), 5, call)
             };
-            return format!("new, {}{}", size(text), if names.is_empty() { String::new() } else { format!(": {}", some(names, 5)) });
+            return format!("new, {}{}", size(text), if names.is_empty() { String::new() } else { format!(": {names}") });
         }
         (Some(a), Some(b)) if !is_text(a) || !is_text(b) || has_markers(a) => return format!("{}, was {}", size(b), size(a)),
         (Some(a), Some(b)) => (a, b),
     };
-    let changes = knujia_code::changes(&knujia_code::outline(path, a), &knujia_code::outline(path, b));
+    let changes = if !knujia_code::will_read(path, a.len() as u64) && !knujia_code::will_read(path, b.len() as u64) {
+        vec![]
+    } else {
+        let old = outline_for(versions, path, hashes[0], a);
+        let new = outline_for(versions, path, hashes[1], b);
+        if old.as_slice().is_empty() && new.as_slice().is_empty() {
+            vec![]
+        } else {
+            knujia_code::changes(old.as_slice(), new.as_slice())
+        }
+    };
+    if changes.is_empty() {
+        let (gone, new) = hunks(&lines(a), &lines(b)).iter().fold((0, 0), |(gone, new), h| (gone + h.a.len(), new + h.b.len()));
+        return format!("+{new} -{gone} lines");
+    }
     let test = is_test(path, "");
     let (most, cap) = if test { (2, 60) } else { (MOST, 120) };
     // Whoever only uses something doesn't care about its body, so those come last and short.
-    let (bodies, others): (Vec<_>, Vec<_>) = changes.iter().partition(|c| c.change == What::Body);
-    let mut out: Vec<String> = others.iter().take(most).map(|c| {
-        let text = c.to_string();
-        if matches!(c.change, What::Signature { .. }) && c.kind == Kind::Value && text.len() > 80 {
-            format!("{} changed", called(&one_line(&c.name, 80), c.kind))
-        } else {
-            one_line(&text, cap)
+    let mut out = Vec::with_capacity(most + 2);
+    let mut others = 0usize;
+    let mut has_bodies = false;
+    for c in &changes {
+        if c.change == What::Body {
+            has_bodies = true;
+            continue;
         }
-    }).collect();
-    if others.len() > most {
-        out.push(format!("{} more", others.len() - most));
+        if others < most {
+            let text = c.to_string();
+            if matches!(c.change, What::Signature { .. }) && c.kind == Kind::Value && text.len() > 80 {
+                out.push(format!("{} changed", called(&one_line(&c.name, 80), c.kind)));
+            } else {
+                out.push(one_line(&text, cap));
+            }
+        }
+        others += 1;
     }
-    if !bodies.is_empty() {
-        out.push(format!("body of {}", some(bodies.iter().map(|c| called(&one_line(&c.name, if test { 45 } else { 80 }), c.kind)), most)));
+    if others > most {
+        out.push(format!("{} more", others - most));
     }
-    if out.is_empty() {
-        let (gone, new) = hunks(&lines(a), &lines(b)).iter().fold((0, 0), |(gone, new), h| (gone + h.a.len(), new + h.b.len()));
-        out.push(format!("+{new} -{gone} lines"));
+    if has_bodies {
+        let body_cap = if test { 45 } else { 80 };
+        let bodies = format_some(
+            changes.iter().filter(|c| c.change == What::Body),
+            most,
+            |c| called(&one_line(&c.name, body_cap), c.kind),
+        );
+        out.push(format!("body of {bodies}"));
     }
     out.join("; ")
 }
@@ -233,7 +360,7 @@ mod tests {
         // Nobody needs to look into these.
         edits.extend([edit(20, file(20), file(20)), edit(21, file(21), None)]);
         let source = Counts::default();
-        let said = in_words(&source, &edits).unwrap();
+        let said = in_words_from(&source, None, &edits).unwrap();
         assert_eq!((said.len(), &*said[0], &*said[20], &*said[21]), (22, "0.bin: 3145728 bytes, was 3145728 bytes", "20.bin", "21.bin: gone"));
         assert!(source.most.get() as u64 <= PORTION && source.all.get() == 40 * LARGE, "{} at once", source.most.get());
     }
