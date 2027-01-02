@@ -298,3 +298,1256 @@ fn not_landed(look: &Look, what: &str) -> Result<Option<String>> {
     }
     Ok(None)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::{Project, Tx};
+    use knujia_core::objects::{Draft, Edits, FileRef, Kind as ObjKind};
+    use knujia_core::time::now;
+
+    // --- Verbatim reference copies of original implementations for differential testing ---
+
+    struct RefWanted {
+        words: Vec<RefWord>,
+        exact: Option<String>,
+    }
+
+    struct RefWord {
+        key: String,
+        weight: f64,
+    }
+
+    fn ref_occurrences<'t>(text: &'t str, small: &'t str, key: &'t str) -> impl Iterator<Item = usize> + 't {
+        let key = key.trim_end_matches('*');
+        memmem::find_iter(small.as_bytes(), key).filter(move |at| {
+            let before = text[..*at].chars().next_back().unwrap_or(' ');
+            !before.is_alphanumeric() || text[*at..].starts_with(char::is_uppercase) && before.is_lowercase() || before.is_numeric()
+        })
+    }
+
+    fn ref_weight(text: &str, wanted: &RefWanted) -> f64 {
+        let small = text.to_ascii_lowercase();
+        wanted.words.iter().filter(|w| ref_occurrences(text, &small, &w.key).next().is_some()).map(|w| w.weight).sum()
+    }
+
+    fn ref_excerpt(text: &str, wanted: &RefWanted, most: usize) -> String {
+        let small = text.to_ascii_lowercase();
+        let first = wanted.exact.as_ref().and_then(|exact| text.find(exact.as_str())).or_else(|| wanted.words.iter().find_map(|w| ref_occurrences(text, &small, &w.key).next())).unwrap_or(0);
+        let start = if text.len() <= most { 0 } else { text.floor_char_boundary(first.saturating_sub(most / 3)) };
+        let start = if start == 0 { 0 } else { start + text[start..].find(' ').filter(|gap| start + gap < first).map_or(0, |gap| gap + 1) };
+        format!("{}{}", if start > 0 { "…" } else { "" }, one_line(&text[start..], most)).replace('`', "'")
+    }
+
+    fn ref_in_file(f: &File, wanted: &RefWanted) -> Option<(f64, Vec<usize>)> {
+        let text = f.str();
+        let starts: Vec<usize> = std::iter::once(0).chain(memchr::memchr_iter(b'\n', text.as_bytes()).map(|at| at + 1)).collect();
+        let line = |at: usize| starts.partition_point(|start| *start <= at);
+        if let Some(exact) = &wanted.exact {
+            let mut lines: Vec<usize> = memmem::find_iter(text.as_bytes(), exact).take(500).map(line).collect();
+            lines.dedup();
+            return (!lines.is_empty()).then(|| (10.0 + lines.len().min(20) as f64 / 20.0, lines));
+        }
+        let small = text.to_ascii_lowercase();
+        let mut has: BTreeMap<usize, u32> = BTreeMap::new();
+        for (i, w) in wanted.words.iter().enumerate() {
+            ref_occurrences(&text, &small, &w.key).take(500).for_each(|at| *has.entry(line(at)).or_default() |= 1 << i);
+        }
+        let sum = |bits: u32| wanted.words.iter().enumerate().filter(|(i, _)| bits >> i & 1 == 1).map(|(_, w)| w.weight).sum::<f64>();
+        let in_path = ref_weight(&f.path, wanted);
+        let score = |(line, bits): (&usize, &u32)| (sum(has.range(line.saturating_sub(NEAR)..=line + NEAR).fold(0, |all, (_, bits)| all | bits)) + sum(*bits) * 0.3 + in_path * 0.5, *line);
+        let best = has.iter().map(score).reduce(|best, next| if next.0 > best.0 + 1e-9 { next } else { best });
+        let (score, line) = best.or_else(|| (in_path > 0.0).then_some((in_path * 0.8, 1)))?;
+        Some((score, vec![line]))
+    }
+
+    fn ref_in_best(versions: &Versions, f: &File, wanted: &RefWanted, score: f64, lines: &[usize]) -> Vec<Hit> {
+        let file = f.read(versions);
+        let symbols = &file.outline;
+        let aside = |is: bool| if is { 0.6 } else { 1.0 };
+        let in_path = ref_weight(&f.path, wanted) * 0.4;
+        let thing = |s: &Symbol| {
+            let name = s.name.rsplit("::").next().unwrap_or_default();
+            let (named, said) = (ref_weight(name, wanted), ref_weight(&format!("{name} {}", s.about), wanted));
+            let line = format!("{}:{}: `{}` {}", leading(&f.path), s.lines.start(), one_line(&s.signature, 100), one_line(&s.about, 60));
+            (said > 0.0).then(|| Hit { score: (said * 1.4 + named * 0.3 + in_path) * aside(is_test(&f.path, &s.name)), place: format!("{} {}", f.path, call(s)), line: line.trim_end().into() })
+        };
+        let mut hits: Vec<Hit> = if wanted.exact.is_none() { symbols.iter().filter_map(thing).collect() } else { vec![] };
+        hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+        hits.truncate(3);
+        let name = knujia_code::at(symbols, lines[0]).map_or(String::new(), |s| format!(" {}", call(s)));
+        let text = f.str();
+        let line = text.lines().nth(lines[0] - 1).unwrap_or_default();
+        let others = if lines.len() > 1 { format!(" (also {})", some(&lines[1..], 6)) } else { String::new() };
+        let place = format!("{}{name}", f.path);
+        hits.push(Hit { score: score * aside(is_test(&f.path, name.trim()) || is_import(line)), place, line: format!("{}:{}{name}: `{}`{others}", leading(&f.path), lines[0], ref_excerpt(line, wanted, 100)) });
+        hits
+    }
+
+    fn ref_gone(look: &Look, what: &str) -> Result<Option<Reply>> {
+        let Some(name) = what.trim().trim_end_matches("()").rsplit(['.', ':']).next().filter(|name| name.len() > 3 && name.chars().all(words::is_letter)) else { return Ok(None) };
+        let (mut below, mut left) = (look.upto.0 + 1, MOST_BYTES * 16);
+        let until = below - BACK;
+        while below > until.max(1) {
+            let touched: Vec<(ChangeId, String)> = look.view.rows("SELECT c.change, coalesce(m.path, p.path) FROM change_paths c JOIN paths p ON p.id = c.path LEFT JOIN paths m ON m.id = c.moved_from WHERE c.change < ?1 AND c.change >= ?2 ORDER BY c.change DESC", (below, below - 50))?;
+            below -= 50;
+            for (id, path) in touched {
+                let Some(before) = look.view.value::<Hash>("SELECT tree FROM changes WHERE id = ?1", (id.0 - 1,))? else { continue };
+                let Some(file) = find(look.view, before, &path)?.filter(|_| look.is_within(&path)) else { continue };
+                let size = look.view.size(file.hash)?;
+                if size > MOST_BYTES / 4 {
+                    continue;
+                }
+                if size > left {
+                    return Ok(None);
+                }
+                left -= size;
+                let text = shown(look.view, file)?;
+                let is_part = |at: Option<&u8>| at.is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_');
+                if memmem::find_iter(&text, name).any(|at| !is_part(at.checked_sub(1).and_then(|at| text.get(at))) && !is_part(text.get(at + name.len()))) {
+                    let c = look.view.get_change(id)?;
+                    return Ok(Some(reply! { "gone": change_line(look.view, &c)?, "it_was_in": format!("{path}: show {path}:{name} --at {}", ChangeId(id.0 - 1)) }));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn ref_nothing(look: &Look, what: &str) -> Result<Error> {
+        let mut near: BTreeSet<(usize, String)> = BTreeSet::new();
+        for name in words::names(what).take(5).map(str::to_lowercase) {
+            let most = name.chars().count().div_ceil(4);
+            for marked in look.index.like(&words::defines(&name.chars().take(1).collect::<String>()))? {
+                let other: String = marked.chars().skip(1).collect();
+                let is_longer = other.starts_with(&name);
+                if is_longer || name.len().abs_diff(other.len()) <= most * 2 && distance(&name, &other) <= most {
+                    near.insert((distance(&name, &other), other));
+                }
+            }
+        }
+        if let Some(theirs) = not_landed(look, what)? {
+            return Ok(err!("not_found", "\"{}\" is not on trunk yet.", short(what, 80)).status(404).next(theirs));
+        }
+        let hint = if near.is_empty() { "Try another word for it. show without anything tells what there is.".into() } else { format!("There is {}.", some(near.into_iter().map(|(_, name)| name), 5)) };
+        Ok(err!("not_found", "Nothing here has \"{}\".", short(what, 80)).status(404).next(hint))
+    }
+
+    // --- Shared test helpers ---
+
+    fn make_wanted(words: &[(&str, f64)], exact: Option<&str>) -> (Wanted, RefWanted) {
+        let prod = Wanted {
+            words: words.iter().map(|(k, w)| Word { key: (*k).into(), weight: *w }).collect(),
+            exact: exact.map(String::from),
+        };
+        let reference = RefWanted {
+            words: words.iter().map(|(k, w)| RefWord { key: (*k).into(), weight: *w }).collect(),
+            exact: exact.map(String::from),
+        };
+        (prod, reference)
+    }
+
+    fn make_file(path: &str, content: &str) -> File {
+        let bytes: Arc<[u8]> = content.as_bytes().into();
+        File { path: path.into(), hash: Hash::of(&bytes), text: bytes }
+    }
+
+    fn make_look<'a>(view: &'a View<'a>, who: &'a Caller, tree: Hash, upto: ChangeId, within: &str) -> Look<'a> {
+        Look {
+            view,
+            index: &view.project.index,
+            versions: &view.versions,
+            who,
+            tree,
+            upto,
+            at: String::new(),
+            within: within.into(),
+            lines: None,
+            closely: false,
+            fresh: vec![],
+            seen: RefCell::default(),
+            heard: RefCell::default(),
+            room: Cell::new(ROOM),
+            visit: None,
+        }
+    }
+
+    fn explain(view: &View, sql: &str, params: impl rusqlite::Params) -> Vec<String> {
+        let rows: Vec<(i64, i64, i64, String)> = view.rows(&format!("EXPLAIN QUERY PLAN {sql}"), params).unwrap();
+        rows.into_iter().map(|(_, _, _, detail)| detail).collect()
+    }
+
+    fn add_commit(tx: &Tx, edits: &[(String, Option<(ObjKind, Vec<u8>)>)], summary: &str, at: i64) -> Change {
+        let head = tx.head().unwrap();
+        let mut draft = Draft::new(&**tx);
+        let mapped: Edits = edits
+            .iter()
+            .map(|(path, content)| {
+                let file = content.as_ref().map(|(kind, bytes)| FileRef { kind: *kind, hash: draft.put_blob(bytes.as_slice()) });
+                (path.clone(), file)
+            })
+            .collect();
+        let tree = draft.apply(head.tree, &mapped).unwrap().tree;
+        tx.put(&tx.pack(draft.new).unwrap()).unwrap();
+        tx.add_change(Change { agent: "ann".into(), model: "m".into(), summary: summary.into(), at, ..Change::new(ChangeKind::Land, tree) }).unwrap()
+    }
+
+    fn fast_insert_change(tx: &Tx, id: i64, tree: Hash, summary: &str, at: i64, touched: &[(i64, Option<i64>)]) {
+        tx.run(
+            "INSERT INTO changes (id, hash, tree, kind, agent, model, summary, why, ruled_out, people, detail, at)
+             VALUES (?1, ?2, ?3, 'land', 'ann', 'm', ?4, '', '', '', '{}', ?5)",
+            (id, tree, tree, summary, at),
+        )
+        .unwrap();
+        for &(pid, moved_from) in touched {
+            tx.run("INSERT OR IGNORE INTO change_paths (path, change, moved_from) VALUES (?1, ?2, ?3)", (pid, id, moved_from)).unwrap();
+        }
+    }
+
+    fn assert_hits_eq(actual: &[Hit], expected: &[Hit], ctx: &str) {
+        assert_eq!(actual.len(), expected.len(), "{ctx}: hit count mismatch");
+        for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
+            assert_eq!(a.score.to_bits(), e.score.to_bits(), "{ctx} hit[{i}] score mismatch: {} vs {}", a.score, e.score);
+            assert_eq!(a.place, e.place, "{ctx} hit[{i}] place mismatch");
+            assert_eq!(a.line, e.line, "{ctx} hit[{i}] line mismatch");
+        }
+    }
+
+    fn assert_err_eq(actual: &Error, expected: &Error, ctx: &str) {
+        assert_eq!(actual.code, expected.code, "{ctx}: code mismatch");
+        assert_eq!(actual.status, expected.status, "{ctx}: status mismatch");
+        assert_eq!(actual.message, expected.message, "{ctx}: message mismatch");
+        assert_eq!(actual.next, expected.next, "{ctx}: next mismatch");
+    }
+
+    // --- Differential tests for in_file, in_best, weight, excerpt ---
+
+    #[test]
+    fn in_file_and_in_best_match_reference_on_edge_cases() {
+        let versions = Versions::default();
+        let src = concat!(
+            "use std::collections::HashMap;\n",
+            "/// Parses incoming search queries with camelCase and über tokens.\n",
+            "pub fn parseSearchQuery(input: &str) -> usize {\n",
+            "    let httpServer2Name = input.len();\n",
+            "    let alpha = 1;\n",
+            "    let beta = 2;\n",
+            "    let gamma = 3;\n",
+            "    let delta = 4;\n",
+            "    let epsilon = 5;\n",
+            "    // Line 10 is distance 5 from line 5 (inside NEAR=5) and line 11 is distance 6 (outside).\n",
+            "    let zeta_target = alpha + beta;\n",
+            "    let far_target = 42;\n",
+            "    httpServer2Name + zeta_target + far_target\n",
+            "}\n",
+            "\n",
+            "/// Handles exact `backtick` excerpts and very long lines that need careful truncation around the matched word.\n",
+            "pub fn handle_excerpt() {\n",
+            "    let long = \"prefix padding words before the needle_word appears right in the middle of a very long line with `ticks` and trailing content\";\n",
+            "}\n",
+            "\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    #[test]\n",
+            "    fn parse_search_query_test() {\n",
+            "        assert_eq!(super::parseSearchQuery(\"x\"), 46);\n",
+            "    }\n",
+            "}\n",
+        );
+
+        let files = [
+            make_file("src/search_engine.rs", src),
+            make_file("src/crlf_file.rs", &src.replace('\n', "\r\n")),
+            make_file("src/bare_cr.rs", "pub fn alpha() {}\rlet beta = 1;\r"),
+            make_file("src/empty.rs", ""),
+            make_file("src/path_only_match.rs", "pub fn unrelated() {}\n"),
+            make_file("src/unicode_café.rs", "/// Handles café and über requests.\npub fn café_handler() { let aÜ = 1; let büber = 2; }\n"),
+            make_file("src/many_hits.rs", &(0..650).map(|i| format!("let hit_word = {i}; // repeat hit_word\n")).collect::<String>()),
+        ];
+
+        let queries: &[(&[(&str, f64)], Option<&str>)] = &[
+            (&[("search", 4.2), ("query", 3.1)], None),
+            (&[("alpha", 2.0), ("zeta", 5.0)], None),
+            (&[("alpha", 2.0), ("far", 5.0)], None),
+            (&[("server", 3.5), ("name", 1.2)], None),
+            (&[("path", 4.0), ("only", 3.0)], None),
+            (&[("hit_word", 2.5)], None),
+            (&[("café", 4.5), ("über", 3.8)], None),
+            (&[("needle_word", 6.0)], None),
+            (&[("import", 2.0), ("hashmap", 3.0)], None),
+            (&[("parse", 2.0), ("search", 2.0)], Some("parseSearchQuery")),
+            (&[("hit", 2.0)], Some("hit_word")),
+            (&[("missing", 3.0)], Some("does_not_exist_anywhere")),
+            (&[], None),
+        ];
+
+        for f in &files {
+            for (qi, &(words, exact)) in queries.iter().enumerate() {
+                let (prod_w, ref_w) = make_wanted(words, exact);
+                let actual = in_file(f, &prod_w);
+                let expected = ref_in_file(f, &ref_w);
+                assert_eq!(actual.is_some(), expected.is_some(), "file={} q={qi}: presence mismatch", f.path);
+                if let (Some((a_score, a_lines)), Some((e_score, e_lines))) = (actual, expected) {
+                    assert_eq!(a_score.to_bits(), e_score.to_bits(), "file={} q={qi}: score mismatch {a_score} vs {e_score}", f.path);
+                    assert_eq!(a_lines, e_lines, "file={} q={qi}: lines mismatch", f.path);
+                    let a_hits = in_best(&versions, f, &prod_w, a_score, &a_lines);
+                    let e_hits = ref_in_best(&versions, f, &ref_w, e_score, &e_lines);
+                    assert_hits_eq(&a_hits, &e_hits, &format!("file={} q={qi}", f.path));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn in_file_tie_breaking_and_near_window_match_reference() {
+        // Explicit 1e-9 tie-breaking: equal scores keep first line, +5e-10 keeps first line, +2e-9 switches.
+        let body = concat!(
+            "w0\n", // line 1
+            "\n\n\n\n\n\n\n\n\n",
+            "w1\n", // line 11
+            "\n\n\n\n\n\n\n\n\n",
+            "w2\n", // line 21
+            "\n\n\n\n\n\n\n\n\n",
+            "w3\n", // line 31
+        );
+        let f = make_file("src/ties.rs", body);
+        let cases: &[(&[(&str, f64)], usize)] = &[
+            (&[("w0", 2.0), ("w1", 2.0)], 1),
+            (&[("w0", 2.0), ("w1", 2.0 + 5e-10)], 1),
+            (&[("w0", 2.0), ("w1", 2.0 + 2e-9)], 11),
+            (&[("w0", 2.0), ("w1", 2.0 + 4e-10), ("w2", 2.0 + 4e-10), ("w3", 2.0 + 1.5e-9)], 31),
+        ];
+        for (i, &(words, expected_line)) in cases.iter().enumerate() {
+            let (prod_w, ref_w) = make_wanted(words, None);
+            let actual = in_file(&f, &prod_w).unwrap();
+            let expected = ref_in_file(&f, &ref_w).unwrap();
+            assert_eq!(actual.0.to_bits(), expected.0.to_bits(), "tie case {i} score");
+            assert_eq!(actual.1, expected.1, "tie case {i} lines");
+            assert_eq!(actual.1, vec![expected_line], "tie case {i} expected line");
+        }
+
+        // Exact NEAR = 5 boundary: gap 5 boosts, gap 6 does not.
+        for gap in 1..=8 {
+            let mut text = String::from("anchor\n");
+            for _ in 1..gap {
+                text.push_str("filler\n");
+            }
+            text.push_str("partner\n");
+            let file = make_file("src/near.rs", &text);
+            let (prod_w, ref_w) = make_wanted(&[("anchor", 3.0), ("partner", 4.0)], None);
+            let actual = in_file(&file, &prod_w).unwrap();
+            let expected = ref_in_file(&file, &ref_w).unwrap();
+            assert_eq!(actual.0.to_bits(), expected.0.to_bits(), "near gap={gap}");
+            assert_eq!(actual.1, expected.1, "near gap={gap}");
+        }
+    }
+
+    #[test]
+    fn in_file_and_in_best_match_reference_on_random_inputs() {
+        let seed: u64 = 0x5EA8_C401_F11E_BEEF;
+        let mut state = seed;
+        let mut next_u64 = || -> u64 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        let vocab = [
+            "alpha", "beta", "gamma", "delta", "search", "index", "cache", "tree", "blob", "merge", "split", "token",
+            "café", "über", "CamelWord", "http2Server", "snake_case", "item", "node", "path",
+        ];
+        let versions = Versions::default();
+
+        for case in 0..120 {
+            let n_lines = (next_u64() % 80) as usize + 1;
+            let mut content = String::new();
+            for line_no in 0..n_lines {
+                if line_no % 9 == 0 {
+                    let sym = vocab[(next_u64() as usize) % vocab.len()];
+                    let doc = vocab[(next_u64() as usize) % vocab.len()];
+                    content.push_str(&format!("/// Does {doc} work.\npub fn fn_{sym}_{line_no}() {{\n"));
+                } else {
+                    let n_tok = (next_u64() % 6) as usize;
+                    for t in 0..n_tok {
+                        if t > 0 {
+                            content.push(if next_u64() % 3 == 0 { '_' } else { ' ' });
+                        }
+                        content.push_str(vocab[(next_u64() as usize) % vocab.len()]);
+                    }
+                    content.push_str(if next_u64() % 5 == 0 { "\r\n" } else { "\n" });
+                }
+            }
+            let path = format!("src/{}_{}.rs", vocab[(next_u64() as usize) % vocab.len()], case);
+            let file = make_file(&path, &content);
+
+            let n_words = ((next_u64() % 6) + 1) as usize;
+            let mut words = Vec::with_capacity(n_words);
+            for _ in 0..n_words {
+                let raw = vocab[(next_u64() as usize) % vocab.len()].to_ascii_lowercase();
+                let key = if next_u64() % 4 == 0 { format!("{raw}*") } else { raw };
+                let weight = 0.2 + ((next_u64() % 800) as f64) / 100.0;
+                words.push((key, weight));
+            }
+            let exact = (next_u64() % 4 == 0).then(|| vocab[(next_u64() as usize) % vocab.len()].to_string());
+            let refs: Vec<(&str, f64)> = words.iter().map(|(k, w)| (k.as_str(), *w)).collect();
+            let (prod_w, ref_w) = make_wanted(&refs, exact.as_deref());
+
+            let actual = in_file(&file, &prod_w);
+            let expected = ref_in_file(&file, &ref_w);
+            assert_eq!(actual.is_some(), expected.is_some(), "seed={seed:#x} case={case}: in_file presence");
+            if let (Some((as_, al)), Some((es, el))) = (actual, expected) {
+                assert_eq!(as_.to_bits(), es.to_bits(), "seed={seed:#x} case={case}: in_file score");
+                assert_eq!(al, el, "seed={seed:#x} case={case}: in_file lines");
+                let ah = in_best(&versions, &file, &prod_w, as_, &al);
+                let eh = ref_in_best(&versions, &file, &ref_w, es, &el);
+                assert_hits_eq(&ah, &eh, &format!("seed={seed:#x} case={case}"));
+            }
+        }
+    }
+
+    // --- Differential tests for gone() ---
+
+    #[test]
+    fn gone_matches_reference_across_paths_renames_sealed_and_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("p", &dir.path().join("p.db")).unwrap();
+        let base_time = now() - 10_000;
+
+        project
+            .write(|tx| {
+                // C2: initial files including sealed file and files in sub/ and sub0/ and pkg (file-turned-dir).
+                add_commit(
+                    tx,
+                    &[
+                        ("src/target.rs".into(), Some((ObjKind::File, b"pub fn old_target_sym() {}\npub fn keep_me() {}\n".to_vec()))),
+                        ("src/sub/a.rs".into(), Some((ObjKind::File, b"pub fn dir_both_sym() {}\npub fn sub_only_sym() {}\n".to_vec()))),
+                        ("src/sub/b.rs".into(), Some((ObjKind::File, b"pub fn dir_both_sym() {}\n".to_vec()))),
+                        ("src/sub0/trap.rs".into(), Some((ObjKind::File, b"pub fn sub0_sym() {}\n".to_vec()))),
+                        ("src/rename_from.rs".into(), Some((ObjKind::File, b"pub fn moved_sym() {}\n".to_vec()))),
+                        ("src/swap_a.rs".into(), Some((ObjKind::File, b"pub fn swap_a_sym() {}\n".to_vec()))),
+                        ("src/swap_b.rs".into(), Some((ObjKind::File, b"pub fn swap_b_sym() {}\n".to_vec()))),
+                        ("pkg".into(), Some((ObjKind::File, b"pub fn pkg_file_sym() {}\n".to_vec()))),
+                        ("secrets.env".into(), Some((ObjKind::Sealed, b"OPEN_NAME=1\nSECRET_KEY=sealed:00000000000000000000000000000000:00\n".to_vec()))),
+                        ("plain_same.env".into(), Some((ObjKind::File, b"OPEN_NAME=1\nSECRET_KEY=sealed:00000000000000000000000000000000:00\n".to_vec()))),
+                    ],
+                    "Seed initial files",
+                    base_time,
+                );
+                // C3: remove old_target_sym from src/target.rs; remove dir_both_sym from both src/sub/a.rs and src/sub/b.rs.
+                add_commit(
+                    tx,
+                    &[
+                        ("src/target.rs".into(), Some((ObjKind::File, b"pub fn keep_me() {}\n".to_vec()))),
+                        ("src/sub/a.rs".into(), Some((ObjKind::File, b"pub fn sub_only_sym() {}\n".to_vec()))),
+                        ("src/sub/b.rs".into(), Some((ObjKind::File, b"pub fn other_b() {}\n".to_vec()))),
+                    ],
+                    "Remove target and dir_both",
+                    base_time + 1000,
+                );
+                // C4: rename src/rename_from.rs -> src/rename_to.rs while dropping moved_sym, and swap swap_a/swap_b.
+                add_commit(
+                    tx,
+                    &[
+                        ("src/rename_from.rs".into(), None),
+                        ("src/rename_to.rs".into(), Some((ObjKind::File, b"pub fn moved_sym_gone() {}\n".to_vec()))),
+                        ("src/swap_a.rs".into(), Some((ObjKind::File, b"pub fn swap_b_sym() {}\n".to_vec()))),
+                        ("src/swap_b.rs".into(), Some((ObjKind::File, b"pub fn swap_a_sym() {}\n".to_vec()))),
+                    ],
+                    "Rename and swap",
+                    base_time + 2000,
+                );
+                // C5: convert pkg from file to directory, remove sub_only_sym and sub0_sym, remove sealed + plain_same.
+                add_commit(
+                    tx,
+                    &[
+                        ("pkg".into(), None),
+                        ("pkg/mod.rs".into(), Some((ObjKind::File, b"pub fn pkg_dir_sym() {}\n".to_vec()))),
+                        ("src/sub/a.rs".into(), Some((ObjKind::File, b"pub fn empty_now() {}\n".to_vec()))),
+                        ("src/sub0/trap.rs".into(), Some((ObjKind::File, b"pub fn empty0() {}\n".to_vec()))),
+                        ("secrets.env".into(), None),
+                        ("plain_same.env".into(), None),
+                    ],
+                    "File to dir and sealed removal",
+                    base_time + 3000,
+                );
+                // C6: remove pkg/mod.rs symbol.
+                add_commit(
+                    tx,
+                    &[("pkg/mod.rs".into(), Some((ObjKind::File, b"pub fn empty_pkg() {}\n".to_vec())))],
+                    "Clean pkg/mod.rs",
+                    base_time + 4000,
+                );
+                Ok(())
+            })
+            .unwrap();
+
+        let who = Caller { name: "ann".into(), ..Caller::default() };
+        project
+            .read(|view| {
+                let head = view.head()?;
+                let withins = [
+                    "",
+                    "src/target.rs",
+                    "src/sub",
+                    "src/sub/a.rs",
+                    "src/sub/b.rs",
+                    "src/sub0",
+                    "src/rename_from.rs",
+                    "src/rename_to.rs",
+                    "src/swap_a.rs",
+                    "src/swap_b.rs",
+                    "pkg",
+                    "pkg/mod.rs",
+                    "secrets.env",
+                    "plain_same.env",
+                    "does/not/exist.rs",
+                ];
+                let whats = [
+                    "old_target_sym",
+                    "old_target_sym()",
+                    "crate::old_target_sym",
+                    "dir_both_sym",
+                    "sub_only_sym",
+                    "sub0_sym",
+                    "moved_sym",
+                    "swap_a_sym",
+                    "swap_b_sym",
+                    "pkg_file_sym",
+                    "pkg_dir_sym",
+                    "OPEN_NAME",
+                    "SECRET_KEY",
+                    "sealed",
+                    "never_existed_sym",
+                    "ab", // too short (len <= 3)
+                ];
+                for within in withins {
+                    let look = make_look(view, &who, head.tree, head.id, within);
+                    for what in whats {
+                        let actual = gone(&look, what)?;
+                        let expected = ref_gone(&look, what)?;
+                        assert_eq!(actual, expected, "gone mismatch for within={within:?} what={what:?}");
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn gone_budget_oversized_and_back_limit_match_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("p", &dir.path().join("p.db")).unwrap();
+        let base_time = now() - 50_000;
+
+        // Budget is MOST_BYTES * 16 = 32 MiB; max single file scanned is MOST_BYTES / 4 = 512 KiB.
+        // Use 400 KiB blobs: 82 scans = 32.8 MiB > 32 MiB budget!
+        let big_chunk = "x".repeat(400 * 1024);
+        let blob_a = format!("{big_chunk}\npub fn filler_a() {{}}\n").into_bytes();
+        let blob_b = format!("{big_chunk}\npub fn filler_b() {{}}\n").into_bytes();
+        let oversized = vec![b'z'; (MOST_BYTES / 4) as usize + 1024];
+        let target_blob = b"pub fn deep_hidden_sym() {}\n".to_vec();
+
+        project
+            .write(|tx| {
+                // C2: plant deep_hidden_sym and oversized file.
+                add_commit(
+                    tx,
+                    &[
+                        ("src/deep.rs".into(), Some((ObjKind::File, target_blob.clone()))),
+                        ("src/huge.rs".into(), Some((ObjKind::File, oversized.clone()))),
+                        ("src/pad.rs".into(), Some((ObjKind::File, blob_a.clone()))),
+                    ],
+                    "Plant deep symbol",
+                    base_time,
+                );
+                // C3: delete deep_hidden_sym and modify huge.rs (oversized should be skipped, NOT drain budget).
+                add_commit(
+                    tx,
+                    &[
+                        ("src/deep.rs".into(), Some((ObjKind::File, b"pub fn gone_now() {}\n".to_vec()))),
+                        ("src/huge.rs".into(), Some((ObjKind::File, b"small\n".to_vec()))),
+                    ],
+                    "Delete deep symbol",
+                    base_time + 1,
+                );
+                // C4..=C90: toggle pad.rs between identical 400 KiB blobs A and B (repeated blobs!).
+                let mut draft = Draft::new(&**tx);
+                let h_a = draft.put_blob(blob_a.as_slice());
+                let h_b = draft.put_blob(blob_b.as_slice());
+                let c3_tree = tx.head()?.tree;
+                let mut edits_a = Edits::new();
+                edits_a.insert("src/pad.rs".into(), Some(FileRef { kind: ObjKind::File, hash: h_a }));
+                let tree_a = draft.apply(c3_tree, &edits_a)?.tree;
+                let mut edits_b = Edits::new();
+                edits_b.insert("src/pad.rs".into(), Some(FileRef { kind: ObjKind::File, hash: h_b }));
+                let tree_b = draft.apply(c3_tree, &edits_b)?.tree;
+                tx.put(&tx.pack(draft.new)?)?;
+
+                let pad_pid = tx.path_id("src/pad.rs")?;
+                for id in 4..=90i64 {
+                    let tree = if id % 2 == 0 { tree_b } else { tree_a };
+                    fast_insert_change(tx, id, tree, &format!("Toggle {id}"), base_time + id, &[(pad_pid, None)]);
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let who = Caller { name: "ann".into(), ..Caller::default() };
+        project
+            .read(|view| {
+                // At C80 (~76 * 400 KiB = 30.4 MiB < 32 MiB): deep_hidden_sym IS found unfiltered.
+                // At C90 (~86 * 400 KiB = 34.4 MiB > 32 MiB): unfiltered hits budget cutoff (None!),
+                // while --path src/deep.rs still finds it immediately!
+                for upto in [ChangeId(5), ChangeId(80), ChangeId(85), ChangeId(90)] {
+                    let tree = view.get_change(upto)?.tree;
+                    for within in ["", "src", "src/deep.rs", "src/pad.rs"] {
+                        let look = make_look(view, &who, tree, upto, within);
+                        for what in ["deep_hidden_sym", "filler_a", "never_there"] {
+                            let actual = gone(&look, what)?;
+                            let expected = ref_gone(&look, what)?;
+                            assert_eq!(actual, expected, "upto={upto} within={within:?} what={what:?}");
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn gone_back_window_boundary_matches_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("p", &dir.path().join("p.db")).unwrap();
+        let base_time = now() - 20_000;
+
+        project
+            .write(|tx| {
+                let c2 = add_commit(tx, &[("src/old.rs".into(), Some((ObjKind::File, b"pub fn ancient_sym() {}\n".to_vec())))], "Add ancient", base_time);
+                let c3 = add_commit(tx, &[("src/old.rs".into(), Some((ObjKind::File, b"pub fn replaced() {}\n".to_vec())))], "Drop ancient", base_time + 1);
+                let _ = c2;
+                let dummy_pid = tx.path_id("src/dummy.rs")?;
+                // Add commits 4..=1010 touching src/dummy.rs (not in tree, just changes).
+                for id in 4..=1010i64 {
+                    fast_insert_change(tx, id, c3.tree, &format!("Noise {id}"), base_time + id, &[(dummy_pid, None)]);
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let who = Caller { name: "ann".into(), ..Caller::default() };
+        project
+            .read(|view| {
+                // C3 dropped ancient_sym. BACK = 1000:
+                // At upto = C1002: below = 1003, until = 3 -> C3 IS in [3, 1003) -> FOUND.
+                // At upto = C1003: below = 1004, until = 4 -> C3 is NOT in [4, 1004) -> None.
+                for upto in [ChangeId(1001), ChangeId(1002), ChangeId(1003), ChangeId(1004)] {
+                    let tree = view.get_change(upto)?.tree;
+                    for within in ["", "src", "src/old.rs"] {
+                        let look = make_look(view, &who, tree, upto, within);
+                        let actual = gone(&look, "ancient_sym")?;
+                        let expected = ref_gone(&look, "ancient_sym")?;
+                        assert_eq!(actual, expected, "BACK boundary upto={upto} within={within:?}");
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn gone_matches_reference_on_random_history() {
+        let seed: u64 = 0x90AE_4157_0870_0003;
+        let mut state = seed;
+        let mut next_u64 = || -> u64 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("p", &dir.path().join("p.db")).unwrap();
+        let base_time = now() - 10_000;
+        let paths = [
+            "src/a.rs",
+            "src/b.rs",
+            "src/sub/c.rs",
+            "src/sub/d.rs",
+            "src/sub0/e.rs",
+            "docs/f.md",
+            "secrets.env",
+        ];
+        let syms = ["alpha_fn", "beta_fn", "gamma_fn", "delta_fn", "epsil_fn", "OPEN_VAR"];
+
+        project
+            .write(|tx| {
+                let mut current: BTreeMap<String, (ObjKind, Vec<u8>)> = BTreeMap::new();
+                for step in 0..45i64 {
+                    let mut edits = Vec::new();
+                    let n_ops = (next_u64() % 3) + 1;
+                    for _ in 0..n_ops {
+                        let p = paths[(next_u64() as usize) % paths.len()].to_string();
+                        match next_u64() % 5 {
+                            0 if current.contains_key(&p) => {
+                                current.remove(&p);
+                                edits.push((p, None));
+                            }
+                            1 => {
+                                // Rename an existing non-env file to another slot.
+                                let dst = paths[(next_u64() as usize) % (paths.len() - 1)].to_string();
+                                if p != dst && p != "secrets.env" && let Some(val) = current.remove(&p) {
+                                    current.insert(dst.clone(), val.clone());
+                                    edits.push((p, None));
+                                    edits.push((dst, Some(val)));
+                                }
+                            }
+                            _ => {
+                                let kind = if p == "secrets.env" { ObjKind::Sealed } else { ObjKind::File };
+                                let s1 = syms[(next_u64() as usize) % syms.len()];
+                                let s2 = syms[(next_u64() as usize) % syms.len()];
+                                let content = if kind == ObjKind::Sealed {
+                                    format!("{s1}=1\nSECRET=sealed:00000000000000000000000000000000:00\n").into_bytes()
+                                } else {
+                                    format!("pub fn {s1}() {{}}\npub fn {s2}() {{}}\n").into_bytes()
+                                };
+                                current.insert(p.clone(), (kind, content.clone()));
+                                edits.push((p, Some((kind, content))));
+                            }
+                        }
+                    }
+                    if !edits.is_empty() {
+                        add_commit(tx, &edits, &format!("Step {step}"), base_time + step * 10);
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let who = Caller { name: "ann".into(), ..Caller::default() };
+        let withins = ["", "src", "src/a.rs", "src/b.rs", "src/sub", "src/sub/c.rs", "src/sub0", "secrets.env", "missing.rs"];
+        project
+            .read(|view| {
+                let head = view.head()?;
+                for upto_raw in [head.id.0, (head.id.0 / 2).max(1)] {
+                    let upto = ChangeId(upto_raw);
+                    let tree = view.get_change(upto)?.tree;
+                    for within in withins {
+                        let look = make_look(view, &who, tree, upto, within);
+                        for sym in syms.iter().chain(&["never_seen_sym"]) {
+                            let actual = gone(&look, sym)?;
+                            let expected = ref_gone(&look, sym)?;
+                            assert_eq!(actual, expected, "seed={seed:#x} upto={upto} within={within:?} sym={sym:?}");
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    // --- Differential tests for nothing() ---
+
+    #[test]
+    fn prefix_distance_identity_holds_for_ascii_and_unicode() {
+        let pairs = [
+            ("search", "search"),
+            ("search", "search_index"),
+            ("s", "schedule_worker_00001"),
+            ("café", "café_au_lait"),
+            ("über", "überraschung"),
+            ("αβ", "αβγδε"),
+            ("a", "a🦀🔥"),
+            ("", "anything_🦀"),
+        ];
+        for (prefix, full) in pairs {
+            assert!(full.starts_with(prefix));
+            let expected = distance(prefix, full);
+            let tail = &full[prefix.len()..];
+            let fast = if tail.is_ascii() { tail.len() } else { tail.chars().count() };
+            assert_eq!(fast, expected, "prefix={prefix:?} full={full:?}");
+        }
+    }
+
+    #[test]
+    fn nothing_matches_reference_for_ascii_unicode_prefixes_and_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("p", &dir.path().join("p.db")).unwrap();
+
+        let mut rust_code = String::new();
+        // Many symbols starting with 's' (to exercise `some(..., 5)` count parity with > 5 hits).
+        for i in 0..25 {
+            rust_code.push_str(&format!("pub fn search_{i:02}() {{}}\n"));
+        }
+        for name in [
+            "search",
+            "searchable",
+            "search_engine_very_long_prefix_match_name",
+            "schedule",
+            "scheduler",
+            "serch_helper",
+            "serial_port",
+            "server_socket",
+            "simple",
+            "sample",
+            "sample_extended_suffix",
+            "café_latte",
+            "café_mocha",
+            "café_espresso",
+            "über_fast",
+            "über_slow",
+            "über_extra_long_identifier_suffix",
+            "αβγδ_one",
+            "αβγδ_two",
+            "αβγ_short",
+            "zeta",
+        ] {
+            rust_code.push_str(&format!("pub fn {name}() {{}}\n"));
+        }
+
+        project
+            .write(|tx| {
+                add_commit(tx, &[("src/lib.rs".into(), Some((ObjKind::File, rust_code.into_bytes())))], "Seed symbols", now());
+                Ok(())
+            })
+            .unwrap();
+        project.index.catch_up(&project, Duration::from_secs(10)).unwrap();
+
+        let who = Caller { name: "ann".into(), ..Caller::default() };
+        let queries = [
+            "serch",
+            "search_",
+            "serch schedul smple",
+            "serch serch serch", // duplicate words
+            "serch schedul seril servr smple extra_sixth_word", // > 5 words, all starting with 's'
+            "café",
+            "cafe_latte",
+            "café_lat",
+            "über",
+            "über_fst",
+            "αβγδ",
+            "αβγ",
+            "totally_unknown_xyz",
+            "z",
+            "zeta_missing",
+        ];
+
+        project
+            .read(|view| {
+                let head = view.head()?;
+                let look = make_look(view, &who, head.tree, head.id, "");
+                for what in queries {
+                    let actual = nothing(&look, what)?;
+                    let expected = ref_nothing(&look, what)?;
+                    assert_err_eq(&actual, &expected, &format!("nothing({what:?})"));
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn nothing_matches_reference_on_random_ascii_and_unicode_symbols() {
+        let seed: u64 = 0xD157_A4CE_5EED_0007;
+        let mut state = seed;
+        let mut next_u64 = || -> u64 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("p", &dir.path().join("p.db")).unwrap();
+
+        let ascii_alpha = b"abcdefgh_";
+        let unicode_alpha = ['a', 'b', 'é', 'ü', 'α', 'β', '_'];
+
+        let mut code = String::new();
+        let mut symbols = Vec::new();
+        for i in 0..400 {
+            let mut s = String::new();
+            let unicode = i % 4 == 0;
+            s.push(if unicode { 'é' } else { 'a' });
+            let len = (next_u64() % 10) as usize + 2;
+            for _ in 0..len {
+                if unicode {
+                    s.push(unicode_alpha[(next_u64() as usize) % unicode_alpha.len()]);
+                } else {
+                    s.push(ascii_alpha[(next_u64() as usize) % ascii_alpha.len()] as char);
+                }
+            }
+            s.push('z');
+            code.push_str(&format!("pub fn {s}() {{}}\n"));
+            symbols.push(s);
+        }
+
+        project
+            .write(|tx| {
+                add_commit(tx, &[("src/rand.rs".into(), Some((ObjKind::File, code.into_bytes())))], "Seed rand", now());
+                Ok(())
+            })
+            .unwrap();
+        project.index.catch_up(&project, Duration::from_secs(10)).unwrap();
+
+        let who = Caller { name: "ann".into(), ..Caller::default() };
+        project
+            .read(|view| {
+                let head = view.head()?;
+                let look = make_look(view, &who, head.tree, head.id, "");
+                for step in 0..100 {
+                    let mut query_words = Vec::new();
+                    let nw = (next_u64() % 5) as usize + 1;
+                    for _ in 0..nw {
+                        let base = &symbols[(next_u64() as usize) % symbols.len()];
+                        let mut chars: Vec<char> = base.chars().collect();
+                        match next_u64() % 4 {
+                            0 if chars.len() > 2 => {
+                                // Mutate one char
+                                let idx = 1 + ((next_u64() as usize) % (chars.len() - 1));
+                                chars[idx] = if chars[0] == 'é' { 'ü' } else { 'q' };
+                            }
+                            1 if chars.len() > 3 => {
+                                // Truncate to prefix
+                                let new_len = 2 + ((next_u64() as usize) % (chars.len() - 2));
+                                chars.truncate(new_len);
+                            }
+                            2 => {
+                                // Insert one char
+                                let idx = 1 + ((next_u64() as usize) % chars.len());
+                                chars.insert(idx, 'x');
+                            }
+                            _ => {
+                                // Delete one char
+                                if chars.len() > 2 {
+                                    let idx = 1 + ((next_u64() as usize) % (chars.len() - 1));
+                                    chars.remove(idx);
+                                }
+                            }
+                        }
+                        query_words.push(chars.into_iter().collect::<String>());
+                    }
+                    let what = query_words.join(" ");
+                    let actual = nothing(&look, &what)?;
+                    let expected = ref_nothing(&look, &what)?;
+                    assert_err_eq(&actual, &expected, &format!("seed={seed:#x} step={step} what={what:?}"));
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn gone_query_plans_use_indexes_without_table_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("p", &dir.path().join("p.db")).unwrap();
+        project
+            .read(|view| {
+                // Verify baseline indexes exist for paths, change_paths PK, change_paths_moved, change_paths_change.
+                let p1 = explain(view, "SELECT 1 FROM paths WHERE path >= ?1 AND path < ?2 LIMIT 1", ("src/", "src0"));
+                assert!(p1.iter().any(|l| l.contains("SEARCH paths USING COVERING INDEX")), "paths range: {p1:?}");
+                let p2 = explain(view, "SELECT change FROM change_paths WHERE path = ?1 AND change < ?2 AND change >= ?3 ORDER BY change DESC", (1_i64, 1000_i64, 1_i64));
+                assert!(p2.iter().any(|l| l.contains("SEARCH change_paths USING PRIMARY KEY")), "change_paths PK: {p2:?}");
+                let p3 = explain(view, "SELECT change FROM change_paths WHERE moved_from = ?1 AND moved_from IS NOT NULL AND change < ?2 AND change >= ?3 ORDER BY change DESC", (1_i64, 1000_i64, 1_i64));
+                assert!(p3.iter().any(|l| l.contains("SEARCH change_paths USING COVERING INDEX change_paths_moved")), "change_paths_moved: {p3:?}");
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// Reproducible `--release` benchmark for `gone`, `nothing`, `in_file`, and `in_best`.
+    /// Run with: `cargo test -p knujia-hub --release --lib show::search::tests::bench_show_search -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_show_search() {
+        let median = |mut times: Vec<Duration>| -> Duration {
+            times.sort();
+            times[times.len() / 2]
+        };
+        let who = Caller { name: "ann".into(), ..Caller::default() };
+
+        // --- Benchmarks 1 & 2: 1,000 commits, 20 files/commit, exact-file & dir-within gone() ---
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let project = Project::open("b_gone_1000", &dir.path().join("p.db")).unwrap();
+            let base_time = now() - 100_000;
+            let body_other: Vec<u8> = (0..100).map(|i| format!("pub fn other_helper_{i}(x: usize) -> usize {{ x + {i} }}\n")).collect::<String>().into_bytes();
+            let body_target_with: Vec<u8> = format!("pub fn vanished_target_fn() {{}}\n{}", String::from_utf8_lossy(&body_other)).into_bytes();
+            let body_target_v2: Vec<u8> = format!("pub fn kept_target_fn_v2() {{}}\n{}", String::from_utf8_lossy(&body_other)).into_bytes();
+            let body_target_v3: Vec<u8> = format!("pub fn kept_target_fn_v3() {{}}\n{}", String::from_utf8_lossy(&body_other)).into_bytes();
+            let body_sub_with: Vec<u8> = format!("pub fn vanished_sub_fn() {{}}\n{}", String::from_utf8_lossy(&body_other)).into_bytes();
+
+            project
+                .write(|tx| {
+                    let mut draft = Draft::new(&**tx);
+                    let h_other = draft.put_blob(body_other.as_slice());
+                    let h_target_with = draft.put_blob(body_target_with.as_slice());
+                    let h_target_v2 = draft.put_blob(body_target_v2.as_slice());
+                    let h_target_v3 = draft.put_blob(body_target_v3.as_slice());
+                    let h_sub_with = draft.put_blob(body_sub_with.as_slice());
+
+                    let mut init_edits = Edits::new();
+                    init_edits.insert("src/target.rs".into(), Some(FileRef { kind: ObjKind::File, hash: h_target_with }));
+                    for i in 0..20 {
+                        init_edits.insert(format!("src/sub/s{i:02}.rs"), Some(FileRef { kind: ObjKind::File, hash: if i == 0 { h_sub_with } else { h_other } }));
+                    }
+                    for i in 0..200 {
+                        init_edits.insert(format!("src/other/f{i:03}.rs"), Some(FileRef { kind: ObjKind::File, hash: h_other }));
+                    }
+                    let tree_with = draft.apply(*EMPTY_TREE, &init_edits)?.tree;
+
+                    let mut edits_removed = Edits::new();
+                    edits_removed.insert("src/target.rs".into(), Some(FileRef { kind: ObjKind::File, hash: h_target_v2 }));
+                    edits_removed.insert("src/sub/s00.rs".into(), Some(FileRef { kind: ObjKind::File, hash: h_other }));
+                    let tree_removed = draft.apply(tree_with, &edits_removed)?.tree;
+
+                    let mut edits_recent = Edits::new();
+                    edits_recent.insert("src/target.rs".into(), Some(FileRef { kind: ObjKind::File, hash: h_target_v3 }));
+                    let tree_recent = draft.apply(tree_removed, &edits_recent)?.tree;
+
+                    tx.put(&tx.pack(draft.new)?)?;
+
+                    let target_pid = tx.path_id("src/target.rs")?;
+                    let sub_pids: Vec<i64> = (0..20).map(|i| tx.path_id(&format!("src/sub/s{i:02}.rs")).unwrap()).collect();
+                    let other_pids: Vec<i64> = (0..200).map(|i| tx.path_id(&format!("src/other/f{i:03}.rs")).unwrap()).collect();
+
+                    // C2: initial tree with both symbols.
+                    fast_insert_change(tx, 2, tree_with, "Initial", base_time + 2, &[(target_pid, None), (sub_pids[0], None)]);
+                    // C3..=C49: noise commits before removal.
+                    for id in 3..=49i64 {
+                        let touched: Vec<(i64, Option<i64>)> = (0..20).map(|k| (other_pids[(id as usize * 7 + k * 13) % other_pids.len()], None)).collect();
+                        fast_insert_change(tx, id, tree_with, &format!("Change {id}"), base_time + id, &touched);
+                    }
+                    // C50: removes vanished_target_fn from src/target.rs and vanished_sub_fn from src/sub/s00.rs.
+                    let mut c50_touched: Vec<(i64, Option<i64>)> = (0..18).map(|k| (other_pids[k], None)).collect();
+                    c50_touched.push((target_pid, None));
+                    c50_touched.push((sub_pids[0], None));
+                    fast_insert_change(tx, 50, tree_removed, "Remove vanished symbols", base_time + 50, &c50_touched);
+
+                    // C51..=C1001: 20 files/commit; src/target.rs modified 2 commits back (C999) without target symbol;
+                    // src/sub gets occasional touches (~1 every 50 commits).
+                    for id in 51..=1001i64 {
+                        let mut touched: Vec<(i64, Option<i64>)> = (0..20).map(|k| (other_pids[(id as usize * 11 + k * 17) % other_pids.len()], None)).collect();
+                        if id == 999 {
+                            touched[0] = (target_pid, None);
+                        } else if id % 50 == 0 {
+                            touched[0] = (sub_pids[(id as usize / 50) % sub_pids.len()], None);
+                        }
+                        let tree = if id >= 999 { tree_recent } else { tree_removed };
+                        fast_insert_change(tx, id, tree, &format!("Change {id}"), base_time + id, &touched);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+
+            project
+                .read(|view| {
+                    let head = view.head()?;
+
+                    // 1. gone_exact_file_1000_commits
+                    let look_exact = make_look(view, &who, head.tree, head.id, "src/target.rs");
+                    let _ = gone(&look_exact, "vanished_target_fn")?;
+                    let mut times = Vec::with_capacity(5);
+                    for _ in 0..5 {
+                        let t0 = Instant::now();
+                        let res = gone(&look_exact, "vanished_target_fn")?;
+                        times.push(t0.elapsed());
+                        assert!(res.is_some());
+                    }
+                    eprintln!("BENCH_MEDIAN {:<42} {:>10?} (runs: {:?})", "gone_exact_file_1000_commits", median(times.clone()), times);
+
+                    // 2. gone_dir_within_1000_commits
+                    let look_dir = make_look(view, &who, head.tree, head.id, "src/sub");
+                    let _ = gone(&look_dir, "vanished_sub_fn")?;
+                    let mut times = Vec::with_capacity(5);
+                    for _ in 0..5 {
+                        let t0 = Instant::now();
+                        let res = gone(&look_dir, "vanished_sub_fn")?;
+                        times.push(t0.elapsed());
+                        assert!(res.is_some());
+                    }
+                    eprintln!("BENCH_MEDIAN {:<42} {:>10?} (runs: {:?})", "gone_dir_within_1000_commits", median(times.clone()), times);
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        // --- Benchmark 3: gone_unfiltered_500_commits_duplicate_blobs ---
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let project = Project::open("b_gone_dup", &dir.path().join("p.db")).unwrap();
+            let base_time = now() - 100_000;
+
+            project
+                .write(|tx| {
+                    let mut draft = Draft::new(&**tx);
+                    // 10 distinct ~8 KiB blobs reused across 500 commits * 4 files = 2,000 touches (~16 MiB < 32 MiB budget).
+                    let blobs: Vec<Hash> = (0..10)
+                        .map(|b| {
+                            let text: String = (0..160).map(|l| format!("pub fn pool_{b}_line_{l}(v: i64) -> i64 {{ v * 3 + {l} }}\n")).collect();
+                            draft.put_blob(text.as_bytes())
+                        })
+                        .collect();
+
+                    let mut trees = Vec::with_capacity(10);
+                    for t in 0..10 {
+                        let mut edits = Edits::new();
+                        for f in 0..12 {
+                            edits.insert(format!("src/mod_{f:02}.rs"), Some(FileRef { kind: ObjKind::File, hash: blobs[(t + f) % blobs.len()] }));
+                        }
+                        trees.push(draft.apply(*EMPTY_TREE, &edits)?.tree);
+                    }
+                    tx.put(&tx.pack(draft.new)?)?;
+
+                    let pids: Vec<i64> = (0..12).map(|f| tx.path_id(&format!("src/mod_{f:02}.rs")).unwrap()).collect();
+                    for id in 2..=501i64 {
+                        let tree = trees[(id as usize) % trees.len()];
+                        let touched: Vec<(i64, Option<i64>)> = (0..4).map(|k| (pids[(id as usize * 3 + k) % pids.len()], None)).collect();
+                        fast_insert_change(tx, id, tree, &format!("Dup {id}"), base_time + id, &touched);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+
+            project
+                .read(|view| {
+                    let head = view.head()?;
+                    let look = make_look(view, &who, head.tree, head.id, "");
+                    let _ = gone(&look, "never_existed_symbol")?;
+                    let mut times = Vec::with_capacity(5);
+                    for _ in 0..5 {
+                        let t0 = Instant::now();
+                        let res = gone(&look, "never_existed_symbol")?;
+                        times.push(t0.elapsed());
+                        assert!(res.is_none());
+                    }
+                    eprintln!("BENCH_MEDIAN {:<42} {:>10?} (runs: {:?})", "gone_unfiltered_500_commits_duplicate_blobs", median(times.clone()), times);
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        // --- Benchmark 4: nothing_50k_symbols_5_words ---
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let project = Project::open("b_nothing_50k", &dir.path().join("p.db")).unwrap();
+
+            // 50,000 defined symbols starting with 's' across 25 files (2,000 symbols/file < MOST_WORDS).
+            let prefixes = ["schedule", "serialize", "search", "storage", "socket", "stream", "state", "snapshot", "service", "session"];
+            project
+                .write(|tx| {
+                    let mut draft = Draft::new(&**tx);
+                    let mut edits = Edits::new();
+                    for file_idx in 0..25 {
+                        let mut src = String::with_capacity(80 * 1024);
+                        for j in 0..2000 {
+                            let id = file_idx * 2000 + j;
+                            let p = prefixes[id % prefixes.len()];
+                            src.push_str(&format!("pub fn {p}_item_{id:05}() {{}}\n"));
+                        }
+                        if file_idx == 0 {
+                            src.push_str("pub fn search_index() {}\npub fn schedule_worker() {}\npub fn serialize_packet() {}\npub fn storage_engine() {}\npub fn snap_prefix_long_name() {}\n");
+                        }
+                        let hash = draft.put_blob(src.as_bytes());
+                        edits.insert(format!("src/s_{file_idx:02}.rs"), Some(FileRef { kind: ObjKind::File, hash }));
+                    }
+                    let tree = draft.apply(*EMPTY_TREE, &edits)?.tree;
+                    tx.put(&tx.pack(draft.new)?)?;
+                    tx.add_change(Change { agent: "ann".into(), model: "m".into(), summary: "50k symbols".into(), at: now(), ..Change::new(ChangeKind::Land, tree) })?;
+                    Ok(())
+                })
+                .unwrap();
+            project.index.catch_up(&project, Duration::from_secs(60)).unwrap();
+
+            project
+                .read(|view| {
+                    let head = view.head()?;
+                    let look = make_look(view, &who, head.tree, head.id, "");
+                    let query = "serch_indxe schedul_workr serializ_pack storage_engi snap_prefix";
+                    let _ = nothing(&look, query)?;
+                    let mut times = Vec::with_capacity(5);
+                    for _ in 0..5 {
+                        let t0 = Instant::now();
+                        let err = nothing(&look, query)?;
+                        times.push(t0.elapsed());
+                        assert!(err.is("not_found"));
+                    }
+                    eprintln!("BENCH_MEDIAN {:<42} {:>10?} (runs: {:?})", "nothing_50k_symbols_5_words", median(times.clone()), times);
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        // --- Benchmark 5: in_file_and_in_best_60_files_100kb ---
+        {
+            let versions = Versions::default();
+            let mut files = Vec::with_capacity(60);
+            for f in 0..60 {
+                let mut src = String::with_capacity(105 * 1024);
+                src.push_str("use std::collections::{BTreeMap, HashMap};\n\n");
+                for sym in 0..420 {
+                    let extra = if sym == (f * 7) % 420 {
+                        "    let result = search_index_query(cache_handle, token_stream);\n    pub fn handle_request_exact_marker(req: &str) -> usize { req.len() }\n"
+                    } else if sym % 11 == 0 {
+                        "    let cache_handle = build_cache_state(input);\n"
+                    } else if sym % 17 == 0 {
+                        "    let token_stream = parse_token_stream(input);\n"
+                    } else {
+                        "    let value = compute_step(input, 42);\n"
+                    };
+                    src.push_str(&format!(
+                        "/// Processes pipeline stage {sym} for worker module {f} with cached state and metadata.\n\
+                         pub fn process_stage_{f}_{sym}(input: &str) -> usize {{\n\
+                         {extra}\
+                             input.len() + {sym}\n\
+                         }}\n\n"
+                    ));
+                }
+                files.push(make_file(&format!("src/module_{f:02}.rs"), &src));
+            }
+            // Warm Versions outline cache (mirrors normal warm-hub search).
+            for f in &files {
+                let _ = f.read(&versions);
+            }
+
+            let (multi_w, _) = make_wanted(&[("search", 5.2), ("cache", 3.8), ("token", 4.1), ("stream", 3.4)], None);
+            let (exact_w, _) = make_wanted(&[("handle_request_exact_marker", 6.0)], Some("handle_request_exact_marker(req: &str)"));
+
+            let run_once = || {
+                let mut multi_found: Vec<(f64, usize, Vec<usize>)> = files
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, f)| in_file(f, &multi_w).map(|(s, l)| (s, i, l)))
+                    .collect();
+                multi_found.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| files[a.1].path.cmp(&files[b.1].path)));
+                multi_found.truncate(SHOWN * 2);
+                let mut hits = 0usize;
+                for (score, idx, lines) in &multi_found {
+                    hits += in_best(&versions, &files[*idx], &multi_w, *score, lines).len();
+                }
+
+                let mut exact_found: Vec<(f64, usize, Vec<usize>)> = files
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, f)| in_file(f, &exact_w).map(|(s, l)| (s, i, l)))
+                    .collect();
+                exact_found.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| files[a.1].path.cmp(&files[b.1].path)));
+                exact_found.truncate(SHOWN * 2);
+                for (score, idx, lines) in &exact_found {
+                    hits += in_best(&versions, &files[*idx], &exact_w, *score, lines).len();
+                }
+                hits
+            };
+
+            let warmup = run_once();
+            assert!(warmup > 0);
+            let mut times = Vec::with_capacity(5);
+            for _ in 0..5 {
+                let t0 = Instant::now();
+                let count = run_once();
+                times.push(t0.elapsed());
+                assert_eq!(count, warmup);
+            }
+            eprintln!("BENCH_MEDIAN {:<42} {:>10?} (runs: {:?})", "in_file_and_in_best_60_files_100kb", median(times.clone()), times);
+        }
+    }
+}
