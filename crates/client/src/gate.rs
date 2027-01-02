@@ -22,9 +22,9 @@ use knujia_core::wire::{Move, Version};
 use knujia_core::{Hash, Result};
 use knujia_folder::{Link, Locked, Reach, Wait, Waits, in_the_way};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -32,7 +32,100 @@ pub struct Gate {
     /// One line for each file with one content that may be on this computer.
     list: PathBuf,
     hub: String,
-    hooks: Mutex<Option<(Instant, Vec<PathBuf>)>>,
+    hooks: Mutex<HashMap<PathBuf, CachedHooks>>,
+}
+
+/// How long cached Git hook paths are reused without re-running `git` while the repository's config hasn't changed.
+const HOOKS_TTL: Duration = Duration::from_secs(60);
+
+/// Metadata fingerprint of a file on disk, so any write, append, or replacement invalidates a cache entry at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+    len: u64,
+}
+
+impl FileStamp {
+    fn of(meta: &std::fs::Metadata) -> FileStamp {
+        FileStamp {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+            len: meta.len(),
+        }
+    }
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    std::fs::metadata(path).ok().map(|meta| FileStamp::of(&meta))
+}
+
+/// How `.git` is validated: a directory only by identity (unrelated writes like `index.lock` don't change hooks),
+/// a worktree or submodule pointer file by its full stamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GitIdentity {
+    Dir(u64, u64),
+    File(FileStamp),
+}
+
+struct CachedHooks {
+    since: Instant,
+    dot_git: PathBuf,
+    identity: GitIdentity,
+    /// Config files whose change immediately invalidates this entry.
+    watched: Vec<(PathBuf, Option<FileStamp>)>,
+    hooks: Vec<PathBuf>,
+}
+
+fn read_small_line(path: &Path) -> Option<String> {
+    let mut buf = Vec::new();
+    std::fs::File::open(path).ok()?.take(4096).read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8(buf).ok()?;
+    Some(text.lines().next()?.trim().to_string())
+}
+
+fn find_dot_git(dir: &Path) -> Option<(PathBuf, GitIdentity)> {
+    dir.ancestors().find_map(|above| {
+        let path = above.join(".git");
+        let meta = std::fs::metadata(&path).ok()?;
+        let identity = if meta.is_dir() { GitIdentity::Dir(meta.dev(), meta.ino()) } else { GitIdentity::File(FileStamp::of(&meta)) };
+        Some((path, identity))
+    })
+}
+
+/// The repository config files that can change `core.hooksPath` for `dot_git`.
+fn watched_git_configs(dot_git: &Path, identity: &GitIdentity) -> Vec<(PathBuf, Option<FileStamp>)> {
+    let mut paths = Vec::with_capacity(4);
+    match identity {
+        GitIdentity::Dir(..) => {
+            paths.push(dot_git.join("config"));
+            paths.push(dot_git.join("config.worktree"));
+        }
+        GitIdentity::File(_) => {
+            if let Some(raw) = read_small_line(dot_git).and_then(|line| line.strip_prefix("gitdir:").map(|s| s.trim().to_string())).filter(|s| !s.is_empty()) {
+                let gitdir = dot_git.parent().unwrap_or(Path::new(".")).join(raw);
+                paths.push(gitdir.join("config"));
+                paths.push(gitdir.join("config.worktree"));
+                let commondir = gitdir.join("commondir");
+                if let Some(common) = read_small_line(&commondir).filter(|s| !s.is_empty()) {
+                    paths.push(gitdir.join(common).join("config"));
+                }
+                paths.push(commondir);
+            }
+        }
+    }
+    paths.into_iter().map(|path| {
+        let stamp = file_stamp(&path);
+        (path, stamp)
+    }).collect()
 }
 
 /// How the gate asks the hub.
@@ -197,7 +290,7 @@ impl Gate {
             return;
         }
         let known = self.known();
-        let found = folder.reach(&waiting(folder, &known, hub).unwrap_or_default(), &hooks(folder), &Edits::new());
+        let found = folder.reach(&waiting(folder, &known, hub).unwrap_or_default(), &self.folder_hooks(folder), &Edits::new());
         // Whoever makes a link means what it leads to.
         let links: Edits = edits.iter().filter(|(_, file)| file.is_some_and(|file| file.kind == Kind::Link)).map(|(path, file)| (path.clone(), *file)).collect();
         let opened = if links.is_empty() { BTreeMap::new() } else { opened(folder, &Edits::new(), &folder.reach(&[], &[], &links), &folder.reach(&[], &[], &Edits::new())).unwrap_or_default() };
@@ -208,14 +301,50 @@ impl Gate {
         _ = self.add(made.map(|(path, file)| (path.as_str(), *file, folder.base(path))).chain(opened.iter().map(|(path, file)| (path.as_str(), Some(*file), None))));
     }
 
+    /// Where Git has its hooks. It looks there only in the person's folder.
+    fn folder_hooks(&self, folder: &Locked) -> Vec<PathBuf> {
+        if folder.is_persons() { self.hooks_at(folder.root()) } else { vec![] }
+    }
+
     /// Where the hooks of the person's folder are. Nobody loses anything if this is a minute old.
     fn persons_hooks(&self, folder: &Locked) -> Vec<PathBuf> {
-        let Some(other) = folder.other() else { return vec![] };
-        let mut hooks = self.hooks.lock().unwrap_or_else(PoisonError::into_inner);
-        match &*hooks {
-            Some((since, hooks)) if since.elapsed() < Duration::from_secs(60) => hooks.clone(),
-            _ => hooks.insert((Instant::now(), knujia_git::hooks(other).into_iter().collect())).1.clone(),
+        folder.other().map_or_else(Vec::new, |other| self.hooks_at(other))
+    }
+
+    /// Where Git has its hooks for `dir`. Cached for 60s and invalidated immediately if `.git` or its config changes.
+    fn hooks_at(&self, dir: &Path) -> Vec<PathBuf> {
+        let Some((dot_git, identity)) = find_dot_git(dir) else {
+            self.hooks.lock().unwrap_or_else(PoisonError::into_inner).remove(dir);
+            return vec![];
+        };
+        {
+            let hooks = self.hooks.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(cached) = hooks.get(dir)
+                && cached.since.elapsed() < HOOKS_TTL
+                && cached.dot_git == dot_git
+                && cached.identity == identity
+                && cached.watched.iter().all(|(path, stamp)| file_stamp(path) == *stamp)
+            {
+                return cached.hooks.clone();
+            }
         }
+        let mut watched = watched_git_configs(&dot_git, &identity);
+        let head = matches!(identity, GitIdentity::Dir(..)).then(|| {
+            let path = dot_git.join("HEAD");
+            let stamp = file_stamp(&path);
+            (path, stamp)
+        });
+        let found: Vec<PathBuf> = knujia_git::hooks(dir).into_iter().collect();
+        if found.is_empty() && let Some(head) = head {
+            watched.push(head);
+        }
+        let still_same = find_dot_git(dir).is_some_and(|(path, id)| path == dot_git && id == identity)
+            && watched.iter().all(|(path, stamp)| file_stamp(path) == *stamp);
+        if still_same {
+            let entry = CachedHooks { since: Instant::now(), dot_git, identity, watched, hooks: found.clone() };
+            self.hooks.lock().unwrap_or_else(PoisonError::into_inner).insert(dir.to_path_buf(), entry);
+        }
+        found
     }
 
     /// What the person's folder still has and trunk doesn't, for a directory that is new. It waits there, so it waits here
@@ -248,7 +377,7 @@ impl Gate {
         if to.files.is_empty() {
             return Ok(Waits::new());
         }
-        let (known, hooks) = (self.known(), hooks(folder));
+        let (known, hooks) = (self.known(), self.folder_hooks(folder));
         let mut links = waiting(folder, &known, hub)?;
         links.retain(|link| !to.files.contains_key(&link.path));
         let (coming, to_where) = self.coming(folder, to, &known, &links, &hooks, hub)?;
@@ -316,7 +445,7 @@ impl Gate {
     /// Which of the files that wait in this directory may come now: what has a yes, and what nothing runs any more.
     pub fn may_come(&self, folder: &Locked, hub: &dyn Asks) -> Result<HashSet<String>> {
         let known = self.known();
-        let (mut links, hooks) = (waiting(folder, &known, hub)?, hooks(folder));
+        let (mut links, hooks) = (waiting(folder, &known, hub)?, self.folder_hooks(folder));
         let found = folder.reach(&links, &hooks, &Edits::new());
         let is_harmless = |wait: &Wait| !wait.file.or(wait.had).is_some_and(|is| runs(&wait.path, is.kind, &found)) && folder.pushes_away(&wait.path).is_none();
         let is_free = |wait: &&Wait| may(folder, &known, wait) || is_harmless(wait);
@@ -352,7 +481,7 @@ impl Gate {
         if links.iter().all(|link| link.to.is_some()) {
             return Ok(HashSet::new());
         }
-        let found = folder.reach(&links, &hooks(folder), &Edits::new());
+        let found = folder.reach(&links, &self.folder_hooks(folder), &Edits::new());
         Ok(links.into_iter().filter(|link| link.to.is_none() && runs(&link.path, Kind::Link, &found)).map(|link| link.path).collect())
     }
 
@@ -361,7 +490,7 @@ impl Gate {
         if links.is_empty() {
             return Ok(vec![]);
         }
-        let hooks = hooks(folder);
+        let hooks = self.folder_hooks(folder);
         let after = folder.reach(links, &hooks, &Edits::new());
         let opened = opened(folder, &Edits::new(), &folder.reach(&[], &hooks, &Edits::new()), &after)?;
         let files = opened.clone();
@@ -500,11 +629,6 @@ fn waiting(folder: &Locked, known: &Known, hub: &dyn Asks) -> Result<Vec<Link>> 
         let can_come = folder.leads_plainly(&wait.path, &to) || known.has(&wait.path, wait.file);
         Ok(Link { path: wait.path.clone(), to: can_come.then_some(to) })
     }).collect()
-}
-
-/// Where Git has its hooks. It looks there only in the person's folder.
-fn hooks(folder: &Locked) -> Vec<PathBuf> {
-    folder.is_persons().then(|| knujia_git::hooks(folder.root())).flatten().into_iter().collect()
 }
 
 /// What may run only now.
@@ -711,6 +835,33 @@ mod tests {
         fs::remove_dir_all(person_dir.join(".git")).unwrap();
         let held = gate.holds(&locked, &move_with([(hook_a.into(), Some(f_a)), (hook_b.into(), Some(f_b))]), &hub).unwrap();
         assert!(held.is_empty(), "{held:?}");
+        assert!(!gate.hooks.lock().unwrap().contains_key(locked.root()));
+    }
+
+    #[test]
+    fn hooks_cache_hits_across_unrelated_git_writes_and_refreshes_on_ttl() {
+        let tmp = tempfile::tempdir().unwrap();
+        let person_dir = tmp.path().join("person");
+        init_git_repo(&person_dir, Some("hooks_a"));
+        let gate = test_gate(tmp.path().join("yes/project"));
+        let folder = Folder::open(&person_dir, person_dir.join(".knujia/desk")).unwrap().of_a_person();
+        let locked = folder.lock(Duration::from_secs(5)).unwrap();
+
+        let first = gate.folder_hooks(&locked);
+        assert_eq!(first, vec![person_dir.join("hooks_a")]);
+        let since_first = gate.hooks.lock().unwrap()[locked.root()].since;
+
+        // Second lookup and unrelated `.git/index.lock` write must hit the cache without re-running git.
+        assert_eq!(gate.folder_hooks(&locked), first);
+        fs::write(person_dir.join(".git/index.lock"), b"lock").unwrap();
+        assert_eq!(gate.folder_hooks(&locked), first);
+        assert_eq!(gate.hooks.lock().unwrap()[locked.root()].since, since_first);
+
+        // Expiring the 60s TTL forces a refresh even when `.git/config` did not change.
+        gate.hooks.lock().unwrap().get_mut(locked.root()).unwrap().since = Instant::now() - HOOKS_TTL - Duration::from_secs(1);
+        let expired = gate.hooks.lock().unwrap()[locked.root()].since;
+        assert_eq!(gate.folder_hooks(&locked), first);
+        assert!(gate.hooks.lock().unwrap()[locked.root()].since > expired);
     }
 
     #[test]
