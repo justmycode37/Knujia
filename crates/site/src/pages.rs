@@ -56,8 +56,8 @@ pub(crate) struct RecentSnap {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RecentDetail {
     Plain,
-    Today { done_empty: bool, waiting_empty: bool, team_sig: Hash },
-    Change { id: ChangeId },
+    Today { done_empty: bool, waiting_empty: bool, has_agents: bool, team_sig: Hash },
+    Change { id: ChangeId, lines_counted: bool },
 }
 
 static RECENT: LazyLock<Mutex<VecDeque<(Weak<Memory>, RenderKey, RecentSnap)>>> = LazyLock::new(Mutex::default);
@@ -240,8 +240,8 @@ fn render_page(project: &Project, found: &Found, who: &Caller, place: &Place, si
     let visit = Visit { who, base: &base, since: found.begins() };
     match place {
         Place::Today => {
-            let (page, done_empty, waiting_empty, team_sig) = today_with_meta(project, found, &base, since, for_others)?;
-            Ok((page, Some(RecentDetail::Today { done_empty, waiting_empty, team_sig })))
+            let (page, done_empty, waiting_empty, has_agents, team_sig) = today_with_meta(project, found, &base, since, for_others)?;
+            Ok((page, Some(RecentDetail::Today { done_empty, waiting_empty, has_agents, team_sig })))
         }
         Place::Chat(at) => Ok((chat::page(project, &base, &who.name, *at)?, None)),
         Place::Pointed(id, n) => Ok((chat::pointed(project, &base, *id, *n)?, Some(RecentDetail::Plain))),
@@ -264,7 +264,11 @@ fn render_page(project: &Project, found: &Found, who: &Caller, place: &Place, si
 
 fn thing_with_meta(project: &Project, base: &str, who: &str, id: &Ref) -> Result<(Page, Option<RecentDetail>)> {
     match project.is_for(id)? {
-        Purpose::Change(id) => Ok((change(project, base, who, id)?, Some(RecentDetail::Change { id }))),
+        Purpose::Change(id) => {
+            let page = change(project, base, who, id)?;
+            let lines_counted = project.read(|view| view.value::<Option<i64>>("SELECT added FROM changes WHERE id = ?1", (id,)))?.flatten().is_some();
+            Ok((page, Some(RecentDetail::Change { id, lines_counted })))
+        }
         Purpose::Handed(id) => Ok((handed(project, base, who, id)?, None)),
         Purpose::Task(id) => Ok((task(project, base, who, id)?, None)),
     }
@@ -302,12 +306,13 @@ pub(crate) fn today_empty_news(found: &Found, for_others: bool, team: &Team) -> 
     if team.at_work.is_empty() && team.free.is_empty() { coming::agents(found, for_others) } else { quiet(team) }
 }
 
-fn today_with_meta(project: &Project, found: &Found, base: &str, since: Millis, for_others: bool) -> Result<(Page, bool, bool, Hash)> {
+fn today_with_meta(project: &Project, found: &Found, base: &str, since: Millis, for_others: bool) -> Result<(Page, bool, bool, bool, Hash)> {
     let (t, team) = (project.today(since)?, project.team()?);
     let done_empty = t.done.is_empty();
     let waiting_empty = t.waiting.is_empty();
+    let has_agents = !team.at_work.is_empty() || !team.free.is_empty();
     let team_sig = team_signature(&team);
-    let is_empty = done_empty && team.at_work.is_empty() && team.free.is_empty();
+    let is_empty = done_empty && !has_agents;
     let page = Page {
         title: format!("Today · {}", project.name),
         class: "wide",
@@ -320,7 +325,7 @@ fn today_with_meta(project: &Project, found: &Found, base: &str, since: Millis, 
         ],
         foot: None,
     };
-    Ok((page, done_empty, waiting_empty, team_sig))
+    Ok((page, done_empty, waiting_empty, has_agents, team_sig))
 }
 
 /// However many there are, what has landed stays on the first screen.

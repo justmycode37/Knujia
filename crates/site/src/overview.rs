@@ -32,9 +32,17 @@ type Mines = [(Option<Mine>, Found)];
 
 /// `shown` is how many of the changes. The greeting is no part that the hub sends again, because Kiwi talks there.
 pub fn overview(all: &Mines, who: &str, kiwi: Option<Html>, is_asked: bool, shown: usize) -> Page {
-    let needs = needs(all, who, is_asked);
-    let parts = vec![("hello", hello(who, kiwi)), ("needs", needs.clone().unwrap_or_default()), ("since", since(all)), ("lively", projects(all, who)), ("activity", landed(all, who, needs.is_none(), shown))];
+    let mut parts = Vec::with_capacity(5);
+    parts.push(("hello", hello(who, kiwi)));
+    parts.extend(live_parts(all, who, is_asked, shown));
     Page { title: "Home · Knujia".into(), class: "wide", own: &["today", "numbers", "document", "kiwi", "overview"], parts, foot: None }
+}
+
+/// The live parts of Home (excluding the Kiwi greeting, which only renders on page load).
+pub(crate) fn live_parts(all: &Mines, who: &str, is_asked: bool, shown: usize) -> Vec<(&'static str, Html)> {
+    let needs = needs(all, who, is_asked);
+    let is_calm = needs.is_none();
+    vec![("needs", needs.unwrap_or_default()), ("since", since(all)), ("lively", projects(all, who)), ("activity", landed(all, who, is_calm, shown))]
 }
 
 /// The script says it by the clock of whoever looks.
@@ -121,18 +129,26 @@ fn need(wanted: &Wanted, found: &Found, who: &str) -> Html {
 fn since(all: &Mines) -> Html {
     let begins = a_day_ago();
     let mut hours = [0_usize; 24];
-    let (mut people, mut agents) = (HashMap::new(), HashMap::new());
+    let (mut people, mut agents): (HashMap<&str, (Face, i64)>, HashMap<(i64, &str), (Face, i64)>) = (HashMap::new(), HashMap::new());
     let (mut added, mut removed) = (0, 0);
     for (c, found) in open(all).flat_map(|(mine, found)| mine.lately.iter().map(move |c| (c, found))) {
         // One that is ahead of our clock belongs to this hour.
         hours[((c.at - begins) / HOUR).clamp(0, 23) as usize] += 1;
         (added, removed) = (added + c.lines.0, removed + c.lines.1);
         if let Some(person) = &c.person {
-            people.entry(person.clone()).or_insert_with(|| (Face { name: person.clone(), n: None, mood: c.who.mood }, 0)).1 += 1;
+            if let Some(entry) = people.get_mut(person.as_str()) {
+                entry.1 += 1;
+            } else {
+                people.insert(person.as_str(), (Face { name: person.clone(), n: None, mood: c.who.mood }, 1));
+            }
         }
         // In another project somebody else has the same name.
         if c.who.n.is_some() {
-            agents.entry((found.id, c.who.name.clone())).or_insert_with(|| (c.who.clone(), 0)).1 += 1;
+            if let Some(entry) = agents.get_mut(&(found.id, c.who.name.as_str())) {
+                entry.1 += 1;
+            } else {
+                agents.insert((found.id, c.who.name.as_str()), (c.who.clone(), 1));
+            }
         }
     }
     let changes = hours.iter().sum();

@@ -13,7 +13,7 @@ use knujia_hub::Project;
 use knujia_hub::rows::Landing;
 use knujia_hub::show::Visit;
 use knujia_hub::view::change::{How, Size, Touched};
-use knujia_hub::view::{Face, Proof, Still};
+use knujia_hub::view::{Face, Proof, Still, Whole};
 use maud::{Html, html};
 
 /// So many files stand there by themselves.
@@ -21,10 +21,21 @@ const FEW: usize = 8;
 
 pub fn change(project: &Project, base: &str, who: &str, id: ChangeId) -> Result<Page> {
     let whole = project.whole(id)?;
+    let size = project.size(id)?;
+    page(project, base, who, &Ref::Change(id), &whole.change.title, &body(base, &whole, &size))
+}
+
+/// The `"change"` part HTML for a landed change, separated so `/live` can reuse the immutable `Size`.
+pub(crate) fn article(base: &str, whole: &Whole, size: &Size) -> Html {
+    html! { article class="proof" { (body(base, whole, size)) } }
+}
+
+fn body(base: &str, whole: &Whole, size: &Size) -> Html {
     let c = &whole.change;
+    let id = c.id;
     // If a scene breaks, whoever made it stands here instead.
     let is_alone = matches!(c.proof, None | Some(Proof::Scene(_)));
-    page(project, base, who, &Ref::Change(id), &c.title, &html! {
+    html! {
         (head(&c.title, match &whole.still {
             Still::Here => &c.say,
             Still::Going => "Somebody is taking it back. It goes as soon as everything is checked.",
@@ -39,10 +50,10 @@ pub fn change(project: &Project, base: &str, who: &str, id: ChangeId) -> Result<
                 label { input type="radio" name="which" value="now" checked; "Now" }
             }
         }
-        (rest(base, &project.size(id)?, &whole.why, &whole.ruled_out, &whole.checked_on))
+        (rest(base, size, &whole.why, &whole.ruled_out, &whole.checked_on))
         // The first one is the project itself.
         @if id.0 > 1 && matches!(whole.still, Still::Here | Still::Stuck(_)) { (take_back(base, id)) }
-    })
+    }
 }
 
 /// It opens first, so that nobody does it by touching a word.

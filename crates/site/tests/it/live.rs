@@ -362,6 +362,65 @@ async fn team_live_updates_at_work_on_events_and_contributions_on_landing() {
     assert!(ev["team"].as_str().unwrap().contains("2 changes"), "{ev}");
 }
 
+#[tokio::test]
+async fn home_live_updates_lost_work_on_task_cancel_and_tracks_new_projects() {
+    let site = Site::new();
+    let p = Story::new(&site.hub, "p", &["opus-1"]);
+    let task = p.task("Flaky build");
+    let w = p.work("opus-1", Some(task), None);
+    p.handed_in("opus-1", w, task, "failed");
+    // Worker leaves workspace so the failed submission is lost and needs ben.
+    p.sql("UPDATE workspaces SET state = 'closed' WHERE id = ?1", &[&w]);
+    p.sql("UPDATE agents SET workspace = NULL WHERE name = 'opus-1'", &[]);
+
+    let page = site.get("/").await.text;
+    assert!(page.contains("didn’t get it onto trunk"), "{page}");
+    let url = format!("/live?v={}", all_versions(&page));
+    let mut stream = site.send(Request::get(&url).body(Body::empty()).unwrap()).await.into_body().into_data_stream();
+    assert_eq!(next_frame(&mut stream).await, Bytes::from_static(b":\n\n"));
+
+    // Cancelling the task clears the lost submission from `needs` on Topic::Tasks.
+    p.sql("UPDATE tasks SET state = 'cancelled' WHERE id = ?1", &[&task]);
+    p.project.memory.bell.ring([Topic::Tasks]);
+    let ev = next_event(&mut stream).await;
+    let obj = ev.as_object().unwrap();
+    assert!(!obj["needs"].as_str().unwrap().contains("didn’t get it onto trunk"), "{ev}");
+    assert!(obj["activity"].as_str().unwrap().contains("Nothing needs you"), "{ev}");
+}
+
+#[tokio::test]
+async fn change_live_updates_counted_lines_and_about_updates_on_landing() {
+    let site = Site::new();
+    let s = Story::new(&site.hub, "p", &["opus-1"]);
+    // Create a change whose lines are uncounted (added/removed NULL) so count() populates them later.
+    let made = s.holds(&[("src/main.rs", b"fn main() {\n    println!(\"hi\");\n}\n")]);
+    s.sql("UPDATE changes SET files = NULL, added = NULL, removed = NULL WHERE id = ?1", &[&made]);
+
+    let page = site.get(&format!("/ben/p/{made}")).await.text;
+    assert!(!page.contains("<dt>Lines</dt>"), "{page}");
+    let url = format!("{}&v={}", live_url(&page), all_versions(&page));
+    let mut stream = site.send(Request::get(&url).body(Body::empty()).unwrap()).await.into_body().into_data_stream();
+    assert_eq!(next_frame(&mut stream).await, Bytes::from_static(b":\n\n"));
+
+    // Background counting fills added/removed, and the next chat wakeup still refreshes `change` with the line count.
+    s.project.count(&|| false).unwrap();
+    s.say("opus-1", &made.to_string(), "Lines counted.");
+    let ev = next_event(&mut stream).await;
+    let obj = ev.as_object().unwrap();
+    assert!(obj["change"].as_str().unwrap().contains("<dt>Lines</dt>"), "{ev}");
+    assert!(obj["said"].as_str().unwrap().contains("Lines counted."), "{ev}");
+
+    // About page live stream skips connect re-render and updates immediately when README lands.
+    let about_page = site.get("/ben/p/about").await.text;
+    let about_url = format!("{}&v={}", live_url(&about_page), all_versions(&about_page));
+    let mut about_stream = site.send(Request::get(&about_url).body(Body::empty()).unwrap()).await.into_body().into_data_stream();
+    assert_eq!(next_frame(&mut about_stream).await, Bytes::from_static(b":\n\n"));
+    s.holds(&[("README.md", b"# Fresh Readme\n\nUpdated docs.\n")]);
+    s.project.memory.bell.ring([Topic::Landing]);
+    let ev = next_event(&mut about_stream).await;
+    assert!(ev["about"].as_str().unwrap().contains("Fresh Readme"), "{ev}");
+}
+
 /// Inserts `count` landed changes in one transaction for benchmark setup.
 fn seed_changes(s: &Story, count: usize, agent: &str) {
     use knujia_core::objects::EMPTY_TREE;
