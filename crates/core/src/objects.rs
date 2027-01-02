@@ -66,11 +66,31 @@ pub struct Entry {
     pub node: Node,
 }
 
+/// Number of sorted entries between saved SHA-256 prefix states on large directories.
+const CHECKPOINT_STRIDE: usize = 128;
+
 /// One directory. Its entries are sorted by the bytes of their names.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 pub struct Tree {
     entries: Vec<Entry>,
+    /// Intermediate SHA-256 states after hashing `b"tree\0"` and the first `k * CHECKPOINT_STRIDE`
+    /// entries, so an edit near the middle or end of a large directory skips rehashing its prefix.
+    checkpoints: Option<Arc<[Sha256]>>,
 }
+
+impl std::fmt::Debug for Tree {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tree").field("entries", &self.entries).finish()
+    }
+}
+
+impl PartialEq for Tree {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+    }
+}
+
+impl Eq for Tree {}
 
 /// The directory with nothing in it.
 pub static EMPTY_TREE: LazyLock<Hash> = LazyLock::new(|| Tree::default().hash());
@@ -78,7 +98,7 @@ pub static EMPTY_TREE: LazyLock<Hash> = LazyLock::new(|| Tree::default().hash())
 impl Tree {
     pub fn new(mut entries: Vec<Entry>) -> Tree {
         entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-        Tree { entries }
+        Tree { entries, checkpoints: None }
     }
 
     pub fn entries(&self) -> &[Entry] {
@@ -121,19 +141,51 @@ impl Tree {
             entries.push(Entry { name: name.into(), node });
             data = &rest[end + 33..];
         }
-        Ok(Tree { entries })
+        Ok(Tree { entries, checkpoints: None })
     }
 
     /// Hashes the stored form directly into SHA-256 through a stack buffer, without allocating `encode()`.
     pub fn hash(&self) -> Hash {
-        let mut sha = Sha256::new();
-        let mut buf = [0u8; 4096];
+        hash_entries(&self.entries, 0, Sha256::new(), None)
+    }
+
+    /// Hashes `self` and saves SHA-256 prefix checkpoints for large directories, reusing `prev`'s
+    /// checkpoints for any unchanged prefix before `first_changed`.
+    fn hash_from(&mut self, prev: Option<&Tree>, first_changed: usize) -> Hash {
+        let total_cps = self.entries.len() / CHECKPOINT_STRIDE;
+        if total_cps == 0 {
+            self.checkpoints = None;
+            return hash_entries(&self.entries, 0, Sha256::new(), None);
+        }
+        let prev_cps = prev.and_then(|p| p.checkpoints.as_deref());
+        let reuse = prev_cps.map_or(0, |cps| (first_changed / CHECKPOINT_STRIDE).min(cps.len()).min(total_cps));
+        let mut cps = Vec::with_capacity(total_cps);
+        let (start, sha) = match prev_cps.filter(|_| reuse > 0) {
+            Some(prev_cps) => {
+                cps.extend_from_slice(&prev_cps[..reuse]);
+                (reuse * CHECKPOINT_STRIDE, prev_cps[reuse - 1].clone())
+            }
+            None => (0, Sha256::new()),
+        };
+        let hash = hash_entries(&self.entries, start, sha, Some(&mut cps));
+        self.checkpoints = Some(cps.into());
+        hash
+    }
+}
+
+#[inline]
+fn hash_entries(entries: &[Entry], start: usize, mut sha: Sha256, mut checkpoints: Option<&mut Vec<Sha256>>) -> Hash {
+    let mut buf = [0u8; 4096];
+    let mut pos = 0;
+    if start == 0 {
         buf[..5].copy_from_slice(b"tree\0");
-        let mut pos = 5;
-        for e in &self.entries {
+        pos = 5;
+    }
+    for chunk in entries[start..].chunks(CHECKPOINT_STRIDE) {
+        for e in chunk {
             let (letter, hash) = entry_parts(&e.node);
             let name = e.name.as_bytes();
-            let need = 1 + name.len() + 1 + 32;
+            let need = name.len() + 34;
             if need > buf.len() - pos {
                 sha.update(&buf[..pos]);
                 pos = 0;
@@ -145,24 +197,42 @@ impl Tree {
                     continue;
                 }
             }
-            buf[pos] = letter;
-            pos += 1;
-            buf[pos..pos + name.len()].copy_from_slice(name);
-            pos += name.len();
-            buf[pos] = 0;
-            pos += 1;
-            buf[pos..pos + 32].copy_from_slice(hash);
-            pos += 32;
+            let next = pos + need;
+            let dst = &mut buf[pos..next];
+            dst[0] = letter;
+            dst[1..1 + name.len()].copy_from_slice(name);
+            dst[1 + name.len()] = 0;
+            dst[2 + name.len()..].copy_from_slice(hash);
+            pos = next;
         }
-        sha.update(&buf[..pos]);
-        Hash(sha.finalize().into())
+        if let Some(cps) = checkpoints.as_deref_mut()
+            && chunk.len() == CHECKPOINT_STRIDE
+        {
+            if pos > 0 {
+                sha.update(&buf[..pos]);
+                pos = 0;
+            }
+            cps.push(sha.clone());
+        }
     }
+    if pos > 0 {
+        sha.update(&buf[..pos]);
+    }
+    Hash(sha.finalize().into())
 }
 
 fn entry_parts(node: &Node) -> (u8, &[u8; 32]) {
     match node {
         Node::Dir(hash) => (b'd', &hash.0),
-        Node::File(file) => (file.kind.word().as_bytes()[0], &file.hash.0),
+        Node::File(file) => {
+            let letter = match file.kind {
+                Kind::File => b'f',
+                Kind::Executable => b'x',
+                Kind::Link => b'l',
+                Kind::Sealed => b's',
+            };
+            (letter, &file.hash.0)
+        }
     }
 }
 
@@ -228,8 +298,15 @@ impl<'a> Draft<'a> {
         hash
     }
 
-    pub fn put_tree(&mut self, tree: Tree) -> Hash {
-        let hash = tree.hash();
+    pub fn put_tree(&mut self, mut tree: Tree) -> Hash {
+        let hash = tree.hash_from(None, 0);
+        self.new.trees.insert(hash, Arc::new(tree));
+        hash
+    }
+
+    fn put_tree_from(&mut self, entries: Vec<Entry>, prev: &Tree, first_changed: usize) -> Hash {
+        let mut tree = Tree { entries, checkpoints: None };
+        let hash = tree.hash_from(Some(prev), first_changed);
         self.new.trees.insert(hash, Arc::new(tree));
         hash
     }
@@ -237,8 +314,20 @@ impl<'a> Draft<'a> {
     /// Applies edits to a snapshot, rebuilding only the directories they touch.
     pub fn apply(&mut self, tree: Hash, edits: &Edits) -> Result<Applied> {
         let mut collisions = BTreeSet::new();
-        let edits: Vec<Step> = edits.iter().map(|(path, file)| Step { path, rest: path, file: *file }).collect();
-        let root = self.apply_below(Some(tree), &edits, &mut collisions)?;
+        let root = match edits.len() {
+            0 => self.apply_below(Some(tree), &[], &mut collisions)?,
+            1 => {
+                if let Some((path, file)) = edits.iter().next() {
+                    self.apply_below(Some(tree), &[Step { path, rest: path, file: *file }], &mut collisions)?
+                } else {
+                    self.apply_below(Some(tree), &[], &mut collisions)?
+                }
+            }
+            _ => {
+                let steps: Vec<Step> = edits.iter().map(|(path, file)| Step { path, rest: path, file: *file }).collect();
+                self.apply_below(Some(tree), &steps, &mut collisions)?
+            }
+        };
         let tree = match root {
             Some(root) => root,
             None => self.put_tree(Tree::default()),
@@ -246,55 +335,339 @@ impl<'a> Draft<'a> {
         Ok(Applied { tree, collisions: collisions.into_iter().map(String::from).collect() })
     }
 
+    fn resolve_entry<'e>(
+        &mut self,
+        old_node: Option<Node>,
+        own: Option<Step<'e>>,
+        below: &[Step<'e>],
+        collisions: &mut BTreeSet<&'e str>,
+    ) -> Result<Option<Node>> {
+        let mut node = old_node;
+        if own.is_some_and(|s| s.file.is_none()) && matches!(node, Some(Node::File(_))) {
+            node = None;
+        }
+        if !below.is_empty() {
+            match node {
+                Some(Node::File(_)) => collisions.extend(below.iter().filter(|s| s.file.is_some()).map(|s| s.path)),
+                dir => {
+                    let dir = dir.map(|node| if let Node::Dir(hash) = node { hash } else { *EMPTY_TREE });
+                    node = self.apply_below(dir, below, collisions)?.map(Node::Dir);
+                }
+            }
+        }
+        if let Some(Step { path, file: Some(file), .. }) = own {
+            match node {
+                Some(Node::Dir(_)) => _ = collisions.insert(path),
+                _ => node = Some(Node::File(file)),
+            }
+        }
+        Ok(node)
+    }
+
     /// `edits` are sorted by path, so everything about one name is next to each other, except that
     /// "a-b" comes between "a" and "a/b". Grouping by name takes care of that.
     fn apply_below<'e>(&mut self, tree: Option<Hash>, edits: &[Step<'e>], collisions: &mut BTreeSet<&'e str>) -> Result<Option<Hash>> {
         let current = tree.map(|t| self.tree(t)).transpose()?.unwrap_or_default();
-        let mut entries: BTreeMap<&str, Node> = current.entries.iter().map(|e| (&*e.name, e.node)).collect();
+        if edits.is_empty() {
+            return Ok(if current.entries.is_empty() { None } else { tree });
+        }
+
+        // Single-edit fast path: avoids BTreeMap and Vec<Step> allocations at every directory level.
+        if let [step] = edits {
+            let (name, own, below_arr) = match step.rest.split_once('/') {
+                Some((name, rest)) => (name, None, [Step { path: step.path, rest, file: step.file }]),
+                None => (step.rest, Some(*step), [*step]),
+            };
+            let below = if own.is_none() { &below_arr[..] } else { &[] };
+            let found = current.entries.binary_search_by(|e| (*e.name).cmp(name));
+            let old_node = found.ok().map(|i| current.entries[i].node);
+            let new_node = self.resolve_entry(old_node, own, below, collisions)?;
+
+            if new_node == old_node {
+                if step.file.is_some() && new_node.is_some() && has_case_twin(&current.entries, name) {
+                    collisions.insert(step.path);
+                }
+                return Ok(if current.entries.is_empty() { None } else { tree });
+            }
+
+            let (entries, first_changed) = match (found, new_node) {
+                (Ok(idx), Some(node)) => {
+                    let mut next = current.entries.clone();
+                    next[idx].node = node;
+                    (next, idx)
+                }
+                (Ok(idx), None) => {
+                    if current.entries.len() == 1 {
+                        return Ok(None);
+                    }
+                    let mut next = Vec::with_capacity(current.entries.len() - 1);
+                    next.extend_from_slice(&current.entries[..idx]);
+                    next.extend_from_slice(&current.entries[idx + 1..]);
+                    (next, idx)
+                }
+                (Err(idx), Some(node)) => {
+                    let mut next = Vec::with_capacity(current.entries.len() + 1);
+                    next.extend_from_slice(&current.entries[..idx]);
+                    next.push(Entry { name: Arc::from(name), node });
+                    next.extend_from_slice(&current.entries[idx..]);
+                    (next, idx)
+                }
+                (Err(_), None) => return Ok(if current.entries.is_empty() { None } else { tree }),
+            };
+
+            if step.file.is_some() && new_node.is_some() && has_case_twin(&entries, name) {
+                collisions.insert(step.path);
+            }
+            return Ok(Some(self.put_tree_from(entries, &current, first_changed)));
+        }
+
         let mut by_name: BTreeMap<&'e str, Vec<Step<'e>>> = BTreeMap::new();
         for step in edits {
             by_name.entry(step.rest.split('/').next().unwrap_or_default()).or_default().push(*step);
         }
+
+        enum Change<'e> {
+            Replace(usize, Node),
+            Remove(usize),
+            Insert(usize, &'e str, Node),
+        }
+
+        let mut changes = Vec::new();
+        let mut active: Vec<(&'e str, &[Step<'e>])> = Vec::new();
+        let mut cursor = 0usize;
+        let mut new_len = current.entries.len();
+
         for (name, steps) in &by_name {
-            let own = steps.iter().rfind(|s| s.rest.len() == name.len());
-            let below: Vec<Step> = steps.iter().filter(|s| s.rest.len() > name.len()).map(|s| Step { rest: &s.rest[name.len() + 1..], ..*s }).collect();
-            if own.is_some_and(|s| s.file.is_none()) && matches!(entries.get(name), Some(Node::File(_))) {
-                entries.remove(name);
+            let found = find_from(&current.entries, &mut cursor, name);
+            let old_node = found.ok().map(|i| current.entries[i].node);
+            let own = steps.iter().rfind(|s| s.rest.len() == name.len()).copied();
+            let below: Vec<Step<'e>> = steps
+                .iter()
+                .filter(|s| s.rest.len() > name.len())
+                .map(|s| Step { rest: &s.rest[name.len() + 1..], ..*s })
+                .collect();
+            let new_node = self.resolve_entry(old_node, own, &below, collisions)?;
+
+            if new_node.is_some() && steps.iter().any(|s| s.file.is_some()) {
+                active.push((name, steps));
             }
-            if !below.is_empty() {
-                match entries.get(name).copied() {
-                    Some(Node::File(_)) => collisions.extend(below.iter().filter(|s| s.file.is_some()).map(|s| s.path)),
-                    dir => {
-                        let dir = dir.map(|node| if let Node::Dir(hash) = node { hash } else { *EMPTY_TREE });
-                        match self.apply_below(dir, &below, collisions)? {
-                            Some(hash) => entries.insert(name, Node::Dir(hash)),
-                            None => entries.remove(name),
-                        };
+            if new_node != old_node {
+                match (found, new_node) {
+                    (Ok(idx), Some(node)) => changes.push(Change::Replace(idx, node)),
+                    (Ok(idx), None) => {
+                        changes.push(Change::Remove(idx));
+                        new_len -= 1;
                     }
-                }
-            }
-            if let Some(Step { path, file: Some(file), .. }) = own {
-                match entries.get(name) {
-                    Some(Node::Dir(_)) => _ = collisions.insert(path),
-                    _ => _ = entries.insert(name, Node::File(*file)),
-                }
-            }
-        }
-        let mut folded: HashMap<_, &str> = HashMap::with_capacity(entries.len());
-        for name in entries.keys() {
-            // Two names that differ only by case would be one file on macOS and Windows.
-            if let Some(twin) = folded.insert(fold_name(name), name) {
-                for name in [twin, name] {
-                    collisions.extend(by_name.get(name).into_iter().flatten().filter(|s| s.file.is_some()).map(|s| s.path));
+                    (Err(idx), Some(node)) => {
+                        changes.push(Change::Insert(idx, name, node));
+                        new_len += 1;
+                    }
+                    (Err(_), None) => {}
                 }
             }
         }
-        if entries.is_empty() {
+
+        if changes.is_empty() {
+            check_case_collisions(&current.entries, &active, collisions);
+            return Ok(if current.entries.is_empty() { None } else { tree });
+        }
+        if new_len == 0 {
             return Ok(None);
         }
-        let tree = Tree { entries: entries.into_iter().map(|(name, node)| Entry { name: name.into(), node }).collect() };
-        Ok(Some(self.put_tree(tree)))
+
+        let first_changed = match changes[0] {
+            Change::Replace(idx, _) | Change::Remove(idx) | Change::Insert(idx, ..) => idx,
+        };
+        let mut entries = Vec::with_capacity(new_len);
+        let mut pos = 0usize;
+        for change in changes {
+            match change {
+                Change::Replace(idx, node) => {
+                    entries.extend_from_slice(&current.entries[pos..idx]);
+                    entries.push(Entry { name: current.entries[idx].name.clone(), node });
+                    pos = idx + 1;
+                }
+                Change::Remove(idx) => {
+                    entries.extend_from_slice(&current.entries[pos..idx]);
+                    pos = idx + 1;
+                }
+                Change::Insert(idx, name, node) => {
+                    entries.extend_from_slice(&current.entries[pos..idx]);
+                    entries.push(Entry { name: Arc::from(name), node });
+                    pos = idx;
+                }
+            }
+        }
+        entries.extend_from_slice(&current.entries[pos..]);
+        check_case_collisions(&entries, &active, collisions);
+        Ok(Some(self.put_tree_from(entries, &current, first_changed)))
     }
+}
+
+/// Finds `name` in sorted `entries` starting from `cursor`, advancing `cursor` monotonically.
+fn find_from(entries: &[Entry], cursor: &mut usize, name: &str) -> std::result::Result<usize, usize> {
+    if let Some(entry) = entries.get(*cursor) {
+        match (*entry.name).cmp(name) {
+            std::cmp::Ordering::Equal => {
+                let idx = *cursor;
+                *cursor += 1;
+                return Ok(idx);
+            }
+            std::cmp::Ordering::Greater => return Err(*cursor),
+            std::cmp::Ordering::Less => {}
+        }
+        match entries[*cursor + 1..].binary_search_by(|e| (*e.name).cmp(name)) {
+            Ok(off) => {
+                let idx = *cursor + 1 + off;
+                *cursor = idx + 1;
+                Ok(idx)
+            }
+            Err(off) => {
+                let idx = *cursor + 1 + off;
+                *cursor = idx;
+                Err(idx)
+            }
+        }
+    } else {
+        Err(*cursor)
+    }
+}
+
+/// Records paths in `active` whose entry name shares `fold_name` with another entry in `entries`.
+fn check_case_collisions<'e>(entries: &[Entry], active: &[(&'e str, &[Step<'e>])], collisions: &mut BTreeSet<&'e str>) {
+    if active.is_empty() || entries.len() < 2 {
+        return;
+    }
+    if active.len() <= 8 {
+        let mut fallback = false;
+        let mut budget = entries.len().max(64);
+        for &(name, steps) in active {
+            match has_case_twin_bounded(entries, name, &mut budget) {
+                Some(true) => collisions.extend(steps.iter().filter(|s| s.file.is_some()).map(|s| s.path)),
+                Some(false) => {}
+                None => {
+                    fallback = true;
+                    break;
+                }
+            }
+        }
+        if !fallback {
+            return;
+        }
+    }
+    let active_map: HashMap<&str, &[Step<'e>]> = active.iter().copied().collect();
+    let mut folded: HashMap<_, &str> = HashMap::with_capacity(entries.len());
+    for e in entries {
+        let name = &*e.name;
+        // Two names that differ only by case would be one file on macOS and Windows.
+        if let Some(twin) = folded.insert(fold_name(name), name) {
+            for hit in [twin, name] {
+                if let Some(steps) = active_map.get(hit) {
+                    collisions.extend(steps.iter().filter(|s| s.file.is_some()).map(|s| s.path));
+                }
+            }
+        }
+    }
+}
+
+fn has_case_twin(entries: &[Entry], target: &str) -> bool {
+    let mut budget = usize::MAX;
+    has_case_twin_bounded(entries, target, &mut budget).unwrap_or(false)
+}
+
+/// Returns `Some(true)` if sorted `entries` has another name with the same `fold_name` as `target`,
+/// `Some(false)` if not, or `None` if `budget` is exhausted.
+fn has_case_twin_bounded(entries: &[Entry], target: &str, budget: &mut usize) -> Option<bool> {
+    if entries.len() < 2 {
+        return Some(false);
+    }
+    let folded = fold_name(target);
+    if !folded.is_ascii() {
+        if *budget < entries.len() {
+            return None;
+        }
+        *budget -= entries.len();
+        return Some(entries.iter().any(|e| !e.name.is_ascii() && &*e.name != target && fold_name(&e.name) == folded));
+    }
+    search_ascii_folded(entries, target, &folded, 0, budget)
+}
+
+/// Searches a byte-sorted slice whose entries share an ASCII prefix of length `depth` for any entry
+/// `e.name != target` with `fold_name(&e.name) == folded` (where `folded` is all-ASCII lowercase).
+fn search_ascii_folded(slice: &[Entry], target: &str, folded: &str, depth: usize, budget: &mut usize) -> Option<bool> {
+    if slice.is_empty() {
+        return Some(false);
+    }
+    if *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+    if slice.len() <= 8 {
+        if *budget < slice.len() {
+            return None;
+        }
+        *budget -= slice.len();
+        return Some(slice.iter().any(|e| {
+            &*e.name != target
+                && if e.name.is_ascii() {
+                    e.name.eq_ignore_ascii_case(folded)
+                } else {
+                    fold_name(&e.name) == folded
+                }
+        }));
+    }
+    let bytes = folded.as_bytes();
+    if depth == bytes.len() {
+        // Every entry here shares a `depth`-byte ASCII prefix folding to `folded`, so only an
+        // exact-length match at `slice[0]` can fold to `folded`.
+        return Some(slice[0].name.len() == depth && &*slice[0].name != target);
+    }
+
+    // Non-ASCII bytes at `depth` (e.g. "ß" -> "ss", "ﬁ" -> "fi") lie in a contiguous tail of `slice`.
+    let ascii_slice = if slice.last().is_some_and(|e| e.name.as_bytes().get(depth).is_some_and(|&b| b >= 0x80)) {
+        let start = slice.partition_point(|e| e.name.as_bytes().get(depth).is_none_or(|&b| b < 0x80));
+        let tail = &slice[start..];
+        if *budget < tail.len() {
+            return None;
+        }
+        *budget -= tail.len();
+        if tail.iter().any(|e| &*e.name != target && fold_name(&e.name) == folded) {
+            return Some(true);
+        }
+        &slice[..start]
+    } else {
+        slice
+    };
+    if ascii_slice.is_empty() {
+        return Some(false);
+    }
+
+    let lower = bytes[depth];
+    if lower.is_ascii_lowercase() {
+        let upper_slice = byte_range(ascii_slice, depth, lower.to_ascii_uppercase());
+        if search_ascii_folded(upper_slice, target, folded, depth + 1, budget)? {
+            return Some(true);
+        }
+    }
+    let lower_slice = byte_range(ascii_slice, depth, lower);
+    search_ascii_folded(lower_slice, target, folded, depth + 1, budget)
+}
+
+fn byte_range(slice: &[Entry], depth: usize, want: u8) -> &[Entry] {
+    let first = slice[0].name.as_bytes().get(depth).copied();
+    let last = slice[slice.len() - 1].name.as_bytes().get(depth).copied();
+    if first == Some(want) && last == Some(want) {
+        return slice;
+    }
+    if first.is_some_and(|b| b > want) || last.is_none_or(|b| b < want) {
+        return &[];
+    }
+    let start = slice.partition_point(|e| e.name.as_bytes().get(depth) < Some(&want));
+    if slice.get(start).and_then(|e| e.name.as_bytes().get(depth)) != Some(&want) {
+        return &[];
+    }
+    let end = start + slice[start..].partition_point(|e| e.name.as_bytes().get(depth) == Some(&want));
+    &slice[start..end]
 }
 
 impl Source for Draft<'_> {
@@ -579,6 +952,121 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn prefix_checkpoint_hashing_matches_full_encode_at_every_boundary() {
+        let mut store = MemoryStore::default();
+        let file = |n: u64| FileRef { kind: Kind::File, hash: Hash::of(&n.to_le_bytes()) };
+        let mut entries: Vec<Entry> = (0..400u64)
+            .map(|i| {
+                // Place an entry larger than the 4 KiB stack buffer right at CHECKPOINT_STRIDE - 1.
+                let name = if i as usize == CHECKPOINT_STRIDE - 1 {
+                    format!("e{i:04}_{}", "x".repeat(4_500))
+                } else {
+                    format!("e{i:04}")
+                };
+                Entry { name: name.into(), node: Node::File(file(i)) }
+            })
+            .collect();
+        entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        let mut draft = Draft::new(&store);
+        let mut cur = draft.put_tree(Tree::new(entries));
+        let new = draft.new;
+        store.keep(new);
+
+        let verify = |draft: &Draft, hash: Hash| {
+            let tree = draft.tree(hash).unwrap();
+            assert_eq!(hash, Hash::of_parts(&[b"tree\0", &tree.encode()]));
+            assert_eq!(hash, tree.hash());
+        };
+
+        let mut draft = Draft::new(&store);
+        // Edit right before, at, and after checkpoint boundaries (0, 127, 128, 129, 255, 256, 257, 399).
+        for idx in [0usize, CHECKPOINT_STRIDE - 1, CHECKPOINT_STRIDE, CHECKPOINT_STRIDE + 1, CHECKPOINT_STRIDE * 2 - 1, CHECKPOINT_STRIDE * 2, CHECKPOINT_STRIDE * 2 + 1, 399] {
+            let name = draft.tree(cur).unwrap().entries()[idx].name.to_string();
+            let edits = Edits::from([(name, Some(file(10_000 + idx as u64)))]);
+            cur = draft.apply(cur, &edits).unwrap().tree;
+            verify(&draft, cur);
+        }
+        // Insert at start, checkpoint boundary, and end.
+        for (k, name) in ["a_first", "e0128_mid", "z_last"].into_iter().enumerate() {
+            let edits = Edits::from([(name.to_string(), Some(file(20_000 + k as u64)))]);
+            cur = draft.apply(cur, &edits).unwrap().tree;
+            verify(&draft, cur);
+        }
+        // Shrink across checkpoint boundaries down to exactly CHECKPOINT_STRIDE and CHECKPOINT_STRIDE - 1.
+        let all_names: Vec<String> = draft.tree(cur).unwrap().entries().iter().map(|e| e.name.to_string()).collect();
+        let trim_to_stride: Edits = all_names[CHECKPOINT_STRIDE..].iter().map(|n| (n.clone(), None)).collect();
+        cur = draft.apply(cur, &trim_to_stride).unwrap().tree;
+        assert_eq!(draft.tree(cur).unwrap().entries().len(), CHECKPOINT_STRIDE);
+        verify(&draft, cur);
+
+        let one_more = Edits::from([(all_names[CHECKPOINT_STRIDE - 1].clone(), None)]);
+        cur = draft.apply(cur, &one_more).unwrap().tree;
+        assert_eq!(draft.tree(cur).unwrap().entries().len(), CHECKPOINT_STRIDE - 1);
+        verify(&draft, cur);
+    }
+
+    #[test]
+    fn hostile_collision_directories_match_reference_and_stay_cheap() {
+        let mut store = MemoryStore::default();
+        let file = |n: u64| FileRef { kind: Kind::File, hash: Hash::of(&n.to_le_bytes()) };
+
+        // 1. All 256 case combinations of "aaaaaaaa" followed by '0', plus target "aaaaaaaa" (none match).
+        let mut entries: Vec<Entry> = (0..256u32)
+            .map(|mask| {
+                let mut name = String::with_capacity(9);
+                for bit in 0..8 {
+                    name.push(if (mask >> bit) & 1 != 0 { 'A' } else { 'a' });
+                }
+                name.push('0');
+                Entry { name: name.into(), node: Node::File(file(mask as u64)) }
+            })
+            .collect();
+        // Add an actual twin at one branch and verify both hit and miss.
+        entries.push(Entry { name: "AaAaAaAa".into(), node: Node::File(file(999)) });
+        let base = {
+            let mut draft = Draft::new(&store);
+            let h = draft.put_tree(Tree::new(entries));
+            let new = draft.new;
+            store.keep(new);
+            h
+        };
+        let edits = Edits::from([
+            ("aaaaaaaa".to_string(), Some(file(1000))),
+            ("bbbbbbbb".to_string(), Some(file(1001))),
+        ]);
+        let expected = reference_apply(&mut Draft::new(&store), base, &edits).unwrap();
+        let actual = Draft::new(&store).apply(base, &edits).unwrap();
+        assert_eq!(actual.collisions, expected.collisions);
+        assert_eq!(actual.collisions, ["aaaaaaaa"]);
+        assert_eq!(actual.tree, expected.tree);
+
+        // 2. All-Unicode directory with a multi-name batch that exhausts the linear scan budget
+        //    and falls back to the single-pass HashMap check.
+        let unicode_entries: Vec<Entry> = (0..200u64)
+            .map(|i| Entry { name: format!("ä_{i:04}").into(), node: Node::File(file(i)) })
+            .chain(std::iter::once(Entry { name: "Straße".into(), node: Node::File(file(500)) }))
+            .collect();
+        let unicode_base = {
+            let mut draft = Draft::new(&store);
+            let h = draft.put_tree(Tree::new(unicode_entries));
+            let new = draft.new;
+            store.keep(new);
+            h
+        };
+        let unicode_edits = Edits::from([
+            ("Ä_0010".to_string(), Some(file(601))),
+            ("Ä_0020".to_string(), Some(file(602))),
+            ("STRASSE".to_string(), Some(file(603))),
+            ("plain_new".to_string(), Some(file(604))),
+        ]);
+        let expected = reference_apply(&mut Draft::new(&store), unicode_base, &unicode_edits).unwrap();
+        let actual = Draft::new(&store).apply(unicode_base, &unicode_edits).unwrap();
+        assert_eq!(actual.collisions, expected.collisions);
+        assert_eq!(actual.collisions, ["STRASSE", "Ä_0010", "Ä_0020"]);
+        assert_eq!(actual.tree, expected.tree);
+    }
+
+    #[test]
     fn ascii_and_unicode_case_collisions_and_edge_cases_hold() {
         let mut store = MemoryStore::default();
         // ASCII: both modified and newly added colliding names are reported.
@@ -706,7 +1194,7 @@ pub(crate) mod tests {
             if entries.is_empty() {
                 return Ok(None);
             }
-            let built = Tree { entries: entries.into_iter().map(|(name, node)| Entry { name: name.into(), node }).collect() };
+            let built = Tree { entries: entries.into_iter().map(|(name, node)| Entry { name: name.into(), node }).collect(), checkpoints: None };
             let hash = Hash::of_parts(&[b"tree\0", &built.encode()]);
             draft.new.trees.insert(hash, Arc::new(built));
             Ok(Some(hash))
@@ -799,6 +1287,31 @@ pub(crate) mod tests {
         use std::hint::black_box;
         use std::time::Instant;
 
+        #[cfg(unix)]
+        let cpu_now = || -> f64 {
+            let ts = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+            ts.tv_sec as f64 + ts.tv_nsec as f64 * 1e-9
+        };
+        #[cfg(not(unix))]
+        let cpu_now = {
+            let epoch = Instant::now();
+            move || epoch.elapsed().as_secs_f64()
+        };
+        let measure = |label: &str, ops: f64, f: &mut dyn FnMut()| {
+            let wall0 = Instant::now();
+            let cpu0 = cpu_now();
+            f();
+            let cpu_s = cpu_now() - cpu0;
+            let wall_s = wall0.elapsed().as_secs_f64();
+            println!(
+                "{label:<27} wall {:>8.2} ms ({:>7.2} us/op) | cpu {:>8.2} ms ({:>7.2} us/op)",
+                wall_s * 1e3,
+                wall_s * 1e6 / ops,
+                cpu_s * 1e3,
+                cpu_s * 1e6 / ops,
+            );
+        };
+
         let make_blob = |i: usize| Hash::of(&i.to_le_bytes());
         let file = |i: usize| FileRef { kind: Kind::File, hash: make_blob(i) };
 
@@ -817,8 +1330,7 @@ pub(crate) mod tests {
         };
 
         // 1. 1,000 sequential 1-file edits in a 10,000-file directory.
-        let start = Instant::now();
-        {
+        measure("bench_1_edit_10k_1000x:", 1_000.0, &mut || {
             let mut draft = Draft::new(&flat_store);
             let mut cur = flat_root;
             for i in 0..1_000 {
@@ -827,12 +1339,10 @@ pub(crate) mod tests {
                 cur = draft.apply(cur, &edits).unwrap().tree;
             }
             black_box(cur);
-        }
-        let b1 = start.elapsed();
+        });
 
         // 2. 1,000 sequential 1-file additions in a 10,000-file directory.
-        let start = Instant::now();
-        {
+        measure("bench_2_add_10k_1000x:", 1_000.0, &mut || {
             let mut draft = Draft::new(&flat_store);
             let mut cur = flat_root;
             for i in 0..1_000 {
@@ -841,12 +1351,10 @@ pub(crate) mod tests {
                 cur = draft.apply(cur, &edits).unwrap().tree;
             }
             black_box(cur);
-        }
-        let b2 = start.elapsed();
+        });
 
         // 3. 1,000 sequential no-op edits (500 identical FileRef + 500 missing deletes) in a 10,000-file directory.
-        let start = Instant::now();
-        {
+        measure("bench_3_noop_10k_1000x:", 1_000.0, &mut || {
             let mut draft = Draft::new(&flat_store);
             let mut cur = flat_root;
             for i in 0..500 {
@@ -862,16 +1370,15 @@ pub(crate) mod tests {
             }
             assert_eq!(cur, flat_root);
             black_box(cur);
-        }
-        let b3 = start.elapsed();
+        });
 
         // 4. 100 Tree::hash calls on a 10,000-entry directory.
         let root_obj = flat_store.tree(flat_root).unwrap();
-        let start = Instant::now();
-        for _ in 0..100 {
-            black_box(root_obj.hash());
-        }
-        let b4 = start.elapsed();
+        measure("bench_4_hash_10k_100x:", 100.0, &mut || {
+            for _ in 0..100 {
+                black_box(root_obj.hash());
+            }
+        });
 
         // 5. 500 1-file edits in a realistic nested 100,000-file tree (src/p00/a00/f000000.rs).
         // 10 p-dirs x 10 a-dirs x 1,000 files = 100,000 files.
@@ -904,8 +1411,7 @@ pub(crate) mod tests {
             root_hash
         };
 
-        let start = Instant::now();
-        {
+        measure("bench_5_nested_100k_500x:", 500.0, &mut || {
             let mut draft = Draft::new(&nested_store);
             let mut cur = nested_root;
             for i in 0..500 {
@@ -917,13 +1423,6 @@ pub(crate) mod tests {
                 cur = draft.apply(cur, &edits).unwrap().tree;
             }
             black_box(cur);
-        }
-        let b5 = start.elapsed();
-
-        println!("bench_1_edit_10k_1000x:    {:>8.2} ms ({:>7.2} us/op)", b1.as_secs_f64() * 1e3, b1.as_secs_f64() * 1e6 / 1_000.0);
-        println!("bench_2_add_10k_1000x:     {:>8.2} ms ({:>7.2} us/op)", b2.as_secs_f64() * 1e3, b2.as_secs_f64() * 1e6 / 1_000.0);
-        println!("bench_3_noop_10k_1000x:    {:>8.2} ms ({:>7.2} us/op)", b3.as_secs_f64() * 1e3, b3.as_secs_f64() * 1e6 / 1_000.0);
-        println!("bench_4_hash_10k_100x:     {:>8.2} ms ({:>7.2} us/op)", b4.as_secs_f64() * 1e3, b4.as_secs_f64() * 1e6 / 100.0);
-        println!("bench_5_nested_100k_500x:  {:>8.2} ms ({:>7.2} us/op)", b5.as_secs_f64() * 1e3, b5.as_secs_f64() * 1e6 / 500.0);
+        });
     }
 }
