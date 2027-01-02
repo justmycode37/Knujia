@@ -1,38 +1,69 @@
 //! Which names a file uses.
 
 use crate::Use;
-use crate::languages::Role;
+use crate::languages::{
+    COMMAND_NAME, DECLARATOR, ITEM, Language, PARAM, PARAM_NON_TYPE, USED_LEAF, WHOLE_ALWAYS, WHOLE_STRING, WORD_LEAF,
+};
 use crate::tree::{Parsed, parse};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU16;
 use tree_sitter::Node;
 
-/// The bare name at `leaf` if it is a reference to something defined elsewhere.
-fn used_name<'a>(parsed: &'a Parsed<'a>, leaf: Node, above: Option<Node>) -> Option<Cow<'a, str>> {
-    let kind = leaf.kind();
-    let named = kind.ends_with("identifier") || matches!(kind, "constant" | "name") || kind == "word" && above.is_some_and(|a| a.kind() == "command_name");
-    if !leaf.is_named() || !named {
-        return None;
-    }
-    let bytes = &parsed.text[leaf.byte_range()];
-    if matches!(bytes, b"self" | b"this" | b"cls" | b"super" | b"") {
-        return None;
-    }
-    // Where something gets its name, it isn't used.
-    let defines = above.is_some_and(|a| {
-        let is = |fields: &[&str]| fields.iter().any(|f| a.child_by_field_name(f) == Some(leaf));
-        if a.kind().contains("parameter") {
-            return !is(&["type", "value", "default_value"]) && !a.kind().contains("type");
+#[inline]
+fn has_any_field<const N: usize>(parent: Node, leaf: Node, fields: [Option<NonZeroU16>; N]) -> bool {
+    fields.into_iter().flatten().any(|f| parent.child_by_field_id(f.get()) == Some(leaf))
+}
+
+/// Whether `leaf` is the defining site of a parameter, item, or declarator (`above_flags` must have
+/// `PARAM_NON_TYPE | ITEM | DECLARATOR`).
+#[inline]
+fn is_definition(lang: &Language, leaf: Node, above_flags: u16, above: Node, cursor_field: Option<Option<NonZeroU16>>) -> bool {
+    if (above_flags & PARAM) != 0 {
+        if (above_flags & PARAM_NON_TYPE) == 0 {
+            return false;
         }
-        (matches!(parsed.role(a), Role::Item(_)) || a.kind().ends_with("declarator")) && is(&["name", "declarator", "pattern", "left"])
-    });
-    (!defines).then(|| String::from_utf8_lossy(bytes))
+        if let Some(None) = cursor_field {
+            return true;
+        }
+        return !has_any_field(above, leaf, [lang.f_type, lang.f_value, lang.f_default_value]);
+    }
+    match cursor_field {
+        Some(None) => false,
+        Some(Some(fid)) => {
+            (Some(fid) == lang.f_name
+                || Some(fid) == lang.f_declarator
+                || Some(fid) == lang.f_pattern
+                || Some(fid) == lang.f_left)
+                && above.child_by_field_id(fid.get()) == Some(leaf)
+        }
+        None => has_any_field(above, leaf, [lang.f_name, lang.f_declarator, lang.f_pattern, lang.f_left]),
+    }
 }
 
 /// Records one leaf's use into `out`, keyed by bare name with sorted unique line numbers.
 pub(crate) fn collect(parsed: &Parsed, leaf: Node, above: Option<Node>, out: &mut HashMap<String, Vec<usize>>) {
-    let Some(name) = used_name(parsed, leaf, above) else { return };
-    let line = parsed.line(leaf.start_byte());
+    let lang = parsed.language;
+    let lf = lang.flags(leaf.kind_id());
+    if (lf & (USED_LEAF | WORD_LEAF)) == 0 {
+        return;
+    }
+    let above_flags = above.map_or(0, |a| lang.flags(a.kind_id()));
+    if (lf & USED_LEAF) == 0 && (above_flags & COMMAND_NAME) == 0 {
+        return;
+    }
+    let bytes = &parsed.text[leaf.byte_range()];
+    if matches!(bytes, b"self" | b"this" | b"cls" | b"super" | b"") {
+        return;
+    }
+    if (above_flags & (PARAM_NON_TYPE | ITEM | DECLARATOR)) != 0
+        && let Some(a) = above
+        && is_definition(lang, leaf, above_flags, a, None)
+    {
+        return;
+    }
+    let name = String::from_utf8_lossy(bytes);
+    let line = leaf.start_position().row + 1;
     let lines = if let Some(lines) = out.get_mut(&*name) { lines } else { out.entry(name.into_owned()).or_default() };
     if lines.last() != Some(&line) {
         lines.push(line);
@@ -43,24 +74,92 @@ pub(crate) fn collect(parsed: &Parsed, leaf: Node, above: Option<Node>, out: &mu
 /// each name once per line.
 pub fn uses(path: &str, text: &[u8]) -> Vec<Use> {
     let Some(parsed) = parse(path, text) else { return vec![] };
-    let mut out: Vec<Use> = vec![];
-    let mut seen_on_line = 0;
-    parsed.leaves(parsed.tree.root_node(), |leaf, above| {
-        let Some(name) = used_name(&parsed, leaf, above) else { return };
-        let line = parsed.line(leaf.start_byte());
-        if out.last().is_none_or(|last| last.line != line) {
-            seen_on_line = out.len();
+    let lang = parsed.language;
+    let mut out: Vec<Use> = Vec::new();
+    let mut cur_line = 0usize;
+    let mut seen_on_line = 0usize;
+    let mut seen_set: HashSet<Cow<'_, str>> = HashSet::new();
+
+    let mut cursor = parsed.tree.root_node().walk();
+    let mut above: Vec<(Node<'_>, u16)> = Vec::with_capacity(32);
+    let mut parent_flags = 0u16;
+
+    loop {
+        let node = cursor.node();
+        let flags = lang.flags(node.kind_id());
+
+        if (flags & (WHOLE_ALWAYS | WHOLE_STRING)) == 0 {
+            if cursor.goto_first_child() {
+                above.push((node, parent_flags));
+                parent_flags = flags;
+                continue;
+            }
+        } else if (flags & WHOLE_ALWAYS) != 0 || lang.is_whole_string(node) {
+            // Whole literals never match USED_LEAF or WORD_LEAF; skip entire subtree.
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    return out;
+                }
+                if let Some((_, prev_flags)) = above.pop() {
+                    parent_flags = prev_flags;
+                }
+            }
+            continue;
+        } else if cursor.goto_first_child() {
+            above.push((node, parent_flags));
+            parent_flags = flags;
+            continue;
         }
-        if !out[seen_on_line..].iter().take(200).any(|u| u.name == *name) {
-            out.push(Use { name: name.into_owned(), line });
+
+        if (flags & (USED_LEAF | WORD_LEAF)) != 0
+            && ((flags & USED_LEAF) != 0 || (parent_flags & COMMAND_NAME) != 0)
+        {
+            let bytes = &parsed.text[node.byte_range()];
+            if !matches!(bytes, b"self" | b"this" | b"cls" | b"super" | b"")
+                && ((parent_flags & (PARAM_NON_TYPE | ITEM | DECLARATOR)) == 0
+                    || !above.last().is_some_and(|(a, _)| is_definition(lang, node, parent_flags, *a, Some(cursor.field_id()))))
+            {
+                let name = String::from_utf8_lossy(bytes);
+                let line = node.start_position().row + 1;
+                if line != cur_line {
+                    cur_line = line;
+                    seen_on_line = out.len();
+                    if !seen_set.is_empty() {
+                        seen_set.clear();
+                    }
+                }
+                if !seen_set.is_empty() {
+                    if !seen_set.contains(&*name) {
+                        seen_set.insert(name.clone());
+                        out.push(Use { name: name.into_owned(), line });
+                    }
+                } else if !out[seen_on_line..].iter().any(|u| u.name == *name) {
+                    out.push(Use { name: name.into_owned(), line });
+                    if out.len() - seen_on_line > 16 {
+                        seen_set.reserve(32);
+                        for u in &out[seen_on_line..] {
+                            seen_set.insert(Cow::Owned(u.name.clone()));
+                        }
+                    }
+                }
+            }
         }
-    });
-    out
+
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return out;
+            }
+            if let Some((_, prev_flags)) = above.pop() {
+                parent_flags = prev_flags;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::languages::Role;
 
     /// Verbatim reference copy of original `used_name` for differential testing.
     fn used_name_ref<'a>(parsed: &'a Parsed<'a>, leaf: Node, above: Option<Node>) -> Option<Cow<'a, str>> {
@@ -215,5 +314,21 @@ mod tests {
         let got = uses("a.js", js.as_bytes());
         assert_eq!(got, uses_reference("a.js", js.as_bytes()));
         assert_eq!(got.len(), 32); // 30 unique on line 1 + 2 unique on line 2
+
+        // 500 distinct names repeated twice on one line (past the old 200-cap): each name appears once per line.
+        let mut big = String::from("var r = [");
+        for i in 0..1000usize {
+            if i > 0 {
+                big.push(',');
+            }
+            big.push_str(&format!("sym_{:03}", i % 500));
+        }
+        big.push_str("];\n");
+        let got_big = uses("big.js", big.as_bytes());
+        assert_eq!(got_big.len(), 500);
+        for (i, u) in got_big.iter().enumerate() {
+            assert_eq!(u.name, format!("sym_{i:03}"));
+            assert_eq!(u.line, 1);
+        }
     }
 }
