@@ -159,7 +159,8 @@ pub fn about_paths(view: &View, paths: &[String], reader: &str) -> Result<Vec<St
 pub fn about_thing(view: &View, thing: &Ref) -> Result<Vec<Message>> {
     let mut places = vec![place_of(thing)];
     let last: Option<SubmissionId> = match thing {
-        Ref::Change(id) => view.value("SELECT id FROM submissions WHERE change = ?1", (id,))?,
+        // `changes.submission` is written alongside `submissions.change` and avoids scanning `submissions`.
+        Ref::Change(id) => view.value::<Option<SubmissionId>>("SELECT submission FROM changes WHERE id = ?1", (id,))?.flatten(),
         Ref::Submission(id) => Some(*id),
         _ => None,
     };
@@ -370,6 +371,42 @@ mod tests {
         let parts = project.said_about("pat", &Ref::Change(c4)).unwrap();
         assert!(!parts.is_empty());
         assert!(project.said_about("pat", &Ref::Change(ChangeId(999_999))).unwrap().is_empty());
+    }
+
+    #[test]
+    fn about_thing_uses_indexed_lookups_with_no_table_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("p", &dir.path().join("p.db")).unwrap();
+        project
+            .read(|view| {
+                let change_plan = explain(view, "SELECT submission FROM changes WHERE id = ?1", (ChangeId(1),));
+                assert!(
+                    change_plan.iter().any(|line| line.contains("SEARCH changes USING INTEGER PRIMARY KEY (rowid=?)")),
+                    "expected PK lookup on changes: {change_plan:?}"
+                );
+                assert!(change_plan.iter().all(|line| !line.contains("SCAN ")), "unexpected scan: {change_plan:?}");
+
+                let tries_plan = explain(
+                    view,
+                    "SELECT id FROM submissions s WHERE workspace = (SELECT workspace FROM submissions WHERE id = ?1) AND id <= ?1
+                       AND NOT EXISTS (SELECT 1 FROM submissions l WHERE l.workspace = s.workspace AND l.change IS NOT NULL AND l.id >= s.id AND l.id < ?1)
+                     ORDER BY id DESC LIMIT 20",
+                    (SubmissionId(1),),
+                );
+                assert!(tries_plan.iter().all(|line| !line.contains("SCAN ")), "unexpected scan in tries: {tries_plan:?}");
+
+                let places_plan = explain(
+                    view,
+                    "SELECT messages.id FROM messages JOIN places p ON p.message = messages.id WHERE p.path = ?1 AND messages.state <> 'replaced' ORDER BY messages.id DESC LIMIT 50",
+                    ("/C1",),
+                );
+                assert!(places_plan.iter().all(|line| !line.contains("SCAN ")), "unexpected scan in places: {places_plan:?}");
+
+                let replies_plan = explain(view, "SELECT id FROM messages WHERE reply_to = ?1 AND sender <> '' ORDER BY id LIMIT 20", (MessageId(1),));
+                assert!(replies_plan.iter().all(|line| !line.contains("SCAN ")), "unexpected scan in replies: {replies_plan:?}");
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]
